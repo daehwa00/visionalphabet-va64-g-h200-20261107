@@ -13,6 +13,7 @@ import random
 import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -90,6 +91,7 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
     if len(variants) == 1 and variants[0] in {
         "pico-600-opt",
         "pico-600-lightA-lr40-wd02",
+        "pico-300-lightA-lr40-wd015-cooldown271",
         "VA-Ablation-pico-v11-in1k",
         "VA-Ablation-pico-v11-in1k-lightA",
         "VA-Ablation-pico-v11-in1k-lightB",
@@ -108,6 +110,12 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
             "--compile-mode",
             default="default",
             choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+        )
+    if variants == ("pico-300-lightA-lr40-wd015-cooldown271",):
+        parser.add_argument(
+            "--clean-augment-from-epoch",
+            type=int,
+            help="Disable GPU RandAugment and MixUp starting at this one-based epoch",
         )
     parser.add_argument("--initialize-only", action="store_true")
     parser.add_argument("--eval-every", type=int, default=5)
@@ -142,6 +150,12 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
             parser.error(f"--{option.replace('_', '-')} must be positive")
     if args.stop_after_epoch is not None and not 1 <= args.stop_after_epoch < args.epochs:
         parser.error("--stop-after-epoch must be between 1 and --epochs minus 1")
+    clean_from = getattr(args, "clean_augment_from_epoch", None)
+    if clean_from is not None:
+        if not 1 <= clean_from <= args.epochs:
+            parser.error("--clean-augment-from-epoch must be between 1 and --epochs")
+        if not args.gpu_randaugment:
+            parser.error("--clean-augment-from-epoch requires --gpu-randaugment")
     # Preserve explicit historical microbatch commands. A plain invocation now targets 1024.
     resume_recipe = {}
     if (
@@ -718,6 +732,26 @@ def summarize(root: Path, contract: dict[str, Any]) -> dict[str, Any] | None:
     return summary
 
 
+def _epoch_train_callback(
+    train_epoch: Callable[..., dict[str, float]],
+    recipe: dict[str, Any],
+    loader: DataLoader[Any],
+    epoch: int,
+    *,
+    first_epoch: bool,
+) -> Callable[..., dict[str, float]]:
+    if "clean_augment_from_epoch" not in recipe:
+        return train_epoch
+    clean_from = recipe["clean_augment_from_epoch"]
+    clean = clean_from is not None and epoch >= clean_from
+    if clean and (epoch == clean_from or first_epoch):
+        # Only CUDA prefetch reads this setting. The persistent crop/flip workers
+        # and the GPU normalization path continue to process every batch.
+        loader.gpu_randaugment = False
+        print(f"epoch={epoch} Clean Cooldown active (RandAugment OFF, MixUp OFF)", flush=True)
+    return partial(train_epoch, mix_prob=0.0 if clean else recipe["mix_prob"])
+
+
 def should_evaluate(epoch: int, *, epochs: int, eval_every: int, eval_dense_from: int) -> bool:
     return epoch in (1, epochs) or epoch % eval_every == 0 or epoch >= eval_dense_from
 
@@ -895,9 +929,12 @@ def _run_job_with_loaders(
                     flush=True,
                 )
 
+        train_epoch_callback = _epoch_train_callback(
+            bindings.train_epoch, recipe, train_loader, epoch_number, first_epoch=epoch == start_epoch
+        )
         optimizer._va_observe_batch = observe_batch
         train, optimizer_steps = checkpoint_runtime.train_epoch_with_step_count(
-            bindings.train_epoch,
+            train_epoch_callback,
             model,
             runtime,
             train_loader,

@@ -1,7 +1,6 @@
 """Train the seed-501 ImageNet-1K pico-v11 model."""
 
 from argparse import Namespace
-from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,7 +11,7 @@ import va_imagenet100_runtime as runtime
 
 from alphabet.gpu_policy import apply_gpu_policy
 
-VARIANT = "pico-600-lightA-lr40-wd02"
+VARIANT = "pico-300-lightA-lr40-wd015-cooldown271"
 INIT = Path(__file__).with_name("pico_v11_seed501_init.pt")
 INIT_SHA = "c49edc4755ddeffaca127863dd709f890212395a5ec49f1036bcee4d12fb13dd"
 
@@ -46,16 +45,17 @@ def contract(args: Namespace) -> dict:
         learning_rate=0.004,
         min_lr=1e-6,
         warmup_epochs=20,
-        weight_decay=0.02,
+        weight_decay=0.015,
         modal_learning_rate_multiplier=1 / 3,
         pole_geometry_learning_rate_multiplier=1.0,
         drop_path_rate=0.0,
-        ema_decay=0.99985,
+        ema_decay=0.9998,
         ema_warmup=True,
         evaluate_first_epoch=True,
         label_smoothing=0.05,
         mixup_alpha=0.1,
         mix_prob=0.3,
+        clean_augment_from_epoch=args.clean_augment_from_epoch,
         cutmix=False,
         randaugment_num_ops=2,
         randaugment_magnitude=3,
@@ -88,7 +88,7 @@ if __name__ == "__main__":
             contract=contract,
             build_optimizer=builder.build_optimizer,
             prepare_model=runtime.prepare_model,
-            train_epoch=partial(augment.train_epoch, mix_prob=0.3),
+            train_epoch=augment.train_epoch,
             evaluate=runtime.evaluate,
             wandb_model_metrics=runtime.wandb_model_metrics,
             summarize=runtime.summarize,

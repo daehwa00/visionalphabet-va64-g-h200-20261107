@@ -123,6 +123,9 @@ def mix_batch(
     else:
         mixing = float(mixup_generator.beta(mixup_alpha, mixup_alpha))
         mixed_inputs = mixing * inputs + (1.0 - mixing) * inputs[permutation]
+        # Keep the same strides as unmixed batches for the compiled model.
+        if inputs.is_contiguous(memory_format=torch.channels_last):
+            mixed_inputs = mixed_inputs.contiguous(memory_format=torch.channels_last)
     return mixed_inputs, permuted_targets, mixing
 
 
