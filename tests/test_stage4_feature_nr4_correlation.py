@@ -17,6 +17,7 @@ from alphabet.terminal_imaginary_correlation import (
     normalize_pointwise_nr4_correlation,
     pointwise_nr4_correlation,
 )
+from alphabet.triton_bidirectional_product_scan import triton_bidirectional_product_scan
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -116,6 +117,22 @@ def _pointwise_inputs(device, dtype, height, width, modes):
         for _ in range(2)
     )
     return *poles, drive.to(dtype).requires_grad_()
+
+
+def test_first_axis_scan_accepts_triton_only_and_preserves_autograd() -> None:
+    pole, _, drive = _pointwise_inputs("cpu", torch.float32, 5, 7, 13)
+    source = drive.chunk(2, dim=-1)
+    default_states = triton_bidirectional_product_scan(pole, source)
+    forced_states = triton_bidirectional_product_scan(pole, source, triton_only=True)
+    for actual, expected in zip(forced_states, default_states, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    inputs = (drive, *pole)
+    default_grads = torch.autograd.grad(
+        sum(value.square().sum() for value in default_states), inputs,
+    )
+    forced_grads = torch.autograd.grad(sum(value.square().sum() for value in forced_states), inputs)
+    for actual, expected in zip(forced_grads, default_grads, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")

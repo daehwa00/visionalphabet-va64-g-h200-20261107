@@ -30,6 +30,7 @@ _NUM_WARPS = 4
 
 class _AutogradContext(Protocol):
     saved_tensors: tuple[Tensor, ...]
+    triton_only: bool
 
     def save_for_backward(self, *tensors: Tensor) -> None: ...
 
@@ -337,6 +338,7 @@ def _forward_op(
     gamma_imag: Tensor,
     source_real: Tensor,
     source_imag: Tensor,
+    triton_only: bool = False,  # noqa: FBT001, FBT002
 ) -> BidirectionalField:
     pole = decay_real, decay_imag, gamma_real, gamma_imag
     source = source_real, source_imag
@@ -345,7 +347,7 @@ def _forward_op(
     _validate(*pole, *source)
     if not source_real.is_cuda:
         return bidirectional_product_scan_reference(pole, source)
-    if general_scans_enabled(forward=True):
+    if not triton_only and general_scans_enabled(forward=True):
         general_states = try_general_horizontal_forward(pole, source)
         if general_states is not None:
             # This custom op returns independent tensors. The planes op can
@@ -428,11 +430,12 @@ def _launch_backward(
     launch_name: str,  # noqa: ARG001
     source_gradient_buffer: Tensor | None = None,
     coarse_even_odd: bool = False,
+    triton_only: bool = False,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     source_real, source_imag = source
     batch, height, width, modes = source_real.shape
     line_count = batch * height
-    if states is not None and general_scans_enabled():
+    if not triton_only and states is not None and general_scans_enabled():
         general_grads = try_general_horizontal_backward(pole, source, states, output_gradients)
         if general_grads is not None:
             *pole_grads, packed_grad = general_grads
@@ -501,6 +504,7 @@ def _backward_op(
     grad_positive_imag: Tensor,
     grad_negative_real: Tensor,
     grad_negative_imag: Tensor,
+    triton_only: bool = False,  # noqa: FBT001, FBT002
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     pole = decay_real, decay_imag, gamma_real, gamma_imag
     source = source_real, source_imag
@@ -511,6 +515,7 @@ def _backward_op(
         (positive_real, positive_imag, negative_real, negative_imag),
         (grad_positive_real, grad_positive_imag, grad_negative_real, grad_negative_imag),
         launch_name=BACKWARD_LAUNCH_NAME,
+        triton_only=triton_only,
     )
 
 
@@ -541,10 +546,11 @@ def _recomputed_backward_op(  # pyright: ignore[reportUnusedFunction]
 
 def _setup_context(
     ctx: _AutogradContext,
-    inputs: tuple[Tensor, ...],
+    inputs: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, bool],
     output: BidirectionalField,
 ) -> None:
-    ctx.save_for_backward(*inputs, *output)
+    *tensors, ctx.triton_only = inputs
+    ctx.save_for_backward(*tensors, *output)
 
 
 def _backward(
@@ -572,15 +578,17 @@ def _backward(
                 (differentiable[0], differentiable[1], differentiable[2], differentiable[3]),
                 (differentiable[4], differentiable[5]),
             )
-            return torch.autograd.grad(outputs, differentiable, gradients)
-    return _backward_op(
+            return (*torch.autograd.grad(outputs, differentiable, gradients), None)
+    grads = _backward_op(
         *inputs,
         positive_real,
         positive_imag,
         negative_real,
         negative_imag,
         *gradients,
+        ctx.triton_only,
     )
+    return (*grads, None)
 
 
 torch.library.register_autograd(
@@ -593,9 +601,11 @@ torch.library.register_autograd(
 def triton_bidirectional_product_scan(
     pole: tuple[Tensor, Tensor, Tensor, Tensor],
     source: ComplexField,
+    *,
+    triton_only: bool = False,
 ) -> BidirectionalField:
     """Return positive and negative horizontal states without duplicate dispatch."""
-    return _forward_op(*pole, *source)
+    return _forward_op(*pole, *source, triton_only)
 
 
 __all__ = ["triton_bidirectional_product_scan"]
