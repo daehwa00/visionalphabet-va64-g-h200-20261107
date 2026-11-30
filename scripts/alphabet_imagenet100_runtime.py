@@ -65,7 +65,9 @@ class RunnerBindings:
     close_evaluator: Callable[[], None] | None = None
 
 
-def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse.Namespace:
+def parse_args(
+    *, variants: tuple[str, ...], seeds: tuple[int, ...], stage4_feature_flag: bool = False,
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", type=torch.device, default=torch.device("cuda"))
     parser.add_argument("--arm", choices=("auto", "hopper_fp8_resident", "hopper_bf16_split"))
@@ -84,6 +86,17 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
         default="bfloat16",
     )
     parser.add_argument("--initialize-only", action="store_true")
+    if stage4_feature_flag:
+        from alphabet_model_builder import parse_nr4_feature_stages
+
+        parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
+        parser.add_argument(
+            "--nr4-feature-stages",
+            type=parse_nr4_feature_stages,
+            default=(),
+            metavar="STAGES",
+            help="Enable feature NR4 correlation in stages 3, 4, or 3,4 (default: off)",
+        )
     parser.add_argument("--eval-every", type=int, default=1)
     parser.add_argument("--eval-dense-from", type=int)
     parser.add_argument("--checkpoint-every", type=int, default=1)

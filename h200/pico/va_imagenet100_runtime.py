@@ -22,6 +22,7 @@ import imagenet100_data_runtime as data_runtime
 import numpy as np
 import torch
 from alphabet_model_builder import model_config as default_model_config
+from alphabet_model_builder import parse_nr4_feature_stages
 from h200_telemetry import Telemetry
 from torch import Tensor, nn
 from torch.nn import functional
@@ -114,6 +115,19 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
     if variants == ("pico-300-lightA-lr40-wd015-cooldown271",):
         parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
         parser.add_argument(
+            "--nr4-feature-stages",
+            type=parse_nr4_feature_stages,
+            default=(),
+            metavar="STAGES",
+            help="Enable feature NR4 correlation in stages 3, 4, or 3,4 (default: off)",
+        )
+        parser.add_argument(
+            "--rrc-scale-min",
+            type=float,
+            default=data_runtime.DEFAULT_RRC_SCALE_MIN,
+            help="Minimum RandomResizedCrop area fraction (default: %(default)s)",
+        )
+        parser.add_argument(
             "--clean-augment-from-epoch",
             type=int,
             help="Disable GPU RandAugment and MixUp starting at this one-based epoch",
@@ -133,6 +147,8 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
         help="Resume the existing epoch checkpoint (also automatic)",
     )
     args = parser.parse_args()
+    if hasattr(args, "rrc_scale_min") and not 0.0 < args.rrc_scale_min <= 1.0:
+        parser.error("--rrc-scale-min must be in (0, 1]")
     if getattr(args, "clean_loader_workers", False) and not args.compact_manifest:
         parser.error("--clean-loader-workers requires --compact-manifest")
     if getattr(args, "gpu_randaugment", False) and not args.fast_gpu_augment:
@@ -807,10 +823,13 @@ def _run_job_with_loaders(
     build_model = bindings.build_model
     if recipe.get("stage4_feature_nr4_correlation", False):
         build_model = partial(build_model, stage4_feature_nr4_correlation=True)
+    if recipe.get("nr4_feature_stages"):
+        build_model = partial(build_model, nr4_feature_stages=tuple(recipe["nr4_feature_stages"]))
     model = build_model(variant, bindings.model_config(**contract["model"])).to(device)
     model = bindings.prepare_model(model, recipe)
     training_generator = torch.Generator().manual_seed(seed)
     mixup_generator = np.random.default_rng(seed)
+    crop_options = {"rrc_scale_min": recipe["rrc_scale_min"]} if "rrc_scale_min" in recipe else {}
     train_loader, validation_loader = data_runtime.loaders(
         data_root,
         batch_size=recipe["batch_size"],
@@ -832,6 +851,7 @@ def _run_job_with_loaders(
         gpu_randaugment=recipe.get("gpu_randaugment", False),
         tensor_crop=recipe.get("tensor_crop", False),
         clean_loader_workers=recipe.get("clean_loader_workers", False),
+        **crop_options,
     )
     cleanup.callback(data_runtime.close_persistent_loader, train_loader)
     cleanup.callback(data_runtime.close_persistent_loader, validation_loader)

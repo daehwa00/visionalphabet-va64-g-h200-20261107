@@ -43,6 +43,9 @@ class SameResolutionPoleScanBlock(nn.Module):
     A coarsening stage merges collapsed pole memory with an S2D carry before
     PostFusion.  At unchanged resolution the corresponding carry is the input
     excitation itself; every other learned operation remains the same.
+
+    Opt-in feature NR4 substitutes normalized pointwise correlation for the
+    four scan paths entering the existing collapse.
     """
 
     def __init__(

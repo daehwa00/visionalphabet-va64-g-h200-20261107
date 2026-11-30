@@ -266,19 +266,20 @@ def _build_backbone(
     depth: tuple[int, int, int, int],
     *,
     post_hidden_ratio: float,
-    stage4_feature_nr4_correlation: bool,
+    nr4_feature_stages: tuple[int, ...],
 ) -> PackedVA128Backbone:
     source = _FourStageBackbone(config, excitation_modes, poles, post_hidden_ratio)
     blocks = {}
     extras = {}
-    for name, resolution, width, pole_modes, count in zip(
+    stages = zip(
         STAGE_NAMES,
         RESOLUTIONS,
         excitation_modes,
         poles,
         depth,
         strict=True,
-    ):
+    )
+    for stage_number, (name, resolution, width, pole_modes, count) in enumerate(stages, start=1):
         stage = getattr(source, name)
         stage_blocks = []
         for _ in range(max(1, count - 1)):
@@ -289,7 +290,7 @@ def _build_backbone(
                 kernel_size=KERNEL_SIZE,
                 pole_template=stage,
                 post_hidden=round(post_hidden_ratio * width),
-                feature_nr4_correlation=stage4_feature_nr4_correlation and name == STAGE_NAMES[-1],
+                feature_nr4_correlation=stage_number in nr4_feature_stages,
             )
             block.path_collapse = PathOnlyCollapse(pole_modes, path_hidden=PATH_HIDDEN)
             stage_blocks.append(block)
@@ -305,6 +306,15 @@ def model_config(*, output_dim: int = 100) -> ComplexScanConfig:
     return ComplexScanConfig(output_dim=output_dim, stem_strides=(2, 2))
 
 
+def parse_nr4_feature_stages(value: str) -> tuple[int, ...]:
+    if not value.strip():
+        return ()
+    parts = tuple(sorted(part.strip() for part in value.split(",")))
+    if parts not in (("3",), ("4",), ("3", "4")):
+        raise ValueError("NR4 feature stages must be 3, 4, or 3,4")
+    return tuple(int(part) for part in parts)
+
+
 def build_dw_terminal_rmsnorm(
     config: ComplexScanConfig | None = None,
     *,
@@ -317,16 +327,22 @@ def build_dw_terminal_rmsnorm(
     forward_vertical_only: bool = False,
     non_redundant_four_directions: bool = False,
     stage4_feature_nr4_correlation: bool = False,
+    nr4_feature_stages: tuple[int, ...] = (),
 ) -> VisionAlphabetIN100:
     """Build VA-Ablation-10-dw-terminal-rmsnorm with a terminal affine head."""
     active_config = config if config is not None else model_config()
+    stages = set(nr4_feature_stages)
+    if stages - {3, 4}:
+        raise ValueError("NR4 feature correlation is available in stages 3 and 4")
+    if stage4_feature_nr4_correlation:
+        stages.add(4)
     backbone = _build_backbone(
         active_config,
         tuple(c // 2 for c in channels),
         poles,
         depth,
         post_hidden_ratio=post_hidden_ratio,
-        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
+        nr4_feature_stages=tuple(sorted(stages)),
     )
     for module in backbone.modules():
         if isinstance(module, FactorizedComplexConv2dReader):

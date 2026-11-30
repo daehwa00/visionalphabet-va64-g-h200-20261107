@@ -193,16 +193,25 @@ def dataset_digest(root: Path) -> tuple[str, int, int]:
     return digest.hexdigest(), train_count, validation_count
 
 
+DEFAULT_RRC_SCALE_MIN = 0.08
+
+
 def transforms_for_imagenet100(
-    *, randaugment_magnitude=9, randaugment_num_ops=2, random_erasing_prob=0.25
+    *,
+    randaugment_magnitude=9,
+    randaugment_num_ops=2,
+    random_erasing_prob=0.25,
+    rrc_scale_min: float = DEFAULT_RRC_SCALE_MIN,
 ) -> tuple[transforms.Compose, transforms.Compose]:
+    if not 0.0 < rrc_scale_min <= 1.0:
+        raise ValueError("RRC scale minimum must be in (0, 1]")
     mean = (0.485, 0.456, 0.406)
     standard_deviation = (0.229, 0.224, 0.225)
     train = transforms.Compose(
         [
             transforms.RandomResizedCrop(
                 224,
-                scale=(0.08, 1.0),
+                scale=(rrc_scale_min, 1.0),
                 interpolation=InterpolationMode.BICUBIC,
             ),
             transforms.RandomHorizontalFlip(),
@@ -247,6 +256,7 @@ def loaders(
     train_persistent_workers: bool = True,
     randaugment_magnitude: int = 9,
     randaugment_num_ops: int = 2,
+    rrc_scale_min: float = DEFAULT_RRC_SCALE_MIN,
     color_jitter: float = 0.0,
     random_erasing_prob: float = 0.25,
     compact_manifest: bool = False,
@@ -263,6 +273,7 @@ def loaders(
     train_transform, evaluation_transform = transforms_for_imagenet100(
         randaugment_magnitude=randaugment_magnitude,
         randaugment_num_ops=randaugment_num_ops,
+        rrc_scale_min=rrc_scale_min,
         random_erasing_prob=random_erasing_prob,
     )
     if compact_manifest:

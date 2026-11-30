@@ -1,18 +1,25 @@
-"""Pointwise Stage 4 NR4 values, normalization and packed pico-v11 integration."""
+"""Pointwise feature NR4 values, normalization and packed pico-v11 integration."""
 
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
-from alphabet_model_builder import VisionAlphabetIN100, build_dw_terminal_rmsnorm, model_config
+from alphabet_model_builder import (
+    VisionAlphabetIN100,
+    build_dw_terminal_rmsnorm,
+    model_config,
+    parse_nr4_feature_stages,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from alphabet.terminal_imaginary_correlation import (
     _pointwise_nr4_correlation,
+    _pointwise_nr4_correlation_kernel,
     _pointwise_nr4_correlation_reference,
     normalize_pointwise_nr4_correlation,
     pointwise_nr4_correlation,
@@ -135,10 +142,49 @@ def test_first_axis_scan_accepts_triton_only_and_preserves_autograd() -> None:
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("resolution", [7, 14])
+def test_pointwise_nr4_offline_sm90_build(resolution) -> None:
+    compiler = pytest.importorskip("triton.compiler", reason="requires the NVIDIA Triton compiler")
+    backend = pytest.importorskip("triton.backends.compiler")
+    kernel = _pointwise_nr4_correlation_kernel
+    modes = 64
+    rows = 1 << (resolution - 1).bit_length()
+    q_row_stride = resolution * 8 * modes
+    q_site_stride = 8 * modes
+    for backward in (False, True):
+        y_stride, x_stride = (
+            (q_site_stride, q_row_stride) if backward else (q_row_stride, q_site_stride)
+        )
+        for transposed in (False, True):
+            constants = {
+                "height": resolution,
+                "width": resolution,
+                "modes": modes,
+                "state_strides": (resolution**2 * modes, resolution * modes, modes, 1),
+                "correlation_strides": (
+                    resolution * q_row_stride, y_stride, x_stride, 2 * modes, 2, 1,
+                ),
+                "block_rows": rows,
+                "block_cols": 32,
+                "transposed": transposed,
+                "backward": backward,
+            }
+            signature = {
+                name: "constexpr" if name in constants else "*fp32" for name in kernel.arg_names
+            }
+            binary = compiler.compile(
+                compiler.ASTSource(kernel, signature, constexprs=constants),
+                target=backend.GPUTarget("cuda", 90, 32),
+                options={"num_warps": 1, "enable_fp_fusion": False},
+            )
+            assert binary.asm["cubin"].startswith(b"\x7fELF")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
 @pytest.mark.parametrize(("dtype", "height", "width", "modes"), [
     (torch.float32, 5, 7, 13),
     (torch.bfloat16, 7, 7, 64),
+    (torch.bfloat16, 14, 14, 64),
 ])
 def test_pointwise_nr4_cuda_eager_and_fullgraph_parity(dtype, height, width, modes) -> None:
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
@@ -195,7 +241,7 @@ def pico_builder() -> Iterator[Callable[..., VisionAlphabetIN100]]:
     threads = torch.get_num_threads()
     torch.set_num_threads(2)
 
-    def build(**kwargs: bool) -> VisionAlphabetIN100:
+    def build(**kwargs: bool | tuple[int, ...]) -> VisionAlphabetIN100:
         torch.manual_seed(501)
         model = build_dw_terminal_rmsnorm(
             model_config(output_dim=1000),
@@ -220,8 +266,9 @@ def pico_builder() -> Iterator[Callable[..., VisionAlphabetIN100]]:
 
 def test_pico_default_is_bit_identical_and_opt_in_preserves_model(pico_builder) -> None:
     baseline = pico_builder()
-    disabled = pico_builder(stage4_feature_nr4_correlation=False)
+    disabled = pico_builder(stage4_feature_nr4_correlation=False, nr4_feature_stages=())
     enabled = pico_builder(stage4_feature_nr4_correlation=True)
+    explicit_stage4 = pico_builder(nr4_feature_stages=(4,))
     enabled_blocks = [
         name for name, block in enabled.named_modules()
         if getattr(block, "feature_nr4_correlation", False)
@@ -229,7 +276,7 @@ def test_pico_default_is_bit_identical_and_opt_in_preserves_model(pico_builder) 
     assert enabled_blocks == ["backbone.same_resolution_blocks.7"]
     assert sum(p.numel() for p in enabled.parameters()) == 1_446_088
     assert enabled.backbone.descriptor_dim == 512
-    for model in (disabled, enabled):
+    for model in (disabled, enabled, explicit_stage4):
         expected = baseline.state_dict()
         assert model.state_dict().keys() == expected.keys()
         assert all(torch.equal(t, expected[key]) for key, t in model.state_dict().items())
@@ -238,6 +285,7 @@ def test_pico_default_is_bit_identical_and_opt_in_preserves_model(pico_builder) 
     inputs = torch.randn(2, 3, 224, 224)
     with torch.no_grad():
         assert torch.equal(baseline(inputs)[0], disabled(inputs)[0])
+        assert torch.equal(enabled(inputs)[0], explicit_stage4(inputs)[0])
 
     activations = []
 
@@ -260,6 +308,85 @@ def test_pico_default_is_bit_identical_and_opt_in_preserves_model(pico_builder) 
     print(f"Block 0 activation RMS={activation_rms:.6g}, activation gradient RMS={grad_rms:.6g}")  # noqa: T201
 
 
+@pytest.mark.parametrize(("value", "stages"), [("", ()), ("4", (4,)), ("3,4", (3, 4))])
+def test_parse_nr4_feature_stages(value, stages) -> None:
+    assert parse_nr4_feature_stages(value) == stages
+
+
+@pytest.mark.parametrize("value", ["2", "3,3", "3,", "all"])
+def test_reject_invalid_nr4_feature_stages(value) -> None:
+    with pytest.raises(ValueError, match="NR4 feature stages"):
+        parse_nr4_feature_stages(value)
+
+
+def test_stage34_nr4_placement_and_backward(pico_builder) -> None:
+    baseline = pico_builder()
+    model = pico_builder(nr4_feature_stages=(3, 4))
+    enabled = {
+        name: block
+        for name, block in model.named_modules()
+        if getattr(block, "feature_nr4_correlation", False)
+    }
+    assert set(enabled) == {
+        "backbone.same_resolution_blocks.14",
+        "backbone.same_resolution_blocks.7",
+        *(f"backbone.extra_same_resolution_blocks.14.{i}" for i in range(4)),
+    }
+    assert sum(p.numel() for p in baseline.parameters()) == 1_446_088
+    assert sum(p.numel() for p in model.parameters()) == 1_446_088
+    assert model.backbone.descriptor_dim == 512
+    expected = baseline.state_dict()
+    model.load_state_dict(expected, strict=True)
+    assert all(torch.equal(t, expected[key]) for key, t in model.state_dict().items())
+
+    activations = {}
+
+    def capture(name):
+        def hook(_module, _inputs, output):
+            output.retain_grad()
+            activations[name] = output
+
+        return hook
+
+    with ExitStack() as hooks:
+        for name, block in enabled.items():
+            assert block.pole_modes == 64
+            hooks.enter_context(block.register_forward_hook(capture(name)))
+        logits = model(torch.randn(2, 3, 224, 224))[0]
+    loss = torch.nn.functional.cross_entropy(logits, torch.tensor([1, 2]))
+    loss.backward()
+    assert loss.isfinite()
+    assert activations.keys() == enabled.keys()
+    for name, activation in activations.items():
+        shape = (2, 7, 7, 128) if name.endswith(".7") else (2, 14, 14, 80)
+        assert activation.shape == shape
+        assert activation.grad.isfinite().all()
+        activation_rms = activation.detach().float().square().mean().sqrt().item()
+        grad_rms = activation.grad.float().square().mean().sqrt().item()
+        assert 0.05 < activation_rms < 10.0
+        assert 1e-8 < grad_rms < 1.0
+        print(f"{name}: activation RMS={activation_rms:.6g}, grad RMS={grad_rms:.6g}")  # noqa: T201
+    grads = [p.grad for p in model.parameters() if p.requires_grad]
+    assert len(grads) == 191
+    assert all(g is not None and g.isfinite().all() and g.count_nonzero() for g in grads)
+
+
+def test_stage34_model_compiles_fullgraph_forward_and_backward(pico_builder) -> None:
+    torch.compiler.reset()
+    model = pico_builder(nr4_feature_stages=(3, 4)).train()
+    compiled = torch.compile(model, fullgraph=True, dynamic=False, backend="aot_eager")
+    inputs = torch.randn(2, 3, 224, 224).contiguous(memory_format=torch.channels_last)
+    targets = torch.tensor([1, 2])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = compiled(inputs)[0]
+        loss = torch.nn.functional.cross_entropy(logits, targets)
+    loss.backward()
+    assert loss.isfinite()
+    grads = [p.grad for p in model.parameters() if p.requires_grad]
+    assert len(grads) == 191
+    assert all(g is not None and g.isfinite().all() and g.count_nonzero() for g in grads)
+
+
 def test_stage4_nr4_block_compiles_fullgraph_with_bfloat16(pico_builder) -> None:
     block = pico_builder(stage4_feature_nr4_correlation=True).backbone.same_resolution_blocks["7"]
     compiled = torch.compile(block, fullgraph=True, dynamic=False, backend="aot_eager")
@@ -274,12 +401,13 @@ def test_stage4_nr4_block_compiles_fullgraph_with_bfloat16(pico_builder) -> None
     )
 
 
-def test_pico_seed501_archive_strict_load(pico_builder) -> None:
+@pytest.mark.parametrize("stages", [(4,), (3, 4)])
+def test_pico_seed501_archive_strict_load(pico_builder, stages) -> None:
     archive = os.environ.get("VA_PICO_INIT_ARCHIVE")
     if archive is None:
         pytest.skip("seed-501 archive is kept on the training server")
     state = torch.load(Path(archive), map_location="cpu", weights_only=True)
     assert state["seed"] == 501
-    model = pico_builder(stage4_feature_nr4_correlation=True)
+    model = pico_builder(nr4_feature_stages=stages)
     model.load_state_dict(state["model"], strict=True)
     assert all(torch.equal(t, state["model"][key]) for key, t in model.state_dict().items())

@@ -1,10 +1,12 @@
 # ruff: noqa: SLF001
 """Check the H200 NR4 operator and seed-501 model before touching the dataset."""
 
+import argparse
 from time import perf_counter
 from unittest.mock import patch
 
 import torch
+from alphabet_model_builder import parse_nr4_feature_stages
 from train import build
 from va_imagenet100_runtime import prepare_model
 
@@ -50,16 +52,22 @@ def verify_operator(dtype: torch.dtype, height: int, width: int, modes: int) -> 
         torch.testing.assert_close(grad, reference, rtol=rtol, atol=atol)
 
 
-def verify_model() -> None:
+def verify_model(stages: tuple[int, ...]) -> None:
     torch.manual_seed(501)
-    model = build(stage4_feature_nr4_correlation=True).to("cuda")
+    model = build(nr4_feature_stages=stages).to("cuda")
     if sum(p.numel() for p in model.parameters()) != 1_446_088:
         raise RuntimeError("Unexpected pico-v11 parameter count")
     blocks = [
         name for name, block in model.named_modules()
         if getattr(block, "feature_nr4_correlation", False)
     ]
-    if model.backbone.descriptor_dim != 512 or blocks != ["backbone.same_resolution_blocks.7"]:
+    expected_blocks = set()
+    if 3 in stages:
+        expected_blocks.add("backbone.same_resolution_blocks.14")
+        expected_blocks.update(f"backbone.extra_same_resolution_blocks.14.{i}" for i in range(4))
+    if 4 in stages:
+        expected_blocks.add("backbone.same_resolution_blocks.7")
+    if model.backbone.descriptor_dim != 512 or set(blocks) != expected_blocks:
         raise RuntimeError("Unexpected pico-v11 descriptor or NR4 block placement")
     model = prepare_model(model, {"channels_last": True}).train()
     # Exercise Dynamo and the AOT backward without a cold full-model Inductor build.
@@ -73,31 +81,38 @@ def verify_model() -> None:
         loss = torch.nn.functional.cross_entropy(logits, targets)
     loss.backward()
     gradients = [p.grad for p in model.parameters() if p.requires_grad]
-    if any(grad is None for grad in gradients):
-        raise RuntimeError("Missing gradient in the compiled pico-v11 model")
-    if not torch.stack([loss.isfinite(), *(g.isfinite().all() for g in gradients)]).all().item():
-        raise RuntimeError("Nonfinite loss or gradient in the compiled pico-v11 model")
+    if len(gradients) != 191 or any(grad is None for grad in gradients):
+        raise RuntimeError("Expected 191 gradients in the compiled pico-v11 model")
+    checks = [loss.isfinite(), *(g.isfinite().all() & g.ne(0).any() for g in gradients)]
+    if not torch.stack(checks).all().item():
+        raise RuntimeError("Nonfinite loss or nonfinite/zero gradient in compiled pico-v11")
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nr4-feature-stages", type=parse_nr4_feature_stages, default=())
+    stages = parser.parse_args().nr4_feature_stages
     start = perf_counter()
     if (
         torch.cuda.get_device_capability() != (9, 0)
         or "H200" not in torch.cuda.get_device_name()
         or not torch.cuda.is_bf16_supported()
     ):
-        raise RuntimeError("Option B preflight requires an H200 with BF16 support")
+        raise RuntimeError("Pico-v11 preflight requires an H200 with BF16 support")
     apply_gpu_policy(allow_fp8=False, overwrite=True)
     # The reference's complex einsum uses batched matmul. TF32 would make this
     # a comparison of different precisions rather than an FP32 parity check.
     torch.set_float32_matmul_precision("highest")
-    verify_operator(torch.float32, 5, 7, 13)
-    verify_operator(torch.bfloat16, 7, 7, 64)
-    print("Option B FP32/BF16 Triton operator parity passed", flush=True)  # noqa: T201
+    if stages:
+        verify_operator(torch.float32, 5, 7, 13)
+        for stage, resolution in ((3, 14), (4, 7)):
+            if stage in stages:
+                verify_operator(torch.bfloat16, resolution, resolution, 64)
+        print(f"NR4 FP32/BF16 Triton parity passed for stages {stages}", flush=True)  # noqa: T201
     torch.set_float32_matmul_precision("high")
-    verify_model()
+    verify_model(stages)
     torch.cuda.synchronize()
-    print(f"Option B preflight passed in {perf_counter() - start:.1f}s", flush=True)  # noqa: T201
+    print(f"Pico-v11 preflight passed in {perf_counter() - start:.1f}s", flush=True)  # noqa: T201
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ def build(
     config: builder.ComplexScanConfig | None = None,
     *,
     stage4_feature_nr4_correlation: bool = False,
+    nr4_feature_stages: tuple[int, ...] = (),
 ) -> builder.VisionAlphabetIN100:
     if variant != VARIANT or sha256(INIT.read_bytes()).hexdigest() != INIT_SHA:
         raise ValueError("Unexpected variant or seed archive")
@@ -33,6 +34,7 @@ def build(
         factorized_reader=True,
         non_redundant_four_directions=True,
         stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
+        nr4_feature_stages=nr4_feature_stages,
     )
     for parent in list(model.modules()):
         if isinstance(parent, builder.ComplexScanStage):
@@ -78,6 +80,11 @@ def contract(args: Namespace) -> dict:
     result["runtime"].pop("hostname")
     if args.stage4_feature_nr4_correlation:
         result["recipe"]["stage4_feature_nr4_correlation"] = True
+    if args.nr4_feature_stages:
+        result["recipe"]["nr4_feature_stages"] = list(args.nr4_feature_stages)
+    # Historical contracts already imply the default crop range.
+    if args.rrc_scale_min != runtime.data_runtime.DEFAULT_RRC_SCALE_MIN:
+        result["recipe"]["rrc_scale_min"] = args.rrc_scale_min
     result["recipe"].pop("cpu_affinity")
     for key in ("loader_workers", "validation_loader_workers"):
         result["recipe"].pop(key)

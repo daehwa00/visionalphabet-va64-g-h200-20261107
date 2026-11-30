@@ -83,13 +83,30 @@ AblationModel = (
 )
 
 
-def _build(variant: str, config: ComplexScanConfig | None = None) -> builder.VisionAlphabetIN100:
+def _build(
+    variant: str,
+    config: ComplexScanConfig | None = None,
+    *,
+    stage4_feature_nr4_correlation: bool = False,
+    nr4_feature_stages: tuple[int, ...] = (),
+) -> builder.VisionAlphabetIN100:
     if variant != VARIANT:
         raise ValueError(f"unsupported variant: {variant}")
-    return build_variant(KEY, config)
+    return build_variant(
+        KEY,
+        config,
+        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
+        nr4_feature_stages=nr4_feature_stages,
+    )
 
 
-def build_variant(key: str, config: ComplexScanConfig | None = None) -> builder.VisionAlphabetIN100:
+def build_variant(
+    key: str,
+    config: ComplexScanConfig | None = None,
+    *,
+    stage4_feature_nr4_correlation: bool = False,
+    nr4_feature_stages: tuple[int, ...] = (),
+) -> builder.VisionAlphabetIN100:
     spec = {**BASE, **SPECS[key]}
     model = builder.build_dw_terminal_rmsnorm(
         config,
@@ -100,6 +117,8 @@ def build_variant(key: str, config: ComplexScanConfig | None = None) -> builder.
         factorized_reader=spec["factorized_reader"],
         forward_vertical_only=spec["forward_vertical_only"],
         non_redundant_four_directions=spec.get("non_redundant_four_directions", False),
+        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
+        nr4_feature_stages=nr4_feature_stages,
     )
     if spec["multiscale"]:
         model = builder.add_multiscale_readout(model)
@@ -162,6 +181,10 @@ def _contract(args: Namespace) -> dict[str, Any]:
         "terminal_input_norm": SPEC.get("terminal_input_norm", "none"),
         "terminal_rms_matching": SPEC.get("terminal_rms_matching", True),
     }
+    if getattr(args, "nr4_feature_stages", ()):
+        config["nr4_feature_stages"] = list(args.nr4_feature_stages)
+    if getattr(args, "stage4_feature_nr4_correlation", False):
+        config["stage4_feature_nr4_correlation"] = True
     if clean:
         config["correlation_axes"] = (
             "vertical conditional on horizontal scan; forward vertical direction for each of two horizontal directions"
@@ -237,7 +260,7 @@ def main() -> None:
 
     from alphabet.complex_scan_config import ComplexScanConfig
 
-    args = runtime.parse_args(variants=VARIANTS, seeds=SEEDS)
+    args = runtime.parse_args(variants=VARIANTS, seeds=SEEDS, stage4_feature_flag=True)
     if args.arm in ("hopper_fp8_resident", "hopper_bf16_split"):
         from alphabet.gpu_policy import apply_fixed_arm
 
@@ -253,7 +276,11 @@ def main() -> None:
             variants=VARIANTS,
             seeds=SEEDS,
             model_config=ComplexScanConfig,
-            build_model=_build,
+            build_model=partial(
+                _build,
+                stage4_feature_nr4_correlation=args.stage4_feature_nr4_correlation,
+                nr4_feature_stages=args.nr4_feature_stages,
+            ),
             contract=_contract,
             build_optimizer=_build_optimizer,
             prepare_model=runtime.prepare_model,
