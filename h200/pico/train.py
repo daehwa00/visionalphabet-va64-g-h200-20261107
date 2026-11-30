@@ -17,7 +17,10 @@ INIT_SHA = "c49edc4755ddeffaca127863dd709f890212395a5ec49f1036bcee4d12fb13dd"
 
 
 def build(
-    variant: str = VARIANT, config: builder.ComplexScanConfig | None = None
+    variant: str = VARIANT,
+    config: builder.ComplexScanConfig | None = None,
+    *,
+    stage4_feature_nr4_correlation: bool = False,
 ) -> builder.VisionAlphabetIN100:
     if variant != VARIANT or sha256(INIT.read_bytes()).hexdigest() != INIT_SHA:
         raise ValueError("Unexpected variant or seed archive")
@@ -29,11 +32,14 @@ def build(
         post_hidden_ratio=1.75,
         factorized_reader=True,
         non_redundant_four_directions=True,
+        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
     )
     for parent in list(model.modules()):
         if isinstance(parent, builder.ComplexScanStage):
             parent.enable_pole_unclamp_()
     state = torch.load(INIT, map_location="cpu", weights_only=True)
+    if state["seed"] != 501:
+        raise ValueError("Expected seed 501")
     model.load_state_dict(state["model"], strict=True)
     return model
 
@@ -70,6 +76,8 @@ def contract(args: Namespace) -> dict:
         schedule="optimizer-step linear warmup then cosine",
     )
     result["runtime"].pop("hostname")
+    if args.stage4_feature_nr4_correlation:
+        result["recipe"]["stage4_feature_nr4_correlation"] = True
     result["recipe"].pop("cpu_affinity")
     for key in ("loader_workers", "validation_loader_workers"):
         result["recipe"].pop(key)

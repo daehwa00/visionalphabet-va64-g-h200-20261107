@@ -24,6 +24,10 @@ from .product_scan_pipeline import (
     run_product_scan_path_collapse_planes_packed,
 )
 from .product_scan_reference import product_scan_full4_reference
+from .terminal_imaginary_correlation import (
+    normalize_pointwise_nr4_correlation,
+    pointwise_nr4_correlation,
+)
 
 if TYPE_CHECKING:
     from .complex_scan_types import ComplexField
@@ -50,6 +54,7 @@ class SameResolutionPoleScanBlock(nn.Module):
         kernel_size: int,
         pole_template: ComplexScanStage,
         post_hidden: int,
+        feature_nr4_correlation: bool = False,
     ) -> None:
         super().__init__()
         active_pole_modes = modes if pole_modes is None else pole_modes
@@ -58,6 +63,7 @@ class SameResolutionPoleScanBlock(nn.Module):
             raise ValueError(message)
         self.modes = int(modes)
         self.pole_modes = int(active_pole_modes)
+        self.feature_nr4_correlation = feature_nr4_correlation
         self.reader = FactorizedComplexConv2dReader(
             modes,
             self.pole_modes,
@@ -118,6 +124,9 @@ class SameResolutionPoleScanBlock(nn.Module):
     def collapsed_memory(self, real: Tensor, imag: Tensor) -> ComplexField:
         """Produce collapsed memory through the collapse's declared scan contract."""
         source, pole_x, pole_y = self._scan_contract(real, imag)
+        if self.feature_nr4_correlation:
+            memory = self._collapse_nr4(pole_x, pole_y, torch.cat(source, dim=-1))
+            return self._project_memory(*memory.chunk(2, dim=-1))
         packed_parameters = getattr(self.path_collapse, "packed_parameters", None)
         if callable(packed_parameters):
             active_parameters = cast(
@@ -164,20 +173,32 @@ class SameResolutionPoleScanBlock(nn.Module):
             return real, imag
         return self.memory_projection(real, imag)
 
+    def _collapse_nr4(
+        self, pole_x: PoleCoefficients, pole_y: PoleCoefficients, drive: Tensor,
+    ) -> Tensor:
+        correlation = normalize_pointwise_nr4_correlation(
+            pointwise_nr4_correlation(pole_x, pole_y, drive)
+        )
+        # The collapse consumes [B,H,W,dir,2P] with real modes before imaginary modes.
+        paths = correlation.transpose(-1, -2).flatten(-2).to(drive.dtype)
+        return self.path_collapse.forward_real_packed(paths)
+
     def _forward_packed(self, source: Tensor) -> Tensor:
         drive = self.reader(source)
         pole_x, pole_y = self.pole_scan.pole_coefficients((*drive.shape[:-1], self.pole_modes))
-        path_params = self.path_collapse.packed_parameters()
-        path_swiglu = bool(getattr(self.path_collapse, "path_swiglu", False))
-        if self.memory_projection is not None:
+        if self.feature_nr4_correlation:
+            memory = self._collapse_nr4(pole_x, pole_y, drive)
+            if self.memory_projection is not None:
+                memory = self.memory_projection.forward_packed(memory)
+        elif self.memory_projection is not None:
             memory_real, memory_imag = run_product_scan_path_collapse_planes_packed(
                 pole_x,
                 pole_y,
                 drive,
-                path_params,
+                self.path_collapse.packed_parameters(),
                 gain_normalization=self.pole_scan.product_gain_normalization,
                 memory_policy=self.pole_scan.scan_memory_policy,
-                path_swiglu=path_swiglu,
+                path_swiglu=bool(getattr(self.path_collapse, "path_swiglu", False)),
             )
             projected = self.memory_projection(memory_real, memory_imag)
             memory = torch.cat(projected, dim=-1) if isinstance(projected, tuple) else projected
@@ -186,10 +207,10 @@ class SameResolutionPoleScanBlock(nn.Module):
                 pole_x,
                 pole_y,
                 drive,
-                path_params,
+                self.path_collapse.packed_parameters(),
                 gain_normalization=self.pole_scan.product_gain_normalization,
                 memory_policy=self.pole_scan.scan_memory_policy,
-                path_swiglu=path_swiglu,
+                path_swiglu=bool(getattr(self.path_collapse, "path_swiglu", False)),
                 planar_output=False,
             )
         return self.post_fusion.forward_residual_packed(source, memory)

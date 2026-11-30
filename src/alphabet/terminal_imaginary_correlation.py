@@ -219,6 +219,223 @@ def _correlate(
     return re, im
 
 
+def _positive_axis_pointwise_correlation(pole: PoleTensors, source: SourcePair) -> Tensor:
+    """Form FP32 writes and updated states for a positive scan along axis 1."""
+    real, imag = source
+    ar, ai, gr, gi = (value.float().reshape(-1).contiguous() for value in pole)
+    ur, ui = gr * real - gi * imag, gr * imag + gi * real
+    sr_row, si_row = ur[:, 0], ui[:, 0]
+    real_rows, imag_rows = [sr_row], [si_row]
+    for ur_row, ui_row in zip(ur.unbind(1)[1:], ui.unbind(1)[1:], strict=True):
+        sr_row, si_row = (
+            ur_row + ar * sr_row - ai * si_row,
+            ui_row + ar * si_row + ai * sr_row,
+        )
+        real_rows.append(sr_row)
+        imag_rows.append(si_row)
+    sr, si = torch.stack(real_rows, dim=1), torch.stack(imag_rows, dim=1)
+    return torch.stack(
+        (2 * (ur * sr + ui * si) - ur.square() - ui.square(), 2 * (ur * si - ui * sr)),
+        dim=-1,
+    )
+
+
+def _pointwise_nr4_correlation_reference(
+    pole_x: PoleTensors, pole_y: PoleTensors, drive: Tensor,
+) -> Tensor:
+    """Evaluate the four paths entirely in PyTorch FP32 arithmetic."""
+    with torch.autocast(device_type=drive.device.type, enabled=False):
+        pole_x = cast("PoleTensors", tuple(value.float() for value in pole_x))
+        pole_y = cast("PoleTensors", tuple(value.float() for value in pole_y))
+        real, imag = drive.float().chunk(2, dim=-1)
+        xr, xi, x_rev_r, x_rev_i = bidirectional_product_scan_reference(pole_x, (real, imag))
+        yr, yi, y_rev_r, y_rev_i = bidirectional_product_scan_reference(
+            pole_y, (real.transpose(1, 2).contiguous(), imag.transpose(1, 2).contiguous()),
+        )
+        return torch.stack(
+            (
+                _positive_axis_pointwise_correlation(pole_y, (xr, xi)),
+                _positive_axis_pointwise_correlation(pole_y, (x_rev_r, x_rev_i)),
+                _positive_axis_pointwise_correlation(pole_x, (yr, yi)).transpose(1, 2),
+                _positive_axis_pointwise_correlation(pole_x, (y_rev_r, y_rev_i)).transpose(1, 2),
+            ),
+            dim=3,
+        )
+
+
+def pointwise_nr4_correlation(pole_x: PoleTensors, pole_y: PoleTensors, drive: Tensor) -> Tensor:
+    """Return FP32 Q in [B, H, W, direction, pole, Re/Im] order.
+
+    Paths are (X+ then Y+, X- then Y+, Y+ then X+, Y- then X+).
+    The second-axis write u and updated state s give Q = 2 * conj(u) * s - |u|².
+    """
+    if (
+        not drive.is_cuda or not min(drive.shape)
+        or max(drive.shape[1:3]) > 128 or drive.shape[0] > 65_535
+    ):
+        return _pointwise_nr4_correlation_reference(pole_x, pole_y, drive)
+    with torch.autocast(device_type=drive.device.type, enabled=False):
+        packed = drive.float().contiguous()
+        pole_x = cast("PoleTensors", tuple(value.float().reshape(1, 1, 1, -1) for value in pole_x))
+        pole_y = cast("PoleTensors", tuple(value.float().reshape(1, 1, 1, -1) for value in pole_y))
+        x_states = triton_bidirectional_product_scan(
+            pole_x, packed.chunk(2, dim=-1), triton_only=True,
+        )
+        y_states = triton_bidirectional_product_scan(
+            pole_y, packed.transpose(1, 2).contiguous().chunk(2, dim=-1), triton_only=True,
+        )
+        return _pointwise_nr4_correlation(
+            list(x_states), list(y_states), list(pole_x), list(pole_y),
+        )
+
+
+def normalize_pointwise_nr4_correlation(correlation: Tensor) -> Tensor:
+    """Divide each sample and pole by sqrt(mean(Q² over H,W,dir,Re/Im) + 1e-6)."""
+    return correlation * torch.rsqrt(correlation.square().mean((1, 2, 3, 5), keepdim=True) + 1e-6)
+
+
+@triton.jit
+def _pointwise_nr4_correlation_kernel(
+    forward_r, forward_i, reverse_r, reverse_i,
+    decay_r, decay_i, gain_r, gain_i,
+    correlation, grad_source, grad_pole,
+    height: tl.constexpr, width: tl.constexpr, modes: tl.constexpr,
+    state_strides: tl.constexpr, correlation_strides: tl.constexpr,
+    block_rows: tl.constexpr, block_cols: tl.constexpr,
+    transposed: tl.constexpr, backward: tl.constexpr,
+) -> None:
+    batch = tl.program_id(1).to(tl.int64)
+    direction = tl.program_id(2)
+    row = tl.arange(0, block_rows)[:, None]
+    col = tl.program_id(0) * block_cols + tl.arange(0, block_cols)
+    x, mode = col // modes, col % modes
+    columns: tl.constexpr = width * modes
+    valid = (row < height) & (col < columns)
+    source_offset = (
+        batch * state_strides[0] + row * state_strides[1]
+        + x * state_strides[2] + mode * state_strides[3]
+    )
+    xr = tl.load(tl.where(direction == 0, forward_r, reverse_r) + source_offset, valid, 0)
+    xi = tl.load(tl.where(direction == 0, forward_i, reverse_i) + source_offset, valid, 0)
+    ar = tl.where(row < height, tl.load(decay_r + mode), 1.0)
+    ai = tl.where(row < height, tl.load(decay_i + mode), 0.0)
+    gr, gi = tl.load(gain_r + mode), tl.load(gain_i + mode)
+    ur, ui = gr * xr - gi * xi, gr * xi + gi * xr
+    _, _, sr, si = tl.associative_scan((ar, ai, ur, ui), 0, _compose_complex)
+
+    # The Y-first scans produce [B, W, H, P] states. Map their sites back to H,W.
+    y_out, x_out, path = (x, row, direction + 2) if transposed else (row, x, direction)
+    q_offset = (
+        batch * correlation_strides[0] + y_out * correlation_strides[1]
+        + x_out * correlation_strides[2] + path * correlation_strides[3]
+        + mode * correlation_strides[4]
+    )
+    if backward:
+        re = tl.load(correlation + q_offset, valid, 0)
+        im = tl.load(correlation + q_offset + correlation_strides[5], valid, 0)
+        # Propagate dL/ds back through the recurrence with conjugated decay.
+        state_r, state_i = 2 * (re * ur - im * ui), 2 * (re * ui + im * ur)
+        _, _, dr, di = tl.associative_scan(
+            (ar, -ai, state_r, state_i), 0, _compose_complex, reverse=True,
+        )
+        # dL/du combines that recurrence adjoint and the explicit Q derivative.
+        wr = dr + 2 * (re * (sr - ur) + im * si)
+        wi = di + 2 * (re * (si - ui) - im * sr)
+        batches = tl.num_programs(1)
+        grad_offset = ((2 * direction * batches + batch) * height + row) * columns + col
+        tl.store(grad_source + grad_offset, gr * wr + gi * wi, valid)
+        tl.store(grad_source + grad_offset + batches * height * columns, gr * wi - gi * wr, valid)
+
+        prev = tl.broadcast_to(tl.maximum(row - 1, 0), (block_rows, block_cols))
+        pr, pi = tl.gather(sr, prev, 0), tl.gather(si, prev, 0)
+        recurrence = valid & (row > 0)
+        dar = tl.sum(tl.where(recurrence, dr * pr + di * pi, 0.0), 0)
+        dai = tl.sum(tl.where(recurrence, di * pr - dr * pi, 0.0), 0)
+        dgr = tl.sum(tl.where(valid, wr * xr + wi * xi, 0.0), 0)
+        dgi = tl.sum(tl.where(valid, wi * xr - wr * xi, 0.0), 0)
+        plane = (direction * batches + batch) * columns + col
+        step = 2 * batches * columns
+        tl.store(grad_pole + plane, dar, col < columns)
+        tl.store(grad_pole + plane + step, dai, col < columns)
+        tl.store(grad_pole + plane + 2 * step, dgr, col < columns)
+        tl.store(grad_pole + plane + 3 * step, dgi, col < columns)
+    else:
+        re = 2 * (ur * sr + ui * si) - ur * ur - ui * ui
+        im = 2 * (ur * si - ui * sr)
+        tl.store(correlation + q_offset, re, valid)
+        tl.store(correlation + q_offset + correlation_strides[5], im, valid)
+
+
+def _pointwise_nr4_launch(
+    states: list[Tensor], pole: list[Tensor], correlation: Tensor,
+    grad_source: Tensor, grad_pole: Tensor, *, transposed: bool, backward: bool,
+) -> None:
+    batch, height, width, modes = states[0].shape
+    block_rows = triton.next_power_of_2(height)
+    block_cols = max(4, min(32, 512 // block_rows))
+    warps = 1 if block_rows <= 16 and modes % 32 == 0 else 4
+    grid = (triton.cdiv(width * modes, block_cols), batch, 2)
+    wrap_triton(_pointwise_nr4_correlation_kernel)[grid](
+        *states, *(value.contiguous() for value in pole), correlation, grad_source, grad_pole,
+        height, width, modes, states[0].stride(), correlation.stride(), block_rows, block_cols,
+        transposed, backward, num_warps=warps, enable_fp_fusion=False,
+    )
+
+
+@triton_op("alphabet::pointwise_nr4_correlation", mutates_args=())
+def _pointwise_nr4_correlation(
+    x_states: list[Tensor], y_states: list[Tensor], pole_x: list[Tensor], pole_y: list[Tensor],
+) -> Tensor:
+    batch, height, width, modes = x_states[0].shape
+    out = x_states[0].new_empty((batch, height, width, 4, modes, 2))
+    _pointwise_nr4_launch(x_states, pole_y, out, out, out, transposed=False, backward=False)
+    _pointwise_nr4_launch(y_states, pole_x, out, out, out, transposed=True, backward=False)
+    return out
+
+
+@triton_op("alphabet::pointwise_nr4_correlation_backward", mutates_args=())
+def _pointwise_nr4_correlation_backward(
+    x_states: list[Tensor], y_states: list[Tensor], pole_x: list[Tensor], pole_y: list[Tensor],
+    upstream: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    batch, height, width, modes = x_states[0].shape
+    grad_x = upstream.new_empty((4, batch, height, width, modes))
+    grad_y = upstream.new_empty((4, batch, width, height, modes))
+    partial_pole_x = upstream.new_empty((4, 2, batch, height, modes))
+    partial_pole_y = upstream.new_empty((4, 2, batch, width, modes))
+    _pointwise_nr4_launch(
+        x_states, pole_y, upstream, grad_x, partial_pole_y, transposed=False, backward=True,
+    )
+    _pointwise_nr4_launch(
+        y_states, pole_x, upstream, grad_y, partial_pole_x, transposed=True, backward=True,
+    )
+    return grad_x, grad_y, partial_pole_x.sum((1, 2, 3)), partial_pole_y.sum((1, 2, 3))
+
+
+def _save_pointwise_nr4_correlation(ctx, inputs, output) -> None:  # noqa: ARG001
+    ctx.save_for_backward(*(tensor for group in inputs for tensor in group))
+
+
+def _differentiate_pointwise_nr4_correlation(ctx, grad) -> tuple:
+    x_states, y_states, pole_x, pole_y = (
+        list(ctx.saved_tensors[start : start + 4]) for start in range(0, 16, 4)
+    )
+    grad_x, grad_y, grad_pole_x, grad_pole_y = _pointwise_nr4_correlation_backward(
+        x_states, y_states, pole_x, pole_y, grad,
+    )
+    return (
+        list(grad_x.unbind(0)),
+        list(grad_y.unbind(0)),
+        [value.reshape_as(p) for value, p in zip(grad_pole_x.unbind(0), pole_x, strict=True)],
+        [value.reshape_as(p) for value, p in zip(grad_pole_y.unbind(0), pole_y, strict=True)],
+    )
+
+
+_pointwise_nr4_correlation.register_autograd(
+    _differentiate_pointwise_nr4_correlation, setup_context=_save_pointwise_nr4_correlation,
+)
+
+
 @triton.jit
 def _nonredundant_four_directions_correlation_kernel(
     forward_r, forward_i, reverse_r, reverse_i,

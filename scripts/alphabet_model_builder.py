@@ -264,7 +264,9 @@ def _build_backbone(
     excitation_modes: tuple[int, ...],
     poles: tuple[int, int, int, int],
     depth: tuple[int, int, int, int],
+    *,
     post_hidden_ratio: float,
+    stage4_feature_nr4_correlation: bool,
 ) -> PackedVA128Backbone:
     source = _FourStageBackbone(config, excitation_modes, poles, post_hidden_ratio)
     blocks = {}
@@ -287,6 +289,7 @@ def _build_backbone(
                 kernel_size=KERNEL_SIZE,
                 pole_template=stage,
                 post_hidden=round(post_hidden_ratio * width),
+                feature_nr4_correlation=stage4_feature_nr4_correlation and name == STAGE_NAMES[-1],
             )
             block.path_collapse = PathOnlyCollapse(pole_modes, path_hidden=PATH_HIDDEN)
             stage_blocks.append(block)
@@ -313,10 +316,18 @@ def build_dw_terminal_rmsnorm(
     factorized_reader: bool = False,
     forward_vertical_only: bool = False,
     non_redundant_four_directions: bool = False,
+    stage4_feature_nr4_correlation: bool = False,
 ) -> VisionAlphabetIN100:
     """Build VA-Ablation-10-dw-terminal-rmsnorm with a terminal affine head."""
     active_config = config if config is not None else model_config()
-    backbone = _build_backbone(active_config, tuple(c // 2 for c in channels), poles, depth, post_hidden_ratio)
+    backbone = _build_backbone(
+        active_config,
+        tuple(c // 2 for c in channels),
+        poles,
+        depth,
+        post_hidden_ratio=post_hidden_ratio,
+        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
+    )
     for module in backbone.modules():
         if isinstance(module, FactorizedComplexConv2dReader):
             module.execution_mode = "factorized_triton"
@@ -352,6 +363,7 @@ def build_dw_terminal_rmsnorm(
         expected_parameters -= 51_200
     if (
         (channels, poles, depth) == (DEFAULT_CHANNELS, DEFAULT_POLES, DEFAULT_DEPTH)
+        and post_hidden_ratio == POST_HIDDEN_RATIO
         and active_config.output_dim == 100
         and sum(p.numel() for p in result.parameters()) != expected_parameters
     ):

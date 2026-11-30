@@ -112,6 +112,7 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
             choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         )
     if variants == ("pico-300-lightA-lr40-wd015-cooldown271",):
+        parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
         parser.add_argument(
             "--clean-augment-from-epoch",
             type=int,
@@ -802,8 +803,11 @@ def _run_job_with_loaders(
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
-    model = bindings.build_model(variant, bindings.model_config(**contract["model"])).to(device)
     recipe = contract["recipe"]
+    build_model = bindings.build_model
+    if recipe.get("stage4_feature_nr4_correlation", False):
+        build_model = partial(build_model, stage4_feature_nr4_correlation=True)
+    model = build_model(variant, bindings.model_config(**contract["model"])).to(device)
     model = bindings.prepare_model(model, recipe)
     training_generator = torch.Generator().manual_seed(seed)
     mixup_generator = np.random.default_rng(seed)
