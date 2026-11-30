@@ -88,9 +88,13 @@ def main() -> None:
     ):
         raise RuntimeError("Option B preflight requires an H200 with BF16 support")
     apply_gpu_policy(allow_fp8=False, overwrite=True)
-    torch.set_float32_matmul_precision("high")
+    # The reference's complex einsum uses batched matmul. TF32 would make this
+    # a comparison of different precisions rather than an FP32 parity check.
+    torch.set_float32_matmul_precision("highest")
     verify_operator(torch.float32, 5, 7, 13)
     verify_operator(torch.bfloat16, 7, 7, 64)
+    print("Option B FP32/BF16 Triton operator parity passed", flush=True)  # noqa: T201
+    torch.set_float32_matmul_precision("high")
     verify_model()
     torch.cuda.synchronize()
     print(f"Option B preflight passed in {perf_counter() - start:.1f}s", flush=True)  # noqa: T201
