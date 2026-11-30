@@ -1,5 +1,5 @@
 # ruff: noqa: SLF001
-"""Check the H200 NR4 operator and seed-501 model before touching the dataset."""
+"""Check the pico-v11 seed and crop recipe before touching the dataset."""
 
 import argparse
 from time import perf_counter
@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 from alphabet_model_builder import parse_nr4_feature_stages
+from imagenet100_data_runtime import transforms_for_imagenet100
 from train import build
 from va_imagenet100_runtime import prepare_model
 
@@ -54,7 +55,7 @@ def verify_operator(dtype: torch.dtype, height: int, width: int, modes: int) -> 
 
 def verify_model(stages: tuple[int, ...]) -> None:
     torch.manual_seed(501)
-    model = build(nr4_feature_stages=stages).to("cuda")
+    model = build(nr4_feature_stages=stages)
     if sum(p.numel() for p in model.parameters()) != 1_446_088:
         raise RuntimeError("Unexpected pico-v11 parameter count")
     blocks = [
@@ -69,7 +70,9 @@ def verify_model(stages: tuple[int, ...]) -> None:
         expected_blocks.add("backbone.same_resolution_blocks.7")
     if model.backbone.descriptor_dim != 512 or set(blocks) != expected_blocks:
         raise RuntimeError("Unexpected pico-v11 descriptor or NR4 block placement")
-    model = prepare_model(model, {"channels_last": True}).train()
+    if not stages:
+        return
+    model = prepare_model(model.to("cuda"), {"channels_last": True}).train()
     # Exercise Dynamo and the AOT backward without a cold full-model Inductor build.
     # The triton_op kernels still execute on CUDA in the AOT graphs.
     compiled = torch.compile(model, backend="aot_eager", fullgraph=True, dynamic=False)
@@ -91,7 +94,9 @@ def verify_model(stages: tuple[int, ...]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nr4-feature-stages", type=parse_nr4_feature_stages, default=())
-    stages = parser.parse_args().nr4_feature_stages
+    parser.add_argument("--rrc-scale-min", type=float, choices=(0.40,), required=True)
+    args = parser.parse_args()
+    stages = args.nr4_feature_stages
     start = perf_counter()
     if (
         torch.cuda.get_device_capability() != (9, 0)
@@ -99,19 +104,22 @@ def main() -> None:
         or not torch.cuda.is_bf16_supported()
     ):
         raise RuntimeError("Pico-v11 preflight requires an H200 with BF16 support")
-    apply_gpu_policy(allow_fp8=False, overwrite=True)
-    # The reference's complex einsum uses batched matmul. TF32 would make this
-    # a comparison of different precisions rather than an FP32 parity check.
-    torch.set_float32_matmul_precision("highest")
+    train_transform, _ = transforms_for_imagenet100(rrc_scale_min=args.rrc_scale_min)
+    if train_transform.transforms[0].scale != (0.40, 1.0):
+        raise RuntimeError("Expected RandomResizedCrop scale (0.40, 1.0)")
     if stages:
+        apply_gpu_policy(allow_fp8=False, overwrite=True)
+        # Keep the FP32 reference matmul at IEEE precision for operator parity.
+        torch.set_float32_matmul_precision("highest")
         verify_operator(torch.float32, 5, 7, 13)
         for stage, resolution in ((3, 14), (4, 7)):
             if stage in stages:
                 verify_operator(torch.bfloat16, resolution, resolution, 64)
         print(f"NR4 FP32/BF16 Triton parity passed for stages {stages}", flush=True)  # noqa: T201
-    torch.set_float32_matmul_precision("high")
+        torch.set_float32_matmul_precision("high")
     verify_model(stages)
-    torch.cuda.synchronize()
+    if stages:
+        torch.cuda.synchronize()
     print(f"Pico-v11 preflight passed in {perf_counter() - start:.1f}s", flush=True)  # noqa: T201
 
 
