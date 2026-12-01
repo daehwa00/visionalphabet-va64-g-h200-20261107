@@ -128,13 +128,11 @@ def freeze_full_dataset_rms(
     device: torch.device,
     *,
     batch_size: int,
-    workers: int,
-    prefetch_factor: int | None = None,
     precision: str,
     channels_last: bool,
     compact_manifest: bool = False,
     clean_loader_workers: bool = False,
-) -> tuple[Tensor, int, dict[str, float | int]]:
+) -> list[tuple[Tensor, int, dict[str, float | int]]]:
     """Replace terminal EMA moments with clean, full-training-split moments."""
     from alphabet.image_layers import LivePolewiseComplexRMS
 
@@ -151,18 +149,9 @@ def freeze_full_dataset_rms(
         )
     else:
         dataset = ImageFolder(data_root / "train", transform)
-    active_workers = data.active_loader_workers(workers)
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        num_workers=active_workers,
-        prefetch_factor=prefetch_factor if active_workers else None,
-        pin_memory=device.type == "cuda",
-        worker_init_fn=data.init_loader_worker if active_workers else None,
-        multiprocessing_context=data.clean_worker_context()
-        if active_workers and clean_loader_workers
-        else None,
-    )
+    # A float32 calibration batch can exceed the container /dev/shm limit.
+    # Collate in this process so no worker needs shared-memory batch storage.
+    loader = DataLoader(dataset, batch_size=batch_size, num_workers=0, pin_memory=False)
     sums = [
         torch.zeros_like(std.running_ms, dtype=torch.float64, device=device) for std in standards
     ]

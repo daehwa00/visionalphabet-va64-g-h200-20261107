@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from torch.utils.data import DataLoader
     from wandb.sdk.wandb_run import Run as WandbRun
 
+PICO_CHAMPION_VARIANT = "pico-600-lightA-lr40-wd02-rrc20-cooldown541"
+
 _CUDA_GRAPH_COMPILE_MODES = data_runtime.CUDA_GRAPH_COMPILE_MODES
 atomic_json = checkpoint_runtime.atomic_json
 atomic_torch = checkpoint_runtime.atomic_torch
@@ -61,7 +63,9 @@ class RunnerBindings:
     close_evaluator: Callable[[], None] | None = None
 
 
-def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse.Namespace:
+def parse_args(
+    *, variants: tuple[str, ...], seeds: tuple[int, ...], argv: list[str] | None = None
+) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--data-root", type=Path, required=True)
@@ -90,6 +94,7 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
         default="bfloat16",
     )
     if len(variants) == 1 and variants[0] in {
+        PICO_CHAMPION_VARIANT,
         "pico-600-opt",
         "pico-600-lightA-lr40-wd02",
         "pico-300-lightA-lr40-wd015-cooldown271",
@@ -112,7 +117,7 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
             default="default",
             choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         )
-    if variants == ("pico-300-lightA-lr40-wd015-cooldown271",):
+    if variants in {(PICO_CHAMPION_VARIANT,), ("pico-300-lightA-lr40-wd015-cooldown271",)}:
         parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
         parser.add_argument(
             "--nr4-feature-stages",
@@ -146,7 +151,7 @@ def parse_args(*, variants: tuple[str, ...], seeds: tuple[int, ...]) -> argparse
         action="store_true",
         help="Resume the existing epoch checkpoint (also automatic)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if hasattr(args, "rrc_scale_min") and not 0.0 < args.rrc_scale_min <= 1.0:
         parser.error("--rrc-scale-min must be in (0, 1]")
     if getattr(args, "clean_loader_workers", False) and not args.compact_manifest:
@@ -1142,8 +1147,6 @@ def _run_job_with_loaders(
             data_root,
             device,
             batch_size=recipe["batch_size"],
-            workers=workers,
-            prefetch_factor=recipe["loader_prefetch_factor"],
             precision="bfloat16",
             channels_last=channels_last,
             compact_manifest=recipe["compact_manifest"],
