@@ -1,9 +1,10 @@
-"""Train the seed-501 ImageNet-1K pico-v11 model."""
+"""Train the seed-501 ImageNet-1K Nano-v6 model."""
 
-from argparse import Namespace
+from __future__ import annotations
+
+import json
 from hashlib import sha256
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import alphabet_model_builder as builder
 import torch
@@ -12,10 +13,21 @@ import va_imagenet100_runtime as runtime
 
 from alphabet.gpu_policy import apply_gpu_policy
 
-VARIANT = runtime.PICO_CHAMPION_VARIANT
+if TYPE_CHECKING:
+    from argparse import Namespace
+
+VARIANT = runtime.NANO_CHAMPION_VARIANT
 SEED = 501
-INIT = Path(__file__).with_name("pico_v11_seed501_init.pt")
-INIT_SHA = "c49edc4755ddeffaca127863dd709f890212395a5ec49f1036bcee4d12fb13dd"
+
+
+def init_state_sha256(model: torch.nn.Module) -> str:
+    """Hash state names, dtypes, shapes and tensor bytes without an archive."""
+    digest = sha256()
+    for name, value in sorted(model.state_dict().items()):
+        header = json.dumps((name, str(value.dtype), tuple(value.shape)))
+        digest.update(header.encode("utf-8") + b"\n")
+        digest.update(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+    return digest.hexdigest()
 
 
 def build(
@@ -25,35 +37,34 @@ def build(
     stage4_feature_nr4_correlation: bool = False,
     nr4_feature_stages: tuple[int, ...] = (),
 ) -> builder.VisionAlphabetIN100:
-    if variant != VARIANT or sha256(INIT.read_bytes()).hexdigest() != INIT_SHA:
-        raise ValueError("Unexpected variant or seed archive")
-    model = builder.build_dw_terminal_rmsnorm(
-        config or builder.model_config(output_dim=1000),
-        channels=(64, 72, 80, 128),
-        poles=(32, 64, 64, 64),
-        depth=(2, 2, 6, 2),
-        post_hidden_ratio=1.75,
-        factorized_reader=True,
-        non_redundant_four_directions=True,
-        stage4_feature_nr4_correlation=stage4_feature_nr4_correlation,
-        nr4_feature_stages=nr4_feature_stages,
-    )
-    for parent in list(model.modules()):
-        if isinstance(parent, builder.ComplexScanStage):
-            parent.enable_pole_unclamp_()
-    state = torch.load(INIT, map_location="cpu", weights_only=True)
-    if state["seed"] != SEED:
-        raise ValueError("Expected seed 501")
-    model.load_state_dict(state["model"], strict=True)
+    if variant != VARIANT:
+        raise ValueError(f"Expected variant {VARIANT!r}, got {variant!r}")
+    if stage4_feature_nr4_correlation or nr4_feature_stages:
+        raise ValueError("Nano-v6 requires feature NR4 off")
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(SEED)
+        model = builder.build_dw_terminal_rmsnorm(
+            config or builder.model_config(output_dim=1000),
+            channels=(56, 80, 104, 192),
+            poles=(96, 96, 96, 80),
+            depth=(2, 2, 6, 2),
+            post_hidden_ratio=1.75,
+            factorized_reader=True,
+            non_redundant_four_directions=True,
+        )
+        for stage in model.modules():
+            if isinstance(stage, builder.ComplexScanStage):
+                stage.enable_pole_unclamp_()
+    print(f"{VARIANT} init seed={SEED} state_sha256={init_state_sha256(model)}", flush=True)  # noqa: T201
     return model
 
 
-def pico_recipe(args: Namespace) -> dict[str, Any]:
+def nano_recipe(args: Namespace) -> dict[str, Any]:
     return {
         "learning_rate": 0.004,
         "min_lr": 1e-6,
         "warmup_epochs": 20,
-        "weight_decay": 0.02,
+        "weight_decay": 0.025,
         "modal_learning_rate_multiplier": 1 / 3,
         "pole_geometry_learning_rate_multiplier": 1.0,
         "drop_path_rate": 0.0,
@@ -61,12 +72,12 @@ def pico_recipe(args: Namespace) -> dict[str, Any]:
         "ema_warmup": True,
         "evaluate_first_epoch": True,
         "label_smoothing": 0.05,
-        "mixup_alpha": 0.1,
-        "mix_prob": 0.3,
+        "mixup_alpha": 0.15,
+        "mix_prob": 0.4,
         "clean_augment_from_epoch": args.clean_augment_from_epoch,
         "cutmix": False,
         "randaugment_num_ops": 2,
-        "randaugment_magnitude": 3,
+        "randaugment_magnitude": 4,
         "color_jitter": 0.0,
         "random_erasing_prob": 0.0,
         "gpu_randaugment": args.gpu_randaugment,
@@ -81,16 +92,13 @@ def pico_recipe(args: Namespace) -> dict[str, Any]:
 
 def contract(args: Namespace) -> dict[str, Any]:
     result = runtime.base_contract(args, variants=(VARIANT,), seeds=(SEED,), num_classes=1000)
-    result["schema"] = "alphabet.pico-v11.in1k.v1"
-    result["recipe"].update(pico_recipe(args))
+    result["schema"] = "alphabet.nano-v6.in1k.v1"
+    result["recipe"].update(nano_recipe(args), rrc_scale_min=args.rrc_scale_min)
     result["runtime"].pop("hostname")
     if args.stage4_feature_nr4_correlation:
         result["recipe"]["stage4_feature_nr4_correlation"] = True
     if args.nr4_feature_stages:
         result["recipe"]["nr4_feature_stages"] = list(args.nr4_feature_stages)
-    # Historical contracts already imply the default crop range.
-    if args.rrc_scale_min != runtime.data_runtime.DEFAULT_RRC_SCALE_MIN:
-        result["recipe"]["rrc_scale_min"] = args.rrc_scale_min
     result["recipe"].pop("cpu_affinity")
     for key in ("loader_workers", "validation_loader_workers"):
         result["recipe"].pop(key)
