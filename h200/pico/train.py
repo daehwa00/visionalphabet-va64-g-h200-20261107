@@ -1,9 +1,11 @@
-"""Train the seed-501 ImageNet-1K Nano-v6 model."""
+"""Train the seed-501 ImageNet-1K VA-T model."""
 
 from __future__ import annotations
 
 import json
+import os
 from hashlib import sha256
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 import alphabet_model_builder as builder
@@ -16,7 +18,7 @@ from alphabet.gpu_policy import apply_gpu_policy
 if TYPE_CHECKING:
     from argparse import Namespace
 
-VARIANT = runtime.NANO_CHAMPION_VARIANT
+VARIANT = runtime.TINY_CHAMPION_VARIANT
 SEED = 501
 
 
@@ -40,15 +42,15 @@ def build(
     if variant != VARIANT:
         raise ValueError(f"Expected variant {VARIANT!r}, got {variant!r}")
     if stage4_feature_nr4_correlation or nr4_feature_stages:
-        raise ValueError("Nano-v6 requires feature NR4 off")
+        raise ValueError("VA-T requires feature NR4 off")
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         torch.random.default_generator.manual_seed(SEED)
         model = builder.build_dw_terminal_rmsnorm(
             config or builder.model_config(output_dim=1000),
-            channels=(56, 80, 104, 192),
-            poles=(96, 96, 96, 80),
+            channels=(64, 96, 128, 256),
+            poles=(160, 160, 160, 128),
             depth=(2, 2, 6, 2),
-            post_hidden_ratio=1.75,
+            post_hidden_ratio=1.5,
             factorized_reader=True,
             non_redundant_four_directions=True,
         )
@@ -59,12 +61,24 @@ def build(
     return model
 
 
-def nano_recipe(args: Namespace) -> dict[str, Any]:
+def tiny_recipe(args: Namespace) -> dict[str, Any]:
+    weight_decay = float(os.environ.get("WD", "0.030"))
+    randaugment_magnitude = int(os.environ.get("RA_MAGNITUDE", "5"))
+    mixup_alpha = float(os.environ.get("MIXUP_ALPHA", "0.2"))
+    mixup_prob = float(os.environ.get("MIXUP_PROB", "0.5"))
+    if not isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("WD must be finite and nonnegative")
+    if not 0 <= randaugment_magnitude <= 30:
+        raise ValueError("RA_MAGNITUDE must be in [0, 30]")
+    if not isfinite(mixup_alpha) or mixup_alpha < 0:
+        raise ValueError("MIXUP_ALPHA must be finite and nonnegative")
+    if not 0 <= mixup_prob <= 1:
+        raise ValueError("MIXUP_PROB must be in [0, 1]")
     return {
         "learning_rate": 0.004,
         "min_lr": 1e-6,
         "warmup_epochs": 20,
-        "weight_decay": 0.025,
+        "weight_decay": weight_decay,
         "modal_learning_rate_multiplier": 1 / 3,
         "pole_geometry_learning_rate_multiplier": 1.0,
         "drop_path_rate": 0.0,
@@ -72,12 +86,12 @@ def nano_recipe(args: Namespace) -> dict[str, Any]:
         "ema_warmup": True,
         "evaluate_first_epoch": True,
         "label_smoothing": 0.05,
-        "mixup_alpha": 0.15,
-        "mix_prob": 0.4,
+        "mixup_alpha": mixup_alpha,
+        "mix_prob": mixup_prob,
         "clean_augment_from_epoch": args.clean_augment_from_epoch,
         "cutmix": False,
         "randaugment_num_ops": 2,
-        "randaugment_magnitude": 4,
+        "randaugment_magnitude": randaugment_magnitude,
         "color_jitter": 0.0,
         "random_erasing_prob": 0.0,
         "gpu_randaugment": args.gpu_randaugment,
@@ -92,8 +106,8 @@ def nano_recipe(args: Namespace) -> dict[str, Any]:
 
 def contract(args: Namespace) -> dict[str, Any]:
     result = runtime.base_contract(args, variants=(VARIANT,), seeds=(SEED,), num_classes=1000)
-    result["schema"] = "alphabet.nano-v6.in1k.v1"
-    result["recipe"].update(nano_recipe(args), rrc_scale_min=args.rrc_scale_min)
+    result["schema"] = "alphabet.va-t.in1k.v1"
+    result["recipe"].update(tiny_recipe(args), rrc_scale_min=args.rrc_scale_min)
     result["runtime"].pop("hostname")
     if args.stage4_feature_nr4_correlation:
         result["recipe"]["stage4_feature_nr4_correlation"] = True

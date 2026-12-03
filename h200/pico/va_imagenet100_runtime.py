@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 PICO_CHAMPION_VARIANT = "pico-600-lightA-lr40-wd02-rrc20-cooldown541"
 NANO_CHAMPION_VARIANT = "nano-v6-600-lr40-wd025-rrc15-ra24-mu15-cd586"
+TINY_CHAMPION_VARIANT = "VA-T"
 
 _CUDA_GRAPH_COMPILE_MODES = data_runtime.CUDA_GRAPH_COMPILE_MODES
 atomic_json = checkpoint_runtime.atomic_json
@@ -97,6 +98,7 @@ def parse_args(
     if len(variants) == 1 and variants[0] in {
         PICO_CHAMPION_VARIANT,
         NANO_CHAMPION_VARIANT,
+        TINY_CHAMPION_VARIANT,
         "pico-600-opt",
         "pico-600-lightA-lr40-wd02",
         "pico-300-lightA-lr40-wd015-cooldown271",
@@ -122,6 +124,7 @@ def parse_args(
     if variants in {
         (PICO_CHAMPION_VARIANT,),
         (NANO_CHAMPION_VARIANT,),
+        (TINY_CHAMPION_VARIANT,),
         ("pico-300-lightA-lr40-wd015-cooldown271",),
     }:
         parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
