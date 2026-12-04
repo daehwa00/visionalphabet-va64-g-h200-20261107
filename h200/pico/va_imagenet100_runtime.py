@@ -118,6 +118,7 @@ def parse_args(
             choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
         )
     if variants in {(PICO_CHAMPION_VARIANT,), ("pico-300-lightA-lr40-wd015-cooldown271",)}:
+        parser.add_argument("--terminal-coherent-mixing", action="store_true")
         parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
         parser.add_argument(
             "--nr4-feature-stages",
@@ -826,6 +827,8 @@ def _run_job_with_loaders(
         torch.cuda.manual_seed_all(seed)
     recipe = contract["recipe"]
     build_model = bindings.build_model
+    if recipe.get("terminal_coherent_mixing"):
+        build_model = partial(build_model, terminal_coherent_mixing=True)
     if recipe.get("stage4_feature_nr4_correlation", False):
         build_model = partial(build_model, stage4_feature_nr4_correlation=True)
     if recipe.get("nr4_feature_stages"):
@@ -951,7 +954,7 @@ def _run_job_with_loaders(
         def observe_batch(batch_number, loss_terms, samples, current_epoch=epoch_number):
             if global_step == 0 and batch_number == min(gradient_accumulation_steps, len(train_loader)):
                 print(f"epoch={current_epoch} first optimizer step completed", flush=True)
-                telemetry.report("first_step", current_epoch, 1)
+                telemetry.report("first_step", current_epoch, 1, {"train_loss": float(torch.stack(loss_terms).sum()) / samples})
             if batch_number % recipe["progress_every"] == 0:
                 print(
                     f"epoch={current_epoch} batch={batch_number} samples={samples} loss={float(torch.stack(loss_terms).sum()) / samples:.5f}",

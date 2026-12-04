@@ -14,13 +14,14 @@ def verify_recipe(argv: list[str] | None = None) -> None:
         raise RuntimeError("Champion run requires feature NR4 off")
 
     expected = {
-        "epochs": 600,
+        "terminal_coherent_mixing": True,
+        "epochs": 300,
         "batch_size": 1024,
         "gradient_accumulation_steps": 1,
         "precision": "bfloat16",
         "dual_eval": True,
         "eval_every": 10,
-        "eval_dense_from": 580,
+        "eval_dense_from": 280,
         "checkpoint_every": 20,
         "rrc_scale_min": 0.20,
         "initialize_only": False,
@@ -41,8 +42,8 @@ def verify_recipe(argv: list[str] | None = None) -> None:
         "gpu_randaugment": True,
         "mixup_alpha": 0.1,
         "mix_prob": 0.3,
-        "ema_decay": 0.99985,
-        "clean_augment_from_epoch": 541,
+        "ema_decay": 0.9998,
+        "clean_augment_from_epoch": 281,
         "compile_mode": "default",
     }
     for key, value in expected_recipe.items():
@@ -60,8 +61,8 @@ def verify_recipe(argv: list[str] | None = None) -> None:
 def verify_model() -> None:
     # build() checks the archive SHA-256 and seed before strict state loading.
     torch.manual_seed(SEED)
-    model = build()
-    if sum(p.numel() for p in model.parameters()) != 1_446_088:
+    model = build(terminal_coherent_mixing=True)
+    if sum(p.numel() for p in model.parameters()) != 1_454_280:
         raise RuntimeError("Unexpected pico-v11 parameter count")
     if model.backbone.descriptor_dim != 512:
         raise RuntimeError("Expected a 512d pico-v11 descriptor")

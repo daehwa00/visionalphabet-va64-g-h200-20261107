@@ -108,6 +108,11 @@ class VisionAlphabetIN100(MemoryBackbone):
         self.forward_vertical_only = forward_vertical_only
         self.non_redundant_four_directions = non_redundant_four_directions
 
+    def enable_terminal_coherent_mixing_(self):
+        modes = self.backbone.terminal.modes
+        self.delta_re = nn.Parameter(torch.zeros(modes, modes))
+        self.delta_im = nn.Parameter(torch.zeros_like(self.delta_re))
+
     @property
     def classifier(self) -> TerminalAffineClassifier:
         classifier = self.backbone.classifier
@@ -128,6 +133,7 @@ class VisionAlphabetIN100(MemoryBackbone):
         px, py = terminal.pole_coefficients((*drive.shape[:-1], terminal.modes))
         return complex_correlation_descriptor(
             px, py, drive, normalize=self.normalize,
+            mixing=(self.delta_re, self.delta_im) if hasattr(self, "delta_re") else None,
             forward_vertical_only=(
                 self.forward_vertical_only if forward_vertical_only is None else forward_vertical_only
             ),

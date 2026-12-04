@@ -22,6 +22,7 @@ def build(
     variant: str = VARIANT,
     config: builder.ComplexScanConfig | None = None,
     *,
+    terminal_coherent_mixing: bool = False,
     stage4_feature_nr4_correlation: bool = False,
     nr4_feature_stages: tuple[int, ...] = (),
 ) -> builder.VisionAlphabetIN100:
@@ -45,6 +46,8 @@ def build(
     if state["seed"] != SEED:
         raise ValueError("Expected seed 501")
     model.load_state_dict(state["model"], strict=True)
+    if terminal_coherent_mixing:
+        model.enable_terminal_coherent_mixing_()
     return model
 
 
@@ -57,7 +60,7 @@ def pico_recipe(args: Namespace) -> dict[str, Any]:
         "modal_learning_rate_multiplier": 1 / 3,
         "pole_geometry_learning_rate_multiplier": 1.0,
         "drop_path_rate": 0.0,
-        "ema_decay": 0.99985,
+        "ema_decay": 0.9998,
         "ema_warmup": True,
         "evaluate_first_epoch": True,
         "label_smoothing": 0.05,
@@ -84,6 +87,8 @@ def contract(args: Namespace) -> dict[str, Any]:
     result["schema"] = "alphabet.pico-v11.in1k.v1"
     result["recipe"].update(pico_recipe(args))
     result["runtime"].pop("hostname")
+    if args.terminal_coherent_mixing:
+        result["recipe"]["terminal_coherent_mixing"] = True
     if args.stage4_feature_nr4_correlation:
         result["recipe"]["stage4_feature_nr4_correlation"] = True
     if args.nr4_feature_stages:
