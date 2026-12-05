@@ -24,6 +24,7 @@ AUTOTUNE_FEATURES = _GEMM_FEATURES | {
 }
 _FEATURES = AUTOTUNE_FEATURES | {
     "capture_safe_ortho", "cuda_graphs", "compiled_update", "inductor_norms",
+    "single_threaded_backward",
 }
 
 
@@ -303,3 +304,13 @@ def count_cudagraph_replays() -> Iterator[list[int]]:
         yield replays
     finally:
         torch.cuda.CUDAGraph.replay = replay
+
+
+
+def backward_training_loss(loss: torch.Tensor) -> None:
+    """Keep CUDA backward dispatch on the training thread when requested."""
+    if loss.is_cuda and "single_threaded_backward" in training_compiler_features():
+        with torch.autograd.set_multithreading_enabled(False):
+            loss.backward()
+    else:
+        loss.backward()

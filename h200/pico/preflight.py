@@ -1,13 +1,17 @@
 """Validate the Champion launch and the seed-501 pico-v11 model."""
 
+from argparse import Namespace
+
 import torch
-from liouville_soft_ball import EXACT_ROUNDING, RELATIONSHIP_PARAMETERS
+from alphabet.softball_lindblad_unified import UnifiedObservable
+from alphabet_model_builder import build_optimizer
+from lindblad_soft_ball import RELATIONSHIP_PARAMETERS, SoftBallBlock
 from imagenet100_data_runtime import transforms_for_imagenet100
 from train import SEED, VARIANT, build, pico_recipe
 from va_imagenet100_runtime import parse_args
 
 
-def verify_recipe(argv: list[str] | None = None) -> None:
+def verify_recipe(argv: list[str] | None = None) -> Namespace:
     args = parse_args(variants=(VARIANT,), seeds=(SEED,), argv=argv)
     if args.variants != [VARIANT] or args.run_seeds != [501]:
         raise RuntimeError("Champion run requires pico-v11 and seed 501")
@@ -20,6 +24,11 @@ def verify_recipe(argv: list[str] | None = None) -> None:
         "batch_size": 1024,
         "gradient_accumulation_steps": 1,
         "precision": "bfloat16",
+        "compile": True,
+        "fast_gpu_augment": True,
+        "tensor_crop": True,
+        "gpu_randaugment": True,
+        "resume": True,
         "dual_eval": True,
         "eval_every": 10,
         "eval_dense_from": 280,
@@ -58,17 +67,40 @@ def verify_recipe(argv: list[str] | None = None) -> None:
     if resize.size != 256 or center_crop.size != (224, 224):
         raise RuntimeError("Expected validation resize 256 and center crop 224")
 
+    return args
 
-def verify_model() -> torch.nn.Module:
+
+def verify_model(args: Namespace) -> torch.nn.Module:
     # build() checks the archive SHA-256 and seed before strict state loading.
     torch.manual_seed(SEED)
     model = build(terminal_coherent_mixing=True)
-    if sum(p.numel() for p in model.parameters()) != 1_573_576:
+    if sum(p.numel() for p in model.parameters()) != 1_584_328:
         raise RuntimeError("Unexpected pico-v11 parameter count")
     if model.backbone.descriptor_dim != 512:
         raise RuntimeError("Expected a 512d pico-v11 descriptor")
     if any(getattr(module, "feature_nr4_correlation", False) for module in model.modules()):
         raise RuntimeError("Unexpected feature NR4 block")
+
+    blocks = [block for block in model.modules() if isinstance(block, SoftBallBlock)]
+    if len(blocks) != 6:
+        raise RuntimeError("Expected five S3 blocks and one S4 block")
+    geometry, observable, block_mixers = [], [], []
+    for block in blocks:
+        collapse = block.path_collapse
+        if not isinstance(collapse, UnifiedObservable) or collapse.order != "post_adjoint":
+            raise RuntimeError("Expected PathMLP-free anchored collapse with post adjoint")
+        if sum(p.numel() for p in collapse.parameters()) != 13_312:
+            raise RuntimeError("Unexpected anchored collapse parameter count")
+        geometry.extend(getattr(block.pole_scan, name) for name in RELATIONSHIP_PARAMETERS)
+        observable.extend(collapse.observable_parameters())
+        block_mixers.extend((collapse.delta_re, collapse.delta_im))
+    terminal_mixers = (model.delta_re, model.delta_im)
+    optimizer = build_optimizer(model, pico_recipe(args))
+    decay = {id(p): group["weight_decay"] for group in optimizer.param_groups for p in group["params"]}
+    if any(decay[id(p)] != 0.0 for p in geometry):
+        raise RuntimeError("Expected zero weight decay for Lindblad pole geometry")
+    if any(decay[id(p)] != 0.020 for p in (*observable, *block_mixers, *terminal_mixers)):
+        raise RuntimeError("Expected standard weight decay for observables and coherent mixers")
 
     return model
 
@@ -84,8 +116,7 @@ def verify_flash(model: torch.nn.Module) -> None:
         grads = torch.autograd.grad(loss, poles)
         if not loss.isfinite() or not all(grad.isfinite().all() for grad in grads):
             raise RuntimeError(f"Nonfinite Flash-2D result at {resolution}×{resolution}")
-    mode = "exact" if EXACT_ROUNDING else "clean_fp32"
-    print(f"Flash-2D NVRTC compute_90 compiled and executed on sm_90 ({mode})", flush=True)
+    print("Unified Lindblad Flash-2D compiled with NVRTC and executed on H200", flush=True)
 
 
 def main() -> None:
@@ -95,8 +126,7 @@ def main() -> None:
         or not torch.cuda.is_bf16_supported()
     ):
         raise RuntimeError("Pico-v11 preflight requires an H200 with BF16 support")
-    verify_recipe()
-    verify_flash(verify_model())
+    verify_flash(verify_model(verify_recipe()))
     print("Pico-v11 Champion preflight passed", flush=True)  # noqa: T201
 
 

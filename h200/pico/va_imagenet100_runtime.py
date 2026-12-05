@@ -119,6 +119,8 @@ def parse_args(
         )
     if variants in {(PICO_CHAMPION_VARIANT,), ("pico-300-lightA-lr40-wd015-cooldown271",)}:
         parser.add_argument("--terminal-coherent-mixing", action="store_true")
+        parser.add_argument("--lr", type=float, default=0.004)
+        parser.add_argument("--wd", type=float, default=0.020)
         parser.add_argument("--stage4-feature-nr4-correlation", action="store_true")
         parser.add_argument(
             "--nr4-feature-stages",
@@ -639,7 +641,11 @@ def _replayed_stage_compile_options(compile_mode: str) -> dict[str, Any]:
 def _build_runtime(model: nn.Module, recipe: dict[str, Any]) -> nn.Module:
     from alphabet.training_compiler import compile_training_model
 
-    return compile_training_model(model) if recipe.get("compile_mode") else model
+    if not recipe.get("compile_mode"):
+        return model
+    return compile_training_model(model, options={
+        "emulate_precision_casts": True, "triton.cudagraphs": False,
+    })
 
 
 def _configure_compile_runtime(recipe: dict[str, Any]) -> str | None:

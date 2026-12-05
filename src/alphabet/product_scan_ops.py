@@ -282,9 +282,33 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         _PATH_BLOCK_MODES
         if launch_name == PATH_COLLAPSE_BACKWARD_LAUNCH_NAME else _SCAN_BLOCK_MODES
     )
-    wrap_triton(_product_scan_coarse4_associative_backward_kernel)[
-        (batch * output_width, triton.cdiv(modes, block_modes))
-    ](
+    line_groups = batch * output_width
+    lines_per_group = 0
+    if (
+        source_real_a.dtype == torch.bfloat16
+        and batch_partial_gradients
+        and batch >= 128
+        and path_collapse is not None
+        and not (path_swiglu or emit_coarse or has_descriptor_grad)
+        and height == width
+        and (height, modes) in {(56, 32), (28, 64)}
+    ):
+        if coarse_path:
+            # Halving the mode tile shortens the live tiles through the path
+            # MLP and scan. Keep the original four-warp scan topology.
+            block_modes = _PATH_BLOCK_MODES
+        if (
+            (coarse_path or launch_name == PATH_COLLAPSE_BACKWARD_LAUNCH_NAME)
+            and line_groups % 4 == 0
+            and line_groups // 4 <= 65_535
+        ):
+            lines_per_group = 4
+    mode_groups = triton.cdiv(modes, block_modes)
+    grid = (
+        (mode_groups * lines_per_group, line_groups // lines_per_group)
+        if lines_per_group else (line_groups, mode_groups)
+    )
+    wrap_triton(_product_scan_coarse4_associative_backward_kernel)[grid](
         *coefficients,
         *sources,
         variance_x.contiguous(),
@@ -321,7 +345,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         MEAN_DESCRIPTOR_GRAD=mean_direction_energy,
         BATCH_PARTIAL_GRADS=batch_partial_gradients,
         ZERO_UNUSED_COARSE_GRADS=zero_unused_coarse_grads,
-        LINES_PER_GROUP=0,
+        LINES_PER_GROUP=lines_per_group,
         COMPACT_CHANNELS=0,
         BLOCK_LINES=1,
         BLOCK_MODES=block_modes,

@@ -82,11 +82,20 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
     rows = joint.numel() // (2 * hidden)
     block_cols = min(512, triton.next_power_of_2(hidden))
     block_rows = 8
+    num_warps = 4
+    if not backward and joint.dtype == torch.bfloat16 and hidden == 126:
+        if rows == 128 * 28 * 28:
+            block_rows = 16
+        elif rows in (256 * 28 * 28, 512 * 28 * 28):
+            # Two warps cover four rows with the same work per warp as the
+            # eight-row tile, reducing the CTA footprint on large S2 inputs.
+            block_rows = 4
+            num_warps = 2
     wrap_triton(_swiglu_vec2d_kernel)[
         (triton.cdiv(rows, block_rows), triton.cdiv(hidden, block_cols))
     ](
         joint, grad, output, rows, hidden, block_rows, block_cols, backward,
-        enable_fp_fusion=False,
+        enable_fp_fusion=False, num_warps=num_warps,
     )
 
 

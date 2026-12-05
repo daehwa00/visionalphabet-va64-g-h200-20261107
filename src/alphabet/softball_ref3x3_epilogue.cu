@@ -16,6 +16,49 @@ struct EpilogueTile {
     __device__ void sync() const { __syncthreads(); }
 };
 
+// Store every other vertical state. The reverse pass regenerates the
+// intervening states with the same recurrence, never by inverting a pole.
+template <int Hidden, int Threads, typename Path>
+struct CompactBackwardTile {
+    static constexpr int kArea = 14 * 14;
+    static constexpr int kPathPitch = kArea | 1;
+    static constexpr int kRow = 14 * 8;
+    static constexpr int kSlots = 11 * Hidden + 2;
+    static constexpr int kCheckpoints = 6;
+    struct Scan {
+        Pair h[14 * kRow];
+        Pair v[kCheckpoints * kRow];
+        float4 q[kArea];
+        union {
+            struct {
+                Pair dh[14 * kRow];
+                float4 dq[kArea];
+            } adjoint;
+            struct {
+                float weights[4][kSlots];
+                float weight_partials[(Threads / 32) * kSlots];
+            } mlp;
+        } phase;
+
+        __device__ Pair* dh() { return phase.adjoint.dh; }
+        __device__ float4* dq() { return phase.adjoint.dq; }
+    } scan;
+    Path path[4][8][kPathPitch];
+    float pole_partials[Threads / 32][4];
+
+    struct MlpView {
+        static constexpr int kArea = CompactBackwardTile::kArea;
+        Path (&path)[4][8][kPathPitch];
+        float (&weights)[4][kSlots];
+        float* weight_partials;
+        __device__ void sync() const { __syncthreads(); }
+    };
+
+    __device__ MlpView mlp() {
+        return {path, scan.phase.mlp.weights, scan.phase.mlp.weight_partials};
+    }
+};
+
 #endif  // SOFTBALL_SHARED_MLP_ONLY
 
 template <bool Exact>
@@ -101,10 +144,10 @@ __device__ void path_mlp_tensorcore(Tile& sm, __nv_bfloat16* out, const __nv_bfl
             int p0 = base + row, p1 = base + row + 8;
             bool v0 = p0 < Tile::kArea, v1 = p1 < Tile::kArea;
             MlpFragment x{
-                v0 ? sm.path[mode][col][p0] : 0.f,
-                v0 ? sm.path[mode][col + 1][p0] : 0.f,
-                v1 ? sm.path[mode][col][p1] : 0.f,
-                v1 ? sm.path[mode][col + 1][p1] : 0.f,
+                v0 ? float(sm.path[mode][col][p0]) : 0.f,
+                v0 ? float(sm.path[mode][col + 1][p0]) : 0.f,
+                v1 ? float(sm.path[mode][col][p1]) : 0.f,
+                v1 ? float(sm.path[mode][col + 1][p1]) : 0.f,
             };
             unsigned a0 = bf16_pair(x.x, x.y), a1 = bf16_pair(x.z, x.w);
             MlpFragment grad{}, y{}, dx{};
@@ -255,7 +298,7 @@ __device__ void path_mlp(Tile& sm, const T* wi, const T* bi, const T* wo,
                 float x[8];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    x[j] = valid ? sm.path[mode][j][p] : 0.f;
+                    x[j] = valid ? float(sm.path[mode][j][p]) : 0.f;
                 if constexpr (Exact) {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) x[j] = round_to<T>(x[j]);
@@ -353,9 +396,9 @@ template <typename D> struct ContractionType<false, D> { using type = float; };
 
 #ifndef SOFTBALL_SHARED_MLP_ONLY
 template <int Height, int Width, int Hidden, int Threads, typename D, typename T,
-          bool Exact, bool PromoteSum, bool Backward, class PoleLayout = SharedPoleLayout>
+          bool Exact, bool PromoteSum, bool Backward, class PoleLayout, bool Compact, class Tile>
 __device__ void flash_mlp(
-    EpilogueTile<Height, Width, Hidden, Threads, Backward>& tile, const D* raw,
+    Tile& tile, const D* raw,
     const float* xr, const float* xi, const float* yr, const float* yi,
     const T* wi, const T* bi, const T* wo, const T* bo,
     T* out, const T* dy, D* d_raw, float* da, float* dw
@@ -363,18 +406,31 @@ __device__ void flash_mlp(
     using C = typename ContractionType<Exact, D>::type;
     auto& sm = tile.scan;
     constexpr int area = Height * Width;
-    constexpr int pitch = Width | 1;
+    constexpr int pitch = Compact ? Width : Width | 1;
+    auto query_grad = [&]() {
+        if constexpr (Compact) return sm.dq();
+        else return sm.dq + 0;
+    };
+    auto horizontal_grad = [&]() {
+        if constexpr (Compact) return sm.dh();
+        else return sm.dh + 0;
+    };
     constexpr int subgroups = Threads / 8;
     int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles;
     int group = threadIdx.x / 8, lane = threadIdx.x % 8;
     const int coefficient = PoleLayout::index(pole, lane);
-    const Pair horizontal_pole{xr[coefficient], xi[coefficient]};
-    const Pair vertical_pole{yr[coefficient], yi[coefficient]};
+    Pair horizontal_pole{xr[coefficient], xi[coefficient]};
+    Pair vertical_pole{yr[coefficient], yi[coefficient]};
     raw += image * area * 128 + 2 * pole;
+    auto scan_slot = [&](int row, int col) {
+        // Swap adjacent columns on odd rows to preserve the bank
+        // distribution of the padded layout without allocating a padding column.
+        return (row * pitch + (Compact ? col ^ (row & 1) : col)) * 8 + lane;
+    };
     for (int p = threadIdx.x; p < area; p += Threads) {
         float4 input = load_drive(raw + p * 128);
         sm.q[p] = multiply(input, normalization_scale<Exact>(input));
-        if constexpr (Backward) sm.dq[p] = make_float4(0, 0, 0, 0);
+        if constexpr (Backward && !Compact) query_grad()[p] = make_float4(0, 0, 0, 0);
     }
     __syncthreads();
 
@@ -384,7 +440,7 @@ __device__ void flash_mlp(
             for (int n = 0; n < Width; ++n) {
                 int x = hdir ? Width - n - 1 : n;
                 state = step(ax, state, drive<Exact>(sm.q[row * Width + x], lane));
-                sm.h[(row * pitch + x) * 8 + lane] = state;
+                sm.h[scan_slot(row, x)] = state;
             }
         }
         __syncthreads();
@@ -402,7 +458,7 @@ __device__ void flash_mlp(
                 for (int n = 0; n < Height; ++n) {
                     int y = vdir ? Height - n - 1 : n;
                     int p = y * Width + column;
-                    state = step(ay, state, sm.h[(y * pitch + column) * 8 + lane]);
+                    state = step(ay, state, sm.h[scan_slot(y, column)]);
                     Pair value = contract_value<C, PromoteSum>(sm.q[p], state, lane);
                     if (valid && (lane < 3 || lane == 4)) {
                         int mode = lane == 4 ? 3 : lane;
@@ -410,8 +466,14 @@ __device__ void flash_mlp(
                         tile.path[mode][dir + 4][p] = value.i;
                     }
                     if constexpr (Backward) {
-                        if (hdir == 1 && vdir == 1 && valid)
-                            sm.v[(y * pitch + column) * 8 + lane] = state;
+                        if (hdir == 1 && vdir == 1 && valid) {
+                            if constexpr (Compact) {
+                                if ((n & 1) && n + 1 < Height)
+                                    sm.v[(n / 2 * Width + column) * 8 + lane] = state;
+                            } else {
+                                sm.v[scan_slot(y, column)] = state;
+                            }
+                        }
                     }
                 }
             }
@@ -420,14 +482,38 @@ __device__ void flash_mlp(
     }
     int io_offset = image * area * 256 + pole * 4;
     int parameter_offset = pole * 4 * Hidden;
-    path_mlp<Hidden, T, Threads, Exact, Backward>(
-        tile, wi + 8 * parameter_offset, bi + parameter_offset,
-        wo + 2 * parameter_offset, bo + 8 * pole,
-        Backward ? nullptr : out + io_offset, Backward ? dy + io_offset : nullptr,
-        Backward ? dw + blockIdx.x * 4 * (11 * Hidden + 2) : nullptr);
+    const T* block_wi = wi + 8 * parameter_offset;
+    const T* block_bi = bi + parameter_offset;
+    const T* block_wo = wo + 2 * parameter_offset;
+    const T* block_bo = bo + 8 * pole;
+    T* block_out = Backward ? nullptr : out + io_offset;
+    const T* block_dy = Backward ? dy + io_offset : nullptr;
+    float* block_dw = Backward ? dw + blockIdx.x * 4 * (11 * Hidden + 2) : nullptr;
+    if constexpr (Compact) {
+        auto view = tile.mlp();
+        path_mlp<Hidden, T, Threads, Exact, Backward>(
+            view, block_wi, block_bi, block_wo, block_bo, block_out, block_dy, block_dw);
+        __syncthreads();
+        for (int p = threadIdx.x; p < area; p += Threads)
+            query_grad()[p] = make_float4(0, 0, 0, 0);
+    } else {
+        path_mlp<Hidden, T, Threads, Exact, Backward>(
+            tile, block_wi, block_bi, block_wo, block_bo, block_out, block_dy, block_dw);
+    }
 
     if constexpr (Backward) {
         __syncthreads();
+        if constexpr (Compact) {
+            // Reload the poles after PathMLP so their values need not stay
+            // live across that phase. Prevent the compiler merging the loads.
+            auto load = [](const float* ptr) {
+                float value;
+                asm volatile("ld.global.f32 %0, [%1];" : "=f"(value) : "l"(ptr));
+                return value;
+            };
+            horizontal_pole = {load(xr + coefficient), load(xi + coefficient)};
+            vertical_pole = {load(yr + coefficient), load(yi + coefficient)};
+        }
         Pair dx{}, dy_pole{};
         for (int hdir = 1; hdir >= 0; --hdir) {
             Pair ax = directional_pole(horizontal_pole, hdir);
@@ -442,29 +528,61 @@ __device__ void flash_mlp(
                         Pair state{};
                         for (int n = 0; n < Height; ++n) {
                             int y = vdir ? Height - n - 1 : n;
-                            int slot = (y * pitch + column) * 8 + lane;
+                            int slot = scan_slot(y, column);
                             state = step(ay, state, sm.h[slot]);
-                            if (valid) sm.v[slot] = state;
+                            if (valid) {
+                                if constexpr (Compact) {
+                                    if ((n & 1) && n + 1 < Height)
+                                        sm.v[(n / 2 * Width + column) * 8 + lane] = state;
+                                } else {
+                                    sm.v[slot] = state;
+                                }
+                            }
                         }
                     }
-                    Pair adj{}, decay{};
+                    Pair adj{}, decay{}, replay{};
+                    auto checkpoint = [&](int t) {
+                        return sm.v[(t / 2 * Width + column) * 8 + lane];
+                    };
+                    if constexpr (Compact) {
+                        if (valid) {
+                            replay = step(ay, checkpoint(Height - 3),
+                                          sm.h[scan_slot(vdir ? 1 : Height - 2, column)]);
+                            replay = step(ay, replay,
+                                          sm.h[scan_slot(vdir ? 0 : Height - 1, column)]);
+                        }
+                    }
                     for (int n = 0; n < Height; ++n) {
                         int y = vdir ? n : Height - n - 1;
-                        int p = y * Width + column, slot = (y * pitch + column) * 8 + lane;
+                        int p = y * Width + column, slot = scan_slot(y, column);
                         Pair g{}, skip{};
                         if (valid && lane < 3)
                             g = rounded<C>({tile.path[lane][dir][p], tile.path[lane][dir + 4][p]});
                         if (valid && lane == 4)
                             skip = rounded<C>({tile.path[3][dir][p], tile.path[3][dir + 4][p]});
+                        Pair state = Compact ? replay : (valid ? sm.v[slot] : Pair{});
                         Pair local = contract_gradient<C>(g, skip, sm.q[p],
-                            valid ? sm.v[slot] : Pair{}, lane, sm.dq + p, valid);
+                            state, lane, query_grad() + p, valid);
                         adj = step({ay.r, -ay.i}, adj, local);
                         if (valid) {
                             if (n + 1 < Height) {
-                                Pair prev = sm.v[slot + (vdir ? pitch : -pitch) * 8];
+                                Pair prev;
+                                if constexpr (Compact) {
+                                    const int t = Height - 2 - n;
+                                    if (t & 1) {
+                                        prev = checkpoint(t);
+                                    } else {
+                                        Pair before = t ? checkpoint(t - 1) : Pair{};
+                                        prev = step(ay, before,
+                                            sm.h[scan_slot(vdir ? Height - 1 - t : t, column)]);
+                                    }
+                                    replay = prev;
+                                } else {
+                                    prev = sm.v[slot + (vdir ? pitch : -pitch) * 8];
+                                }
                                 decay = add(decay, pole_gradient(adj, prev));
                             }
-                            sm.dh[slot] = vdir ? adj : add(sm.dh[slot], adj);
+                            horizontal_grad()[slot] = vdir ? adj : add(horizontal_grad()[slot], adj);
                         }
                     }
                     dy_pole = add(dy_pole, {decay.r, vdir ? -decay.i : decay.i});
@@ -476,13 +594,13 @@ __device__ void flash_mlp(
                 Pair adj{}, decay{};
                 for (int n = 0; n < Width; ++n) {
                     int x = hdir ? n : Width - n - 1;
-                    int p = row * Width + x, slot = (row * pitch + x) * 8 + lane;
-                    adj = step({ax.r, -ax.i}, adj, sm.dh[slot]);
+                    int p = row * Width + x, slot = scan_slot(row, x);
+                    adj = step({ax.r, -ax.i}, adj, horizontal_grad()[slot]);
                     if (n + 1 < Width) {
-                        Pair prev = sm.h[slot + (hdir ? 8 : -8)];
+                        Pair prev = sm.h[scan_slot(row, x + (hdir ? 1 : -1))];
                         decay = add(decay, pole_gradient(adj, prev));
                     }
-                    drive_adjoint(sm.q[p], adj, lane, sm.dq + p);
+                    drive_adjoint(sm.q[p], adj, lane, query_grad() + p);
                 }
                 dx = add(dx, {decay.r, hdir ? -decay.i : decay.i});
             }
@@ -493,7 +611,7 @@ __device__ void flash_mlp(
         for (int p = threadIdx.x; p < area; p += Threads) {
             float4 input = load_drive(raw + p * 128);
             float scale = normalization_scale<Exact>(input);
-            float4 q = sm.q[p], g = sm.dq[p];
+            float4 q = sm.q[p], g = query_grad()[p];
             float dot = g.x * q.x + g.y * q.y + g.z * q.z + g.w * q.w;
             d_raw[p * 128] = convert<D>(scale * (g.x - dot * q.x));
             d_raw[p * 128 + 1] = convert<D>(scale * (g.y - dot * q.y));
@@ -521,20 +639,37 @@ __device__ void flash_mlp(
     }
 }
 
+template <bool, class A, class B> struct SelectType { using type = A; };
+template <class A, class B> struct SelectType<false, A, B> { using type = B; };
+
+#ifndef SOFTBALL_LEGACY_BACKWARD
+#define SOFTBALL_LEGACY_BACKWARD 0
+#endif
+
+template <int H, int W, int R, int N, class T, bool Exact>
+constexpr bool kCompactBackward =
+    H == 14 && W == 14 && R == 512 && N == 8 && Exact && kBfloat16<T> &&
+    !SOFTBALL_LEGACY_BACKWARD;
+
 #define EPILOGUE_LAYOUT(H, W, R, N, D, T, EXACT, PROMOTE, LAYOUT)                                  \
 extern "C" __global__ __launch_bounds__(R) void mlp_forward(const D* raw, const float* xr,         \
     const float* xi, const float* yr, const float* yi, const T* wi, const T* bi,                   \
     const T* wo, const T* bo, T* out) {                                                            \
     __shared__ EpilogueTile<H, W, N, R, false> tile;                                               \
-    flash_mlp<H, W, N, R, D, T, EXACT, PROMOTE, false, LAYOUT>(                                    \
+    flash_mlp<H, W, N, R, D, T, EXACT, PROMOTE, false, LAYOUT, false>(                                    \
         tile, raw, xr, xi, yr, yi, wi, bi, wo, bo, out, nullptr, nullptr, nullptr, nullptr);       \
 }                                                                                                  \
-extern "C" __global__ __launch_bounds__(R) void mlp_backward(const D* raw, const float* xr,        \
-    const float* xi, const float* yr, const float* yi, const T* wi, const T* bi,                   \
-    const T* wo, const T* bo, const T* dy, D* d_raw, float* da, float* dw) {                       \
-    extern __shared__ __align__(16) char storage[];                                                \
-    auto& tile = *reinterpret_cast<EpilogueTile<H, W, N, R, true>*>(storage);                      \
-    flash_mlp<H, W, N, R, D, T, EXACT, PROMOTE, true, LAYOUT>(                                     \
+extern "C" __global__ __launch_bounds__(R, kCompactBackward<H, W, R, N, T, EXACT> ? 2 : 0)          \
+    void mlp_backward(const D* raw, const float* xr, const float* xi, const float* yr,              \
+                      const float* yi, const T* wi, const T* bi, const T* wo, const T* bo,          \
+                      const T* dy, D* d_raw, float* da, float* dw) {                                \
+    extern __shared__ __align__(16) char storage[];                                                 \
+    using Path = typename SelectType<EXACT && kBfloat16<T>, __nv_bfloat16, float>::type;     \
+    constexpr bool compact = kCompactBackward<H, W, R, N, T, EXACT>;          \
+    using Tile = typename SelectType<compact, CompactBackwardTile<N, R, Path>,               \
+                                          EpilogueTile<H, W, N, R, true>>::type;                   \
+    auto& tile = *reinterpret_cast<Tile*>(storage);                                                \
+    flash_mlp<H, W, N, R, D, T, EXACT, PROMOTE, true, LAYOUT, compact>(                            \
         tile, raw, xr, xi, yr, yi, wi, bi, wo, bo, nullptr, dy, d_raw, da, dw);                    \
 }
 

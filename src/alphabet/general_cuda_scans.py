@@ -159,6 +159,7 @@ class Kernel(_ShapeSpecializedScanOptions):
     fp32_path: bool = False
     tanh_gain: bool = False
     l2_single_write: bool = False
+    pair_storage: bool = False
 
     @property
     def horizontal_span(self) -> int:
@@ -381,12 +382,20 @@ __device__ __forceinline__ void horizontal(
                     if constexpr (CACHE) cache[I(x) * threads] = input;
                     const auto s = input.unpack();
                     pos = a * pos + g * s;
+#ifdef PAIR_STORAGE
+                    reinterpret_cast<Pair<T>*>(out)[base + I(x) * M] = Pair<T>::pack(pos);
+#else
                     store_complex(out, base + I(x) * M, plane, pos);
+#endif
                 }
                 for (int x = W - 1; x >= 0; --x) {
                     const auto s = CACHE ? cache[I(x) * threads].unpack() : source(x);
                     neg = a.conj() * neg + g.conj() * s;
+#ifdef PAIR_STORAGE
+                    reinterpret_cast<Pair<T>*>(out)[plane + base + I(x) * M] = Pair<T>::pack(neg);
+#else
                     store_complex(out, 2 * plane + base + I(x) * M, plane, neg);
+#endif
                 }
             } else {
                 const int saved = W / (1 + COMPACT);
@@ -520,16 +529,25 @@ struct Column {
 
     __device__ Quad<T> packed_source(int y) const {
         const I row = I(y) * W * M;
+#ifdef PAIR_STORAGE
+        auto* pairs = reinterpret_cast<const Pair<T>*>(states);
+        return {pairs[row + offset_a], pairs[source_plane + row + offset_b]};
+#else
         const I ia = row + offset_a, ib = row + offset_b + 2 * source_plane;
         return {Pair<T>::from(states[ia], states[ia + source_plane]),
                 Pair<T>::from(states[ib], states[ib + source_plane])};
+#endif
     }
 
     __device__ float4 source(int y) const {
+#ifdef PAIR_STORAGE
+        return packed_source(y).unpack();
+#else
         const I row = I(y) * W * M;
         const Complex a = load_complex(states, row + offset_a, source_plane);
         const Complex b = load_complex(states, row + offset_b + 2 * source_plane, source_plane);
         return make_float4(a.r, a.i, b.r, b.i);
+#endif
     }
 
     __device__ float2 gain(int y, bool reverse) const {
@@ -1648,6 +1666,8 @@ extern "C" __global__ __launch_bounds__({key.warps * 32}) void {_kernel_name(key
         source = _vertical_weight_mode_source(source, key)
     if key.seg16:
         source = _seg16_source(source)
+    if key.pair_storage:
+        source = "#define PAIR_STORAGE\n" + source
     return source + wrapper
 
 
@@ -1902,9 +1922,15 @@ def _horizontal_vec2_source(kernel: str) -> str:
                         if (!pass && (!COMPACT || !(x&1))) *buf=packed;
                     }
                     if (!BACKWARD || pass) {
+#ifdef PAIR_STORAGE
+                        auto* words=reinterpret_cast<Pair<T>*>(out)+off+pass*plane;
+                        words[0]=Pair<T>::pack(output[0]);
+                        words[1]=Pair<T>::pack(output[1]);
+#else
                         I dst=BACKWARD?2*(off-m)+m:off+2*pass*plane;
                         store2(out+dst,output[0].r,output[1].r);
                         store2(out+dst+(BACKWARD?I(M):plane),output[0].i,output[1].i);
+#endif
                     }
                 }
             }
@@ -2279,10 +2305,10 @@ def _odd_compact_source(source: str) -> str:
 
 def _effective_kernel(key: Kernel, capability: tuple[int, int]) -> Kernel:
     if (
-        (key.horizontal_unroll8 or key.horizontal_unroll) and capability >= (9, 0)
+        (key.horizontal_unroll8 or key.horizontal_unroll) and capability >= (8, 9)
         and key.warps == 1 and (key.real_interleaved or key.imag_interleaved)
     ):
-        # Task 92 observed inexact forced unrolls on this layout.
+        # One-warp interleaved unrolling can change pole-gradient rounding on Ada and Hopper.
         return replace(key, horizontal_unroll8=False, horizontal_unroll=0)
     return key
 
@@ -3834,6 +3860,8 @@ def _hscan(
     adjoints: Tensor | None = None,
     *,
     compact: bool = False,
+    pair_storage: bool = False,
+    inference_plan: Launch | None = None,
 ) -> tuple[Tensor, list[Tensor] | None]:
     shape = tuple(real.shape)
     if (
@@ -3865,7 +3893,7 @@ def _hscan(
             (real, imag), layout["interleaved"], layout["transposed"], strict=True,
         )
     )
-    launch = _plan_launch(
+    launch = inference_plan or _plan_launch(
         real, shape, backward=backward, vertical=False, coarse=False, hidden=0, precise=False,
         compact=compact,
         aligned=(os.getenv("ALPHABET_HORIZONTAL_SCAN_MODE", "off") != "hopper_specialized"
@@ -3874,6 +3902,8 @@ def _hscan(
     )
     if launch is None:
         raise RuntimeError("Horizontal CUDA scan is ineligible")
+    if pair_storage:
+        launch = launch._replace(key=replace(launch.key, pair_storage=True))
     if backward:
         out = real.new_empty((b, h, w, 2 * m))
         partial = real.new_empty((launch.partials, 4, m), dtype=torch.float32)
@@ -3931,6 +3961,8 @@ def _vscan(  # noqa: C901, PLR0912, PLR0915
     saved_features: Tensor | None = None,
     state_grad: Tensor | None = None,
     pure: bool = False,
+    pair_storage: bool = False,
+    inference_plan: Launch | None = None,
 ) -> Tensor | tuple[Tensor, Tensor] | list[Tensor]:
     shape = tuple(states.shape[1:])
     if (
@@ -3980,7 +4012,7 @@ def _vscan(  # noqa: C901, PLR0912, PLR0915
     ):
         raise ValueError("Invalid saved vertical features")
     fp32_path_mode = _scan_mode("ALPHABET_SCAN_FP32_PATH", FP32_PATH_MODES)
-    if fp32_path_mode == "off" and not pure and not (
+    if fp32_path_mode == "off" and not pair_storage and not pure and not (
         (coarse and (h % 2 or w % 2))
         or (backward and saved_features is None and mode != "off")
     ):
@@ -3996,7 +4028,7 @@ def _vscan(  # noqa: C901, PLR0912, PLR0915
                     packed=packed, planar=planar, compact=compact, chunk=chunk,
                     saved_features=saved_features,
                 )
-    launch = _plan_launch(
+    launch = inference_plan or _plan_launch(
         states,
         shape,
         backward=backward,
@@ -4010,6 +4042,8 @@ def _vscan(  # noqa: C901, PLR0912, PLR0915
     )
     if launch is None:
         raise RuntimeError("Vertical CUDA scan is ineligible")
+    if pair_storage:
+        launch = launch._replace(key=replace(launch.key, pair_storage=True))
     if backward:
         if pure:
             gr, gi = features, None

@@ -130,20 +130,32 @@ def _mlp_module(device, height, width, hidden, drive_dtype, dtype, exact, promot
 
 
 def _load_mlp_module(source, device, height, width, hidden, drive_dtype, dtype, exact, promote,
-                     threads, layout="SharedPoleLayout"):
+                     threads, layout="SharedPoleLayout", *, legacy_backward=False):
     from .fused_stem_ops import _compile_source
 
+    if legacy_backward:
+        source = "#define SOFTBALL_LEGACY_BACKWARD 1\n" + source
     source += (
         f"\nEPILOGUE_LAYOUT({height}, {width}, {threads}, {hidden}, {_TYPES[drive_dtype]}, "
         f"{_TYPES[dtype]}, {str(exact).lower()}, {str(promote).lower()}, {layout})\n"
     )
     module = _CudaModule(_compile_source(torch.cuda.get_device_capability(device), source), device)
     area = height * width
-    # Scratch (q, dq, h, v, dh, pole partials), path tile, and staged weights.
-    scratch = 32 * area + 3 * 64 * height * (width | 1) + 64
-    shared = scratch + 4 * 32 * (area | 1) + 16 * (11 * hidden + 2)
     warps = threads // 32
-    shared += 16 * warps + (4 * warps * (11 * hidden + 2) if threads > 128 else 4)
+    slots = 11 * hidden + 2
+    compact = (height, width, hidden, threads) == (14, 14, 8, 512) and exact
+    if compact and dtype == torch.bfloat16 and not legacy_backward:
+        row = 64 * width
+        mlp = 4 * (4 + warps) * slots
+        adjoint = height * row + 16 * area
+        shared = (height + 6) * row + 16 * area + max(mlp, adjoint)
+        shared += 64 * (area | 1)
+        shared += 16 * warps
+    else:
+        # Scratch (q, dq, h, v, dh, pole partials), path tile, and staged weights.
+        scratch = 32 * area + 3 * 64 * height * (width | 1) + 64
+        shared = scratch + 4 * 32 * (area | 1) + 16 * slots
+        shared += 16 * warps + (4 * warps * slots if threads > 128 else 4)
     shared = (shared + 15) // 16 * 16
     module.load_function("mlp_forward", 0)
     module.load_function("mlp_backward", shared)

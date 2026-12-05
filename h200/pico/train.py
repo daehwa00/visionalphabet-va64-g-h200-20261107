@@ -2,16 +2,20 @@
 
 from argparse import Namespace
 from hashlib import sha256
+from os import environ
 from pathlib import Path
 from typing import Any
 
 import alphabet_model_builder as builder
-import liouville_soft_ball
+import lindblad_soft_ball
 import torch
 import va_ablation_augment as augment
 import va_imagenet100_runtime as runtime
 
+from torch._functorch import config as functorch_config
+
 from alphabet.gpu_policy import apply_gpu_policy
+from alphabet.terminal_coherent_g_fast import install_terminal_coherent_g_fast_
 
 VARIANT = runtime.PICO_CHAMPION_VARIANT
 SEED = 501
@@ -47,18 +51,19 @@ def build(
     if state["seed"] != SEED:
         raise ValueError("Expected seed 501")
     model.load_state_dict(state["model"], strict=True)
-    liouville_soft_ball.install(model)
+    lindblad_soft_ball.install(model)
     if terminal_coherent_mixing:
         model.enable_terminal_coherent_mixing_()
+        install_terminal_coherent_g_fast_(model)
     return model
 
 
 def pico_recipe(args: Namespace) -> dict[str, Any]:
     return {
-        "learning_rate": 0.004,
+        "learning_rate": args.lr,
         "min_lr": 1e-6,
         "warmup_epochs": 20,
-        "weight_decay": 0.02,
+        "weight_decay": args.wd,
         "modal_learning_rate_multiplier": 1 / 3,
         "pole_geometry_learning_rate_multiplier": 1.0,
         "drop_path_rate": 0.0,
@@ -88,10 +93,11 @@ def contract(args: Namespace) -> dict[str, Any]:
     result = runtime.base_contract(args, variants=(VARIANT,), seeds=(SEED,), num_classes=1000)
     result["schema"] = "alphabet.pico-v11.in1k.v1"
     result["recipe"].update(pico_recipe(args))
-    result["recipe"]["soft_ball_liouville"] = {
-        "transition": "gamma_theta",
-        "readout": "anchored_3x3",
-        "exact_rounding": liouville_soft_ball.EXACT_ROUNDING,
+    result["recipe"]["soft_ball_lindblad"] = {
+        "transition": "nonnegative_gamma_theta",
+        "dephasing": False,
+        "symmetric_jump": False,
+        "readout": "anchored_fullrank_4x4_post_adjoint",
     }
     result["runtime"].pop("hostname")
     if args.terminal_coherent_mixing:
@@ -111,7 +117,9 @@ def contract(args: Namespace) -> dict[str, Any]:
 
 if __name__ == "__main__":
     apply_gpu_policy(allow_fp8=False, overwrite=True)
-    torch.set_float32_matmul_precision("high")
+    environ["ALPHABET_COMPILER_FEATURES"] = "single_threaded_backward"
+    functorch_config.backward_pass_autocast = "off"
+    torch.set_float32_matmul_precision("highest")
     runtime.main(
         runtime.RunnerBindings(
             variants=(VARIANT,),

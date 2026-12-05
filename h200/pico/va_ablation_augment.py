@@ -9,6 +9,8 @@ import imagenet100_data_runtime as data_runtime
 import numpy as np
 import torch
 from torch import Tensor, nn
+
+from alphabet.training_compiler import backward_training_loss
 from va_imagenet100_runtime import training_objective
 
 if TYPE_CHECKING:
@@ -233,7 +235,7 @@ def train_epoch(
                     mixing,
                     label_smoothing=label_smoothing,
                 )
-            (loss / group_size).backward()
+            backward_training_loss(loss / group_size)
             group_complete = group_offset + 1 == group_size or batch_index + 1 == batch_count
             if not group_complete and group_offset == 0 and device.type == "cuda":
                 # AccumulateGrad can adopt buffers owned by the compiled backward.
