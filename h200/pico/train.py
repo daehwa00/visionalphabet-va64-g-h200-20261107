@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import alphabet_model_builder as builder
+import liouville_soft_ball
 import torch
 import va_ablation_augment as augment
 import va_imagenet100_runtime as runtime
@@ -46,6 +47,7 @@ def build(
     if state["seed"] != SEED:
         raise ValueError("Expected seed 501")
     model.load_state_dict(state["model"], strict=True)
+    liouville_soft_ball.install(model)
     if terminal_coherent_mixing:
         model.enable_terminal_coherent_mixing_()
     return model
@@ -86,6 +88,11 @@ def contract(args: Namespace) -> dict[str, Any]:
     result = runtime.base_contract(args, variants=(VARIANT,), seeds=(SEED,), num_classes=1000)
     result["schema"] = "alphabet.pico-v11.in1k.v1"
     result["recipe"].update(pico_recipe(args))
+    result["recipe"]["soft_ball_liouville"] = {
+        "transition": "gamma_theta",
+        "readout": "anchored_3x3",
+        "exact_rounding": liouville_soft_ball.EXACT_ROUNDING,
+    }
     result["runtime"].pop("hostname")
     if args.terminal_coherent_mixing:
         result["recipe"]["terminal_coherent_mixing"] = True

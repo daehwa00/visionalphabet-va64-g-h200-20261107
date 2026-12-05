@@ -452,7 +452,12 @@ def build_optimizer(
         parameter_name = name.rsplit(".", maxsplit=1)[-1]
         if id(parameter) in phase_gated_projection_ids:
             no_decay.append(parameter)
-        elif "damping_logits" in parameter_name or parameter_name.startswith("phase_"):
+        elif (
+            "damping_logits" in parameter_name
+            or parameter_name.startswith("phase_")
+            or name.endswith((".pole_scan.theta_h", ".pole_scan.theta_v",
+                              ".pole_scan.eta_raw_h", ".pole_scan.eta_raw_v"))
+        ):
             geometry.append(parameter)
         elif (
             "analysis" in name

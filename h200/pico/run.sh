@@ -3,9 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 rrc_scale_min=0.20
 NR4_FEATURE_STAGES=""
-run_id=pico-coherent-g-300-lr40-wd020-rrc20-cd281-20261204
+run_id=pico-liouville-gt-coherent-g-300-lr40-wd020-rrc20-cd281-20261205
 root="/app/output/in1k-va-$run_id"
-mkdir -p "$root/logs"
+mkdir -p "$root/logs" "$root/cache/cuda"
+export CUDA_CACHE_PATH="$root/cache/cuda"
+export TORCHINDUCTOR_CACHE_DIR="$root/cache/inductor" TRITON_CACHE_DIR="$root/cache/triton"
+export LNET_LAUNCH_CACHE="$root/cache/lnet"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
 exec 9>"$root/train.lock"
 flock -n 9
@@ -19,7 +22,7 @@ export PATH="$envdir/venv/bin:$PATH" PYTHONPATH="$PWD:$PWD/../../scripts:$PWD/..
 export ALPHABET_ALLOW_FP8=0 ALPHABET_SCAN_SPLIT_BF16=1 LNET_CUDAGRAPHS_ACTIVE=1
 export H200_RUN_ID="${H200_RUN_ID:-$run_id}"
 export H200_TELEMETRY_URL="${H200_TELEMETRY_URL:-}"
-export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/pico-coherent-g-300-lr40-wd020-rrc20-cd281-20261204/h200/pico/STOP}"
+export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/pico-liouville-gamma-theta-coherent-g-300-lr40-wd020-rrc20-cd281-20261205/h200/pico/STOP}"
 unset ALPHABET_SCAN_SPLIT_FP8 ALPHABET_SCAN_SMALL_SPATIAL_FP8
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 c++ -O3 -std=c++17 -fPIC -shared imagenet_uint8_bicubic.cpp -o imagenet_uint8_bicubic.so

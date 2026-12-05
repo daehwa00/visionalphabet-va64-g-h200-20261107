@@ -1,6 +1,7 @@
 """Validate the Champion launch and the seed-501 pico-v11 model."""
 
 import torch
+from liouville_soft_ball import EXACT_ROUNDING, RELATIONSHIP_PARAMETERS
 from imagenet100_data_runtime import transforms_for_imagenet100
 from train import SEED, VARIANT, build, pico_recipe
 from va_imagenet100_runtime import parse_args
@@ -58,16 +59,33 @@ def verify_recipe(argv: list[str] | None = None) -> None:
         raise RuntimeError("Expected validation resize 256 and center crop 224")
 
 
-def verify_model() -> None:
+def verify_model() -> torch.nn.Module:
     # build() checks the archive SHA-256 and seed before strict state loading.
     torch.manual_seed(SEED)
     model = build(terminal_coherent_mixing=True)
-    if sum(p.numel() for p in model.parameters()) != 1_454_280:
+    if sum(p.numel() for p in model.parameters()) != 1_573_576:
         raise RuntimeError("Unexpected pico-v11 parameter count")
     if model.backbone.descriptor_dim != 512:
         raise RuntimeError("Expected a 512d pico-v11 descriptor")
     if any(getattr(module, "feature_nr4_correlation", False) for module in model.modules()):
         raise RuntimeError("Unexpected feature NR4 block")
+
+    return model
+
+
+def verify_flash(model: torch.nn.Module) -> None:
+    model.cuda().to(memory_format=torch.channels_last)
+    for resolution in (7, 14):
+        block = model.backbone.same_resolution_blocks[str(resolution)]
+        source = torch.randn(1, resolution, resolution, 2 * block.modes, device="cuda")
+        poles = [getattr(block.pole_scan, name) for name in RELATIONSHIP_PARAMETERS]
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            loss = block(source).float().square().mean()
+        grads = torch.autograd.grad(loss, poles)
+        if not loss.isfinite() or not all(grad.isfinite().all() for grad in grads):
+            raise RuntimeError(f"Nonfinite Flash-2D result at {resolution}×{resolution}")
+    mode = "exact" if EXACT_ROUNDING else "clean_fp32"
+    print(f"Flash-2D NVRTC compute_90 compiled and executed on sm_90 ({mode})", flush=True)
 
 
 def main() -> None:
@@ -78,7 +96,7 @@ def main() -> None:
     ):
         raise RuntimeError("Pico-v11 preflight requires an H200 with BF16 support")
     verify_recipe()
-    verify_model()
+    verify_flash(verify_model())
     print("Pico-v11 Champion preflight passed", flush=True)  # noqa: T201
 
 
