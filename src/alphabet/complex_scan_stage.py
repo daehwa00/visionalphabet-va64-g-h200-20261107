@@ -589,7 +589,15 @@ class ComplexScanStage(nn.Module):
         transition = cast("GatedPoleExcitationS2DTransition", self.augmented)
         memory_planar = False
         memory: Tensor | tuple[Tensor, Tensor]
-        if getattr(self, "_fuse_coarse_path", False) and not emit_descriptor:
+        if getattr(collapse, "fuse_scan", False) and not emit_descriptor:
+            real, imag = collapse.scan(
+                pole_x, pole_y, drive, coarse=True,
+                gain_normalization=self.product_gain_normalization,
+                memory_policy=self.scan_memory_policy,
+            )
+            memory = torch.cat((real, imag), -1)
+            descriptor = pole_x[0].new_empty((0,))
+        elif getattr(self, "_fuse_coarse_path", False) and not emit_descriptor:
             memory_planar = transition.memory_projection is not None
             if memory_planar:
                 memory = run_product_scan_coarse_path_collapse_planes_packed(
@@ -620,6 +628,7 @@ class ComplexScanStage(nn.Module):
                 gain_normalization=self.product_gain_normalization,
                 memory_policy=self.scan_memory_policy,
                 emit_descriptor=emit_descriptor,
+                ordered_pole_gradients=getattr(collapse, "ordered_pole_gradients", False),
             )
             memory = collapse(coarse)
         carry = weighted_s2d_packed(source, transition.carry_weight)

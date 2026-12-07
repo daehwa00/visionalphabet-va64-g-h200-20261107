@@ -379,6 +379,351 @@ __device__ void scan_tile(const T* input, Pole pole, Gain gain, Weights weights,
     }
 }
 
+// Four independent directional scans share a physical column tile. Once the
+// four paths meet, each subgroup measures a different output row.
+__device__ float worker_mean(float value, float* shared, int modes, int worker) {
+    float sum = warp_sum(value);
+    if (modes == 32)
+        return __shfl_sync(0xffffffff, sum, 0) / 128;
+    if (!(threadIdx.x & 31)) shared[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float result = (shared[worker * 2] + shared[worker * 2 + 1]) / 256;
+    __syncthreads();
+    return result;
+}
+
+template<class T, bool Backward, bool Coarse, bool Rms>
+__device__ void parallel_observable_tile(
+    const T* input, Pole pole, Gain gain, Weights weights,
+    const T* dy, T* output, T* dx, float* dp, float* dw,
+    int batch, int height, int width, int modes, float field_eps
+) {
+    extern __shared__ Complex scratch[];
+    __shared__ float statistics[8];
+    const int worker = threadIdx.x / modes, mode = threadIdx.x % modes;
+    const int columns = Coarse ? width / 2 : width;
+    const int rows = Coarse ? height / 2 : height;
+    const int side = worker / 2, rev = worker % 2;
+    const int plane = batch * height * width * modes;
+    const int col = int(blockIdx.x) % columns;
+    const int b = int(blockIdx.x) / columns;
+    Line line{b, Coarse ? 2*col+(1-side) : col, plane, height, width, modes, mode};
+    const int base = 2 * side * plane;
+    auto raw = [&](int slot, int row) -> Complex& {
+        return scratch[(slot*height+row)*modes+mode];
+    };
+    T* gradients = reinterpret_cast<T*>(scratch + 4*height*modes);
+    auto grad_index = [&](int slot,int row){return (slot*height+row)*2*modes+mode;};
+    const Complex a = {pole.ar[mode],pole.ai[mode]}, g = {pole.gr[mode],pole.gi[mode]};
+    const Complex av = rev ? conj(a) : a, gv = rev ? conj(g) : g;
+    Complex state{};
+    for(int t=0;t<height;++t) {
+        int y=rev ? height-1-t : t;
+        state = av*state + gv*load(input,line.offset(y)+base,plane);
+        raw(worker,y)=state;
+    }
+    __syncthreads();
+    Readout reader(weights,mode,modes);
+    float partial[kParameters]{};
+    for(int row=worker;row<(Rms ? (rows+3)/4*4 : rows);row+=4) {
+        int safe_row=min(row,rows-1);
+        const int packed=((b*rows+row)*columns+col)*2*modes+mode;
+        Complex z[4];
+        #pragma unroll
+        for(int slot=0;slot<4;++slot) {
+            Line at=line;
+            if constexpr(Coarse) at.x=2*col+(1-slot/2);
+            const int y=Coarse ? 2*safe_row+1-slot%2 : safe_row;
+            z[slot]=round_state<T>(raw(slot,y)*inverse_gain(gain,at,y,slot));
+        }
+        float power=0;
+        #pragma unroll
+        for(int slot=0;slot<4;++slot) power+=z[slot].r*z[slot].r+z[slot].i*z[slot].i;
+        if constexpr (Rms) power=worker_mean(power,statistics,modes,worker);
+        const float inv=power+field_eps>0 ? rsqrtf(power+field_eps) : 0;
+        const Complex q=reader.quadratic(z);
+        if constexpr(Backward) {
+            Complex up=row<rows ? load(dy,packed,modes) : Complex{}, dz[4];
+            reader.backward(z,dz,up,up*inv,partial);
+            float coupling=up.r*q.r+up.i*q.i;
+            if constexpr (Rms) coupling=worker_mean(coupling,statistics,modes,worker);
+            const float radial=-coupling*inv*inv*inv;
+            #pragma unroll
+            for(int slot=0;slot<4;++slot) {
+                int y=Coarse ? 2*safe_row+1-slot%2 : safe_row;
+                if(row<rows) store(gradients,grad_index(slot,y),modes,dz[slot]+z[slot]*radial);
+            }
+        } else {
+            if(row<rows) store(output,packed,modes,reader.linear(z)+q*inv);
+        }
+    }
+    if constexpr(Backward) {
+        const int task=4*blockIdx.x+worker;
+        __syncthreads();
+        Complex carry{},da{},dg{};
+        for(int t=0;t<height;++t) {
+            int y=rev ? t : height-1-t;
+            int prev=rev ? y+1 : y-1;
+            Complex grad=(Coarse && (y&1)==rev) ? Complex{} :
+                load(gradients,grad_index(worker,y),modes)*inverse_gain(gain,line,y,worker);
+            carry=grad+conj(av)*carry;
+            if(prev>=0 && prev<height) da=da+carry*conj(raw(worker,prev));
+            dg=dg+carry*conj(load(input,line.offset(y)+base,plane));
+            raw(worker,y)=conj(gv)*carry;
+        }
+        const int pos=task*4*modes+mode;
+        store(dp,pos,modes,rev ? conj(da) : da);
+        store(dp,pos+2*modes,modes,rev ? conj(dg) : dg);
+        __syncthreads();
+        for(int y=rev;y<height;y+=2) {
+            const int pos=line.offset(y)+base;
+            store(dx,pos,plane,raw(2*side,y)+raw(2*side+1,y));
+            if constexpr (Coarse) store(dx,pos+(side ? modes : -modes),plane,{});
+        }
+        // The completed adjoint no longer needs the directional state tile.
+        // Reduce the four worker contributions before writing one row per column.
+        __syncthreads();
+        float* parts = reinterpret_cast<float*>(scratch);
+        #pragma unroll
+        for (int k = 0; k < kParameters; ++k)
+            parts[(worker * kParameters + k) * modes + mode] = partial[k];
+        __syncthreads();
+        for (int k = worker; k < kParameters; k += 4) {
+            float sum = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                sum += parts[(w * kParameters + k) * modes + mode];
+            dw[(blockIdx.x * kParameters + k) * modes + mode] = sum;
+        }
+    }
+}
+
+// Reproduce the associative scan's subgroup ordering before storage rounding.
+__device__ Complex compose_mul(Complex right, Complex left) {
+    return {__fmaf_rn(right.r,left.r,-__fmul_rn(right.i,left.i)),
+            __fmaf_rn(right.i,left.r,__fmul_rn(right.r,left.i))};
+}
+template<int Step, int J, int Span>
+__device__ __forceinline__ void merge_positions(Complex (&z)[Span], Complex decay) {
+    if constexpr(J>=Step) {
+        z[J]=compose_mul(decay,z[J-Step])+z[J];
+        merge_positions<Step,J-1>(z,decay);
+    }
+}
+template<int Step, int K, int Span>
+__device__ __forceinline__ void scan_positions(Complex (&z)[Span], Complex (&decay)[5]) {
+    if constexpr(Step<Span) {
+        merge_positions<Step,Span-1>(z,decay[K]);
+        scan_positions<Step*2,K+1>(z,decay);
+    }
+}
+template<int Span, class T>
+__device__ __forceinline__ void prefix_strip(const T* input, const Line& line, Complex* tile,
+        int slot, int base, int height, int modes, int mode, Complex av, Complex gv, bool reverse) {
+    Complex decay[5];
+    decay[0]=av;
+    #pragma unroll
+    for(int k=1; (1<<k)<=Span; ++k)
+        decay[k]=compose_mul(decay[k-1],decay[k-1]);
+    Complex carry{};
+    #pragma unroll 1
+    for(int group=0; group<4; ++group) {
+        Complex z[Span];
+        const int offset=(reverse ? 3-group : group)*Span;
+        #pragma unroll
+        for(int j=0;j<Span;++j) {
+            int y=offset+(reverse ? Span-1-j : j);
+            Complex v=y<height ? load(input,line.offset(y)+base,line.plane) : Complex{};
+            z[j]={__fmaf_rn(gv.r,v.r,-__fmul_rn(gv.i,v.i)),__fmaf_rn(gv.r,v.i,__fmul_rn(gv.i,v.r))};
+        }
+        scan_positions<1,0>(z,decay);
+        const Complex total=z[Span-1];
+        #pragma unroll
+        for(int j=0;j<Span;++j) {
+            Complex power{1,0};
+            #pragma unroll
+            for(int k=0;(1<<k)<=Span;++k)
+                if((j+1)&(1<<k)) power=compose_mul(decay[k],power);
+            const int y=offset+(reverse ? Span-1-j : j);
+            if(y<height)
+                tile[(slot*height+y)*modes+mode]= group ? compose_mul(power,carry)+z[j] : z[j];
+        }
+        constexpr int k=Span==16 ? 4 : (Span==8 ? 3 : 2);
+        Complex p=decay[k];
+        carry=group ? Complex{__fmaf_rn(carry.r,p.r,-__fmul_rn(carry.i,p.i)),
+                              __fmaf_rn(carry.i,p.r,__fmul_rn(carry.r,p.i))}+total : total;
+    }
+}
+template<class T, bool Backward, bool Coarse, bool Rms>
+__device__ __forceinline__ void nambu_observable_tile(
+    const T* input, Pole pole, Gain gain, Weights weights,
+    const float* nambu, const float* dy, float* output, T* dx, float* dp, float* dw,
+    int batch, int height, int width, int modes, float field_eps
+) {
+    extern __shared__ Complex scratch[];
+    __shared__ float statistics[8];
+    const int worker = threadIdx.x / modes, mode = threadIdx.x % modes;
+    const int columns = Coarse ? width / 2 : width;
+    const int rows = Coarse ? height / 2 : height;
+    const int side = worker / 2, rev = worker % 2;
+    const int plane = batch * height * width * modes;
+    const int col = int(blockIdx.x) % columns;
+    const int b = int(blockIdx.x) / columns;
+    Line line{b, Coarse ? 2*col+(1-side) : col, plane, height, width, modes, mode};
+    const int base = 2 * side * plane;
+    auto raw = [&](int slot, int row) -> Complex& {
+        return scratch[(slot*height+row)*modes+mode];
+    };
+    T* gradients = reinterpret_cast<T*>(scratch + 4*height*modes);
+    auto grad_index = [&](int slot,int row){return (slot*height+row)*2*modes+mode;};
+    const Complex a = {pole.ar[mode],pole.ai[mode]}, g = {pole.gr[mode],pole.gi[mode]};
+    const Complex av = rev ? conj(a) : a, gv = rev ? conj(g) : g;
+    if(height>32) prefix_strip<16>(input,line,scratch,worker,base,height,modes,mode,av,gv,rev);
+    else if(height>16) prefix_strip<8>(input,line,scratch,worker,base,height,modes,mode,av,gv,rev);
+    else prefix_strip<4>(input,line,scratch,worker,base,height,modes,mode,av,gv,rev);
+    __syncthreads();
+    Readout reader(weights,mode,modes);
+    float partial[kParameters]{};
+    float extra[22]{};
+    for(int row=worker;row<(Rms ? (rows+3)/4*4 : rows);row+=4) {
+        int safe_row=min(row,rows-1);
+        const int packed=((b*rows+row)*columns+col)*2*modes+mode;
+        Complex z[4];
+        #pragma unroll
+        for(int slot=0;slot<4;++slot) {
+            Line at=line;
+            if constexpr(Coarse) at.x=2*col+(1-slot/2);
+            const int y=Coarse ? 2*safe_row+1-slot%2 : safe_row;
+            z[slot]=round_state<T>(raw(slot,y)*inverse_gain(gain,at,y,slot));
+        }
+        Complex pre[4], linear{};
+        #pragma unroll
+        for (int d=0; d<4; ++d) {
+            pre[d]=z[d];
+            const Complex anti={nambu[d*modes+mode],nambu[(4+d)*modes+mode]};
+            linear=linear+conj(anti)*conj(pre[d]);
+            const float c=nambu[(10+d)*modes+mode];
+            const float sr=nambu[(14+d)*modes+mode], si=nambu[(18+d)*modes+mode];
+            z[d]={(c+sr)*pre[d].r+si*pre[d].i, si*pre[d].r+(c-sr)*pre[d].i};
+        }
+        if constexpr(Coarse) {
+            Complex a{}, b{};
+            #pragma unroll
+            for(int k=0;k<4;++k) {
+                const int d=(k%2)*2+k/2;
+                a=a+conj(reader.anchor[d])*pre[d];
+                b=b+conj(load(nambu,d*modes+mode,4*modes))*conj(pre[d]);
+            }
+            linear=a+b+load(nambu,8*modes+mode,modes);
+        } else {
+            linear=reader.linear(pre)+linear+load(nambu,8*modes+mode,modes);
+        }
+        float power=0;
+        #pragma unroll
+        for(int slot=0;slot<4;++slot) power+=z[slot].r*z[slot].r+z[slot].i*z[slot].i;
+        if constexpr (Rms) power=worker_mean(power,statistics,modes,worker);
+        const float inv=power+field_eps>0 ? rsqrtf(power+field_eps) : 0;
+        const Complex q=reader.quadratic(z);
+        if constexpr(Backward) {
+            Complex up=row<rows ? load(dy,packed,modes) : Complex{}, dz[4];
+            reader.backward(z,dz,Complex{},up*inv,partial);
+            float coupling=up.r*q.r+up.i*q.i;
+            if constexpr (Rms) coupling=worker_mean(coupling,statistics,modes,worker);
+            const float radial=-coupling*inv*inv*inv;
+            extra[8]+=up.r;
+            extra[9]+=up.i;
+            #pragma unroll
+            for(int slot=0;slot<4;++slot) {
+                const Complex u=pre[slot], qd=dz[slot]+z[slot]*radial;
+                const Complex da=conj(up)*u, db=conj(up)*conj(u);
+                partial[32+slot]+=da.r;
+                partial[36+slot]+=da.i;
+                extra[slot]+=db.r;
+                extra[4+slot]+=db.i;
+                extra[10+slot]+=qd.r*u.r+qd.i*u.i;
+                extra[14+slot]+=qd.r*u.r-qd.i*u.i;
+                extra[18+slot]+=qd.r*u.i+qd.i*u.r;
+                const float c=nambu[(10+slot)*modes+mode];
+                const float sr=nambu[(14+slot)*modes+mode], si=nambu[(18+slot)*modes+mode];
+                const Complex anti=load(nambu,slot*modes+mode,4*modes);
+                const Complex squeezed_grad={(c+sr)*qd.r+si*qd.i,si*qd.r+(c-sr)*qd.i};
+                const Complex field_grad=reader.anchor[slot]*up+conj(anti*up)+squeezed_grad;
+                int y=Coarse ? 2*safe_row+1-slot%2 : safe_row;
+                if(row<rows) store(gradients,grad_index(slot,y),modes,field_grad);
+            }
+        } else {
+            if(row<rows) store(output,packed,modes,linear+q*inv);
+        }
+    }
+    if constexpr(Backward) {
+        const int task=4*blockIdx.x+worker;
+        __syncthreads();
+        Complex carry{},da{},dg{};
+        for(int t=0;t<height;++t) {
+            int y=rev ? t : height-1-t;
+            int prev=rev ? y+1 : y-1;
+            Complex grad=(Coarse && (y&1)==rev) ? Complex{} :
+                load(gradients,grad_index(worker,y),modes)*inverse_gain(gain,line,y,worker);
+            carry=grad+conj(av)*carry;
+            if(prev>=0 && prev<height) da=da+carry*conj(raw(worker,prev));
+            dg=dg+carry*conj(load(input,line.offset(y)+base,plane));
+            raw(worker,y)=conj(gv)*carry;
+        }
+        const int pos=task*4*modes+mode;
+        store(dp,pos,modes,rev ? conj(da) : da);
+        store(dp,pos+2*modes,modes,rev ? conj(dg) : dg);
+        __syncthreads();
+        for(int y=rev;y<height;y+=2) {
+            const int pos=line.offset(y)+base;
+            store(dx,pos,plane,raw(2*side,y)+raw(2*side+1,y));
+            if constexpr (Coarse) store(dx,pos+(side ? modes : -modes),plane,{});
+        }
+        // The completed adjoint no longer needs the directional state tile.
+        // Reduce the four worker contributions before writing one row per column.
+        __syncthreads();
+        float* parts = reinterpret_cast<float*>(scratch);
+        #pragma unroll
+        for (int k = 0; k < kParameters; ++k)
+            parts[(worker * 62 + k) * modes + mode] = partial[k];
+        #pragma unroll
+        for(int k=0;k<22;++k) parts[(worker*62+40+k)*modes+mode]=extra[k];
+        __syncthreads();
+        for (int k = worker; k < 62; k += 4) {
+            float sum = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w)
+                sum += parts[(w * 62 + k) * modes + mode];
+            dw[(blockIdx.x * 62 + k) * modes + mode] = sum;
+        }
+    }
+}
+
+
+// Each production tile has a fixed pitch and mode count. Inline the column
+// recurrence so the compiler can fold indexing and eliminate unused prefix-scan branches.
+template<class T, bool Backward, bool Coarse, bool Rms>
+__device__ __forceinline__ void dispatch_nambu_tile(
+    const T* input, Pole pole, Gain gain, Weights weights,
+    const float* nambu, const float* dy, float* output, T* dx, float* dp, float* dw,
+    int batch, int height, int width, int modes, float field_eps
+) {
+    if constexpr (sizeof(T) == 2) {
+        auto run = [&](int side, int channels) {
+            nambu_observable_tile<T, Backward, Coarse, Rms>(
+                input, pole, gain, weights, nambu, dy, output, dx, dp, dw,
+                batch, side, side, channels, field_eps);
+        };
+        if (height == width) {
+            if (height == 56 && modes == 32) return run(56, 32);
+            if (height == 28 && modes == 64) return run(28, 64);
+            if (Coarse && height == 14 && modes == 64) return run(14, 64);
+        }
+    }
+    nambu_observable_tile<T, Backward, Coarse, Rms>(
+        input, pole, gain, weights, nambu, dy, output, dx, dp, dw,
+        batch, height, width, modes, field_eps);
+}
+
 }  // namespace
 
 extern "C" __global__ void observable_forward(
@@ -427,3 +772,51 @@ extern "C" __global__ void direct_backward_##tag( \
 DEFINE_SCAN(float, fp32)
 DEFINE_SCAN(__nv_bfloat16, bf16)
 DEFINE_SCAN(__half, fp16)
+
+#define DEFINE_PARALLEL_SCAN(T, tag, label, Coarse, Rms) \
+extern "C" __global__ void label##_forward_##tag( \
+    const T* s, const float* ar, const float* ai, const float* gr, const float* gi, \
+    const float* vx, const float* vy, const float* global, float eps, int kind, \
+    int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
+    const float* ore, const float* oim, T* output \
+) { parallel_observable_tile<T, false, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+                               {wr, wi, ore, oim}, nullptr, output, nullptr, \
+                               nullptr, nullptr, b, h, w, m, field_eps); } \
+extern "C" __global__ void label##_backward_##tag( \
+    const T* s, const float* ar, const float* ai, const float* gr, const float* gi, \
+    const float* vx, const float* vy, const float* global, float eps, int kind, \
+    int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
+    const float* ore, const float* oim, const T* dy, T* output, float* poles, float* partials \
+) { parallel_observable_tile<T, true, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+                              {wr, wi, ore, oim}, dy, nullptr, output, \
+                              poles, partials, b, h, w, m, field_eps); }
+
+
+DEFINE_PARALLEL_SCAN(__nv_bfloat16, bf16, wide_rayleigh, false, false)
+DEFINE_PARALLEL_SCAN(__nv_bfloat16, bf16, wide_coarse_rayleigh, true, false)
+DEFINE_PARALLEL_SCAN(__nv_bfloat16, bf16, wide_rms, false, true)
+DEFINE_PARALLEL_SCAN(__nv_bfloat16, bf16, wide_coarse_rms, true, true)
+
+#define DEFINE_NAMBU_SCAN(T, tag, label, Coarse, Rms) \
+extern "C" __global__ void label##_forward_##tag( \
+    const T* s, const float* ar, const float* ai, const float* gr, const float* gi, \
+    const float* vx, const float* vy, const float* global, float eps, int kind, \
+    int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
+    const float* ore, const float* oim, const float* nambu, float* output \
+) { dispatch_nambu_tile<T, false, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+                               {wr, wi, ore, oim}, nambu, nullptr, output, nullptr, \
+                               nullptr, nullptr, b, h, w, m, field_eps); } \
+extern "C" __global__ void label##_backward_##tag( \
+    const T* s, const float* ar, const float* ai, const float* gr, const float* gi, \
+    const float* vx, const float* vy, const float* global, float eps, int kind, \
+    int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
+    const float* ore, const float* oim, const float* nambu, const float* dy, T* output, float* poles, float* partials \
+) { dispatch_nambu_tile<T, true, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+                              {wr, wi, ore, oim}, nambu, dy, nullptr, output, \
+                              poles, partials, b, h, w, m, field_eps); }
+
+
+DEFINE_NAMBU_SCAN(__nv_bfloat16, bf16, wide_nambu, false, true)
+DEFINE_NAMBU_SCAN(__nv_bfloat16, bf16, wide_coarse_nambu, true, true)
+DEFINE_NAMBU_SCAN(float, fp32, wide_nambu, false, true)
+DEFINE_NAMBU_SCAN(float, fp32, wide_coarse_nambu, true, true)

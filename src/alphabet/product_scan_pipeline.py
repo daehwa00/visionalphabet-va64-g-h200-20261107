@@ -1055,6 +1055,7 @@ __all__ = [
     "ProductScanEpilogue",
     "ProductScanOutput",
     "ScanMemoryPolicy",
+    "product_scan_anchored_packed",
     "run_product_scan_coarse_path_collapse_packed",
     "run_product_scan_coarse_path_collapse_planes_packed",
     "run_product_scan_path_collapse_pipeline",
@@ -1119,6 +1120,13 @@ def _packed_reference(
             torch.stack((real.squeeze(-2), imag.squeeze(-2)), dim=0)
             if planar_output else torch.cat((real.squeeze(-2), imag.squeeze(-2)), dim=-1)
         ), inputs[8].new_empty((0,))
+    if epilogue == "full_grid":
+        from .anchored_fullrank_observable import pack_pauli_directions
+
+        real, imag = product_scan_full4_reference(
+            pole_x, pole_y, source, epsilon=epsilon, gain_normalization=gain_normalization(kind),
+        )
+        return pack_pauli_directions(real, imag), inputs[8].new_empty((0,))
     if path:
         real, imag = run_product_scan_path_collapse_pipeline(
             pole_x,
@@ -1249,10 +1257,11 @@ def _run_packed_cuda_forward(
         epsilon,
         kind,
         emit_coarse=not path and epilogue not in ("descriptor", "mean_energy"),
-        full_coarse=epilogue == "full16",
+        full_coarse=epilogue in ("full16", "full_grid"),
+        full_grid=epilogue == "full_grid",
         path_collapse=cast("PathCollapseParameters", tuple(path)) if path else None,
         path_swiglu=path_swiglu,
-        emit_descriptor=not path and epilogue != "coarse_no_descriptor",
+        emit_descriptor=not path and epilogue not in ("coarse_no_descriptor", "full_grid"),
         packed_output=packed_output,
         planar_output=planar_output,
         squeeze_collapsed=squeeze_collapsed,
@@ -1311,6 +1320,7 @@ def _run_packed_cuda_backward(
     path_swiglu: bool,
     *,
     fp8: bool = False,
+    ordered_pole_gradients: bool = False,
     packed_output: bool,
     planar_output: bool,
 ) -> list[Tensor]:
@@ -1348,7 +1358,7 @@ def _run_packed_cuda_backward(
         grad_descriptor * torch.exp(-descriptor) / (
             (4 if epilogue == "mean_energy" else 1) * source[0].shape[1] * source[0].shape[2]
         )
-        if not path and epilogue != "coarse_no_descriptor"
+        if not path and epilogue not in ("coarse_no_descriptor", "full_grid")
         else descriptor
     )
     if general_scans_enabled():
@@ -1371,13 +1381,15 @@ def _run_packed_cuda_backward(
         epsilon,
         kind,
         emit_coarse=not path and epilogue not in ("descriptor", "mean_energy"),
-        full_coarse=epilogue == "full16",
+        full_coarse=epilogue in ("full16", "full_grid"),
+        full_grid=epilogue == "full_grid",
         path_collapse=cast("PathCollapseParameters", tuple(path)) if path else None,
         path_swiglu=path_swiglu,
-        has_descriptor_grad=not path and epilogue != "coarse_no_descriptor",
+        has_descriptor_grad=not path and epilogue not in ("coarse_no_descriptor", "full_grid"),
         packed_output=packed_output,
         planar_output=planar_output,
         combined_state_gradients=True,
+        ordered_pole_gradients=ordered_pole_gradients,
         mean_direction_energy=epilogue == "mean_energy",
         coarse_path=epilogue == "coarse_path",
         zero_unused_coarse_grads=epilogue != "coarse_path",
@@ -1470,7 +1482,7 @@ def _setup_packed_context(
     ctx.save_for_backward(*tensors, *path, output[1], *output[2:])
 
 
-def _make_packed_pipeline_backward_op_impl(fp8: bool) -> Callable[..., list[Tensor]]:
+def _make_packed_pipeline_backward_op_impl(fp8: bool, ordered: bool = False) -> Callable[..., list[Tensor]]:
     def _packed_pipeline_backward_op_impl(
         inputs: list[Tensor],
         path: list[Tensor],
@@ -1506,6 +1518,7 @@ def _make_packed_pipeline_backward_op_impl(fp8: bool) -> Callable[..., list[Tens
             kind,
             path_swiglu,
             fp8=fp8,
+            ordered_pole_gradients=ordered,
             packed_output=True,
             planar_output=planar_output,
         )
@@ -1530,11 +1543,21 @@ _packed_pipeline_backward_op_split_fp8 = triton_op(
 )
 
 
+_ordered_packed_pipeline = triton_op(
+    "alphabet::ordered_packed_scan", _make_packed_pipeline_op_impl(False), mutates_args={}
+)
+_ordered_packed_backward = triton_op(
+    "alphabet::ordered_packed_scan_backward", _make_packed_pipeline_backward_op_impl(False, True),
+    mutates_args={}
+)
+
+
 def _packed_pipeline_backward(
     ctx: _PackedAutogradContext,
     output_gradients: list[Tensor | None],
     *,
     split_bf16_variant: bool = False,
+    ordered: bool = False,
     fp8: bool = False,
 ) -> tuple[list[Tensor], list[Tensor], None, None, None, None, None, None]:
     saved = ctx.saved_tensors
@@ -1555,6 +1578,8 @@ def _packed_pipeline_backward(
                 shape = (2, *shape[:-1], modes)
         elif ctx.epilogue in ("descriptor", "mean_energy"):
             shape = (0,)
+        elif ctx.epilogue == "full_grid":
+            shape = (*source.shape[:-1], 4, 2 * modes)
         else:
             shape = (
                 source.shape[0],
@@ -1580,7 +1605,7 @@ def _packed_pipeline_backward(
             )
             outputs, gradients = (
                 ((packed,), (grad_packed,))
-                if path or ctx.epilogue == "coarse_no_descriptor"
+                if path or ctx.epilogue in ("coarse_no_descriptor", "full_grid")
                 else (
                     ((desc,), (grad_descriptor,))
                     if ctx.epilogue in ("descriptor", "mean_energy")
@@ -1594,6 +1619,7 @@ def _packed_pipeline_backward(
         ]
     else:
         backward_op = (
+            _ordered_packed_backward if ordered else
             _packed_pipeline_backward_op_split_fp8
             if fp8
             else _packed_pipeline_backward_op_split_bf16
@@ -1616,6 +1642,10 @@ def _packed_pipeline_backward(
     return result[:9], result[9:], None, None, None, None, None, None
 
 
+torch.library.register_autograd(
+    "alphabet::ordered_packed_scan", partial(_packed_pipeline_backward, ordered=True),
+    setup_context=_setup_packed_context,
+)
 torch.library.register_autograd(
     "alphabet::product_scan_pipeline_storage_v2",
     _packed_pipeline_backward,
@@ -1848,6 +1878,7 @@ def run_product_scan_pipeline_packed(
     memory_policy: ScanMemoryPolicy = "retain",
     epsilon: float = DEFAULT_EPSILON,
     emit_descriptor: bool = True,
+    ordered_pole_gradients: bool = False,
 ) -> tuple[Tensor, Tensor] | Tensor:
     """Scan NHW(2M) storage directly into packed directional coarse states."""
     _packed_source_coordinates(source_packed)
@@ -1858,7 +1889,8 @@ def run_product_scan_pipeline_packed(
     if not emit_descriptor and epilogue != "coarse":
         raise ValueError("descriptor omission requires the coarse epilogue")
     # Split kernels require path-collapse weights. This entry point has none.
-    output = _packed_pipeline_op(
+    scan_op = _ordered_packed_pipeline if ordered_pole_gradients else _packed_pipeline_op
+    output = scan_op(
         [*pole_x, *pole_y, source_packed],
         [],
         epilogue if emit_descriptor else "coarse_no_descriptor",
@@ -1869,6 +1901,44 @@ def run_product_scan_pipeline_packed(
         False,
     )
     return output[1] if epilogue in ("descriptor", "mean_energy") else (output[0], output[1])
+
+
+def product_scan_anchored_packed(
+    pole_x: tuple[Tensor, Tensor, Tensor, Tensor],
+    pole_y: tuple[Tensor, Tensor, Tensor, Tensor],
+    source_packed: Tensor, *,
+    gain_normalization: ProductGainNormalization,
+    memory_policy: ScanMemoryPolicy = "retain",
+    native: bool = True,
+    ordered_pole_gradients: bool = False,
+    direct_parameters: tuple[Tensor, ...] = (),
+    epsilon: float = DEFAULT_EPSILON,
+) -> tuple[Tensor, bool]:
+    """Return a packed Pauli-ordered grid or a direct FP32 observable collapse."""
+    from .anchored_fullrank_observable_fast import scan_packed, supports_scan
+
+    _packed_source_coordinates(source_packed)
+    if memory_policy not in ("retain", "recompute"):
+        raise ValueError(f"unsupported scan memory policy: {memory_policy}")
+    if epsilon <= 0:
+        raise ValueError("fused product scan epsilon must be positive")
+    poles = (*pole_x, *pole_y)
+    kind = gain_kind(gain_normalization)
+    if native:
+        if not supports_scan(poles, source_packed, direct_parameters):
+            direct_parameters = ()
+        if supports_scan(poles, source_packed, direct_parameters):
+            output, _ = scan_packed(
+                [*poles, source_packed], list(direct_parameters), epsilon, kind,
+                memory_policy == "retain",
+            )
+            return output, len(direct_parameters) != 0
+    scan_op = _ordered_packed_pipeline if ordered_pole_gradients else _packed_pipeline_op
+    output = scan_op(
+        [*poles, source_packed], [], "full_grid", epsilon, kind,
+        memory_policy == "recompute", False, False,
+    )
+    return output[0], False
 
 
 def run_product_scan_path_collapse_pipeline_packed(

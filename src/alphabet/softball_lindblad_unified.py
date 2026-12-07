@@ -186,7 +186,12 @@ def _tensor_core_grad(values, weight, upstream, out_grad, rows_per_partial):
     grad = out_grad.reshape(-1, block, width)
     partials = _tensor_core_bmm(source, grad)
     dweight = partials.reshape(groups, rows // block, width, width).sum(1)
-    dx = upstream + _tensor_core_bmm(out_grad, weight.transpose(-1, -2))
+    if upstream.dtype == torch.bfloat16:
+        # The grouped scan consumes a BF16 adjoint. Keep the GEMM accumulator
+        # in FP32 and write its K=64 result directly in the scan storage dtype.
+        dx = upstream + torch.bmm(out_grad, weight.transpose(-1, -2))
+    else:
+        dx = upstream + _tensor_core_bmm(out_grad, weight.transpose(-1, -2))
     return dx, dweight
 
 
@@ -229,12 +234,13 @@ class _TensorCoreGroupedCollapse(torch.autograd.Function):
         from .softball_lindblad_unified_flash import flash_residual_backward
 
         paths, values, weight, fields, ar, ai, re, im = ctx.saved_tensors
-        grad, partials, rounded = flash_residual_backward(fields, paths, ar, ai, re, im, upstream)
+        partials, rounded = flash_residual_backward(fields, paths, ar, ai, re, im, upstream)
+        grad = rounded.reshape_as(values)
         dx, dweight = _tensor_core_grad(
             values,
             weight,
-            grad.reshape_as(values),
-            rounded.reshape_as(values),
+            grad,
+            grad,
             ctx.rows_per_partial,
         )
         return dx.reshape_as(paths).to(paths.dtype), dweight, *_reduce(partials), None
@@ -383,6 +389,7 @@ def install_unified_lindblad_(
     backend="cuda",
     adjoint_precision="ieee",
     fused_norm=True,
+    observable_type=UnifiedObservable,
 ):
     """Replace the observable in the six archived Soft-Ball MatrixBlocks."""
     blocks = [block for block in model.modules() if isinstance(block, block_type)]
@@ -416,7 +423,7 @@ def install_unified_lindblad_(
             if hasattr(scan, archived_key):
                 delattr(scan, archived_key)
         block.path_collapse = (
-            UnifiedObservable(
+            observable_type(
                 order, backend, adjoint_precision=adjoint_precision, fused_norm=fused_norm
             )
             .to(param)

@@ -1,0 +1,36 @@
+"""BF16 64-wide pole GEMM with FP32 residual and a caller-selected output layout."""
+import torch
+import triton
+import triton.language as tl
+from torch.library import triton_op, wrap_triton
+
+
+@triton.jit
+def _pole_residual_kernel(x, weight, out, rows: tl.constexpr, xs0: tl.constexpr,
+                          xs1: tl.constexpr, xs2: tl.constexpr, ws0: tl.constexpr,
+                          ws1: tl.constexpr, ws2: tl.constexpr, os0: tl.constexpr,
+                          os1: tl.constexpr, os2: tl.constexpr, tile: tl.constexpr):
+    row = tl.program_id(0) * tile + tl.arange(0, tile)
+    group = tl.program_id(1)
+    mode = tl.arange(0, 64)
+    field = tl.load(x + group * xs0 + row[:, None] * xs1 + mode[None, :] * xs2,
+                    row[:, None] < rows, 0)
+    matrix = tl.load(weight + group * ws0 + mode[:, None] * ws1 + mode[None, :] * ws2)
+    mixed = tl.dot(field.to(tl.bfloat16), matrix, out_dtype=tl.float32) + field.to(tl.float32)
+    tl.store(out + group * os0 + row[:, None] * os1 + mode[None, :] * os2,
+             mixed, row[:, None] < rows)
+
+
+@triton_op("alphabet::grouped_pole_residual", mutates_args=())
+def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: bool, keep_fp32: bool = False) -> torch.Tensor:
+    groups, rows, width = x.shape
+    if mode_major:
+        result = x.new_empty((groups, width, rows), dtype=torch.bfloat16).transpose(1, 2)
+    else:
+        result = x.new_empty(x.shape, dtype=torch.float32 if keep_fp32 else torch.bfloat16)
+    tile = 64
+    wrap_triton(_pole_residual_kernel)[(triton.cdiv(rows, tile), groups)](
+        x, weight, result, rows, *x.stride(), *weight.stride(), *result.stride(),
+        tile, num_warps=4,
+    )
+    return result

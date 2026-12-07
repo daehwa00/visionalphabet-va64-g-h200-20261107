@@ -133,6 +133,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
     *,
     emit_coarse: bool,
     full_coarse: bool = False,
+    full_grid: bool = False,
     path_collapse: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
     path_swiglu: bool = False,
     has_descriptor_grad: bool = True,
@@ -144,6 +145,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
     combined_state_gradients: bool = False,
     mean_direction_energy: bool = False,
     zero_unused_coarse_grads: bool = True,
+    ordered_pole_gradients: bool = False,
 ) -> tuple[Tensor, ...]:
     pole = (decay_real, decay_imag, gamma_real, gamma_imag)
     source_a = (source_real_a, source_imag_a)
@@ -156,7 +158,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         variance_y,
         epsilon,
         gain_kind,
-        emit_coarse=emit_coarse,
+        emit_coarse=emit_coarse and not full_grid,
     )
     validate_global_inverse_gain(
         global_inverse_gain,
@@ -173,7 +175,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         if _opt_env is not None:
             batch_partial_gradients = _opt_env == "1"
         else:
-            batch_partial_gradients = path_collapse is not None and height >= 14
+            batch_partial_gradients = (path_collapse is not None or full_grid) and height >= 14
     else:
         batch_partial_gradients = _bp_env == "1"
     if coarse_path and (path_collapse is None or height % 2 or width % 2 or emit_coarse):
@@ -184,6 +186,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
     output_width = width // 2 if coarse_path else width
     if emit_coarse:
         expected_shape = (
+            (batch, height, width, 4, modes) if full_grid else
             (batch, height // 2, width // 2, 4, 4, modes)
             if full_coarse
             else (batch, height // 2, width // 2, 4, modes)
@@ -229,7 +232,10 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         raise ValueError("descriptor-free product adjoint requires an empty gradient factor")
     coefficients = tuple(value.contiguous() for value in pole)
     sources = tuple(value.contiguous() for value in (*source_a, *source_b))
+    if ordered_pole_gradients and path_collapse is not None:
+        raise ValueError("ordered pole gradients require standalone scan outputs")
     coefficient_gradients = tuple(
+        value.new_empty((batch * output_width, *value.shape)) if ordered_pole_gradients else
         value.new_zeros((batch, *value.shape))
         if batch_partial_gradients
         else torch.zeros_like(value, memory_format=torch.contiguous_format)
@@ -334,6 +340,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         gain_kind=gain_kind,
         HAS_COARSE_GRAD=emit_coarse,
         FULL_COARSE_GRAD=full_coarse,
+        FULL_GRID=full_grid,
         COLLAPSE_PATHS_GRAD=path_collapse is not None,
         PATH_SWIGLU=path_swiglu,
         SWIGLU_HIDDEN=swiglu_hidden,
@@ -343,7 +350,8 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
         PLANAR_PATH_OUTPUT=planar_output,
         COMBINED_STATE_GRADS=combined_state_gradients,
         MEAN_DESCRIPTOR_GRAD=mean_direction_energy,
-        BATCH_PARTIAL_GRADS=batch_partial_gradients,
+        BATCH_PARTIAL_GRADS=batch_partial_gradients and not ordered_pole_gradients,
+        ORDERED_POLE_GRADS=ordered_pole_gradients,
         ZERO_UNUSED_COARSE_GRADS=zero_unused_coarse_grads,
         LINES_PER_GROUP=lines_per_group,
         COMPACT_CHANNELS=0,
@@ -356,7 +364,7 @@ def _launch_product_scan4_backward(  # noqa: C901, PLR0912, PLR0915
             max(16, triton.next_power_of_2(2 * swiglu_hidden)) if path_swiglu else 16
         ),
     )
-    if batch_partial_gradients:
+    if batch_partial_gradients or ordered_pole_gradients:
         # Each CTA accumulates into its batch row; reduce rows only once.
         coefficient_gradients = tuple(value.sum(dim=0) for value in coefficient_gradients)
         if path_collapse is not None:
@@ -588,6 +596,7 @@ def _launch_product_scan4_forward(  # noqa: C901, PLR0912, PLR0915
     *,
     emit_coarse: bool,
     full_coarse: bool = False,
+    full_grid: bool = False,
     path_collapse: tuple[Tensor, Tensor, Tensor, Tensor] | None = None,
     path_swiglu: bool = False,
     emit_descriptor: bool = True,
@@ -609,7 +618,7 @@ def _launch_product_scan4_forward(  # noqa: C901, PLR0912, PLR0915
         variance_y,
         epsilon,
         gain_kind,
-        emit_coarse=emit_coarse,
+        emit_coarse=emit_coarse and not full_grid,
     )
     validate_global_inverse_gain(
         global_inverse_gain,
@@ -628,6 +637,7 @@ def _launch_product_scan4_forward(  # noqa: C901, PLR0912, PLR0915
     output_width = width // 2 if coarse_path else width
     coarse_shape = (
         (
+            (batch, height, width, 4, modes) if full_grid else
             (batch, height // 2, width // 2, 4, 4, modes)
             if full_coarse
             else (batch, height // 2, width // 2, 4, modes)
@@ -747,6 +757,7 @@ def _launch_product_scan4_forward(  # noqa: C901, PLR0912, PLR0915
         gain_kind=gain_kind,
         EMIT_COARSE=emit_coarse,
         FULL_COARSE=full_coarse,
+        FULL_GRID=full_grid,
         COLLAPSE_PATHS=path_collapse is not None,
         PATH_SWIGLU=path_swiglu,
         SWIGLU_HIDDEN=swiglu_hidden,

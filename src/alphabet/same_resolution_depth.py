@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING, cast
 import torch
 from torch import Tensor, nn
 
+from .anchored_fullrank_observable import AnchoredFullRankObservableCollapse, pack_pauli_directions
 from .complex_layers import (
     ComplexLinear,
     semi_orthogonal_complex_linear_,
 )
 from .complex_scan_stage import ComplexScanStage
+from .early_anchored_readout import ScalarAnchoredCoherentReadout
 from .factorized_complex_scan_reader import FactorizedComplexConv2dReader
 from .gated_post_fusion import GatedComplexPostFusion
 from .phase_gated_transition import PathOnlyCollapse
@@ -127,6 +129,8 @@ class SameResolutionPoleScanBlock(nn.Module):
     def collapsed_memory(self, real: Tensor, imag: Tensor) -> ComplexField:
         """Produce collapsed memory through the collapse's declared scan contract."""
         source, pole_x, pole_y = self._scan_contract(real, imag)
+        if isinstance(self.path_collapse, (AnchoredFullRankObservableCollapse, ScalarAnchoredCoherentReadout)):
+            return self._project_memory(*self._anchored_scan(pole_x, pole_y, torch.cat(source, -1)))
         if self.feature_nr4_correlation:
             memory = self._collapse_nr4(pole_x, pole_y, torch.cat(source, dim=-1))
             return self._project_memory(*memory.chunk(2, dim=-1))
@@ -165,6 +169,9 @@ class SameResolutionPoleScanBlock(nn.Module):
 
     def collapse_paths(self, real: Tensor, imag: Tensor) -> ComplexField:
         """Apply the canonical D4 collapse and remove its singleton path axis."""
+        if isinstance(self.path_collapse, AnchoredFullRankObservableCollapse):
+            memory_real, memory_imag = self.path_collapse(pack_pauli_directions(real, imag))
+            return self._project_memory(memory_real.to(real.dtype), memory_imag.to(imag.dtype))
         memory_real, memory_imag = self.path_collapse.forward_packed(real, imag)
         return self._project_memory(
             memory_real.squeeze(-2),
@@ -174,7 +181,10 @@ class SameResolutionPoleScanBlock(nn.Module):
     def _project_memory(self, real: Tensor, imag: Tensor) -> ComplexField:
         if self.memory_projection is None:
             return real, imag
-        return self.memory_projection(real, imag)
+        projected = self.memory_projection(real, imag)
+        if isinstance(projected, Tensor):
+            return projected.chunk(2, dim=-1)
+        return projected
 
     def _collapse_nr4(
         self, pole_x: PoleCoefficients, pole_y: PoleCoefficients, drive: Tensor,
@@ -186,10 +196,25 @@ class SameResolutionPoleScanBlock(nn.Module):
         paths = correlation.transpose(-1, -2).flatten(-2).to(drive.dtype)
         return self.path_collapse.forward_real_packed(paths)
 
+    def _anchored_scan(
+        self, pole_x: PoleCoefficients, pole_y: PoleCoefficients, drive: Tensor,
+    ) -> ComplexField:
+        return self.path_collapse.scan(
+            pole_x, pole_y, drive,
+            gain_normalization=self.pole_scan.product_gain_normalization,
+            memory_policy=self.pole_scan.scan_memory_policy,
+        )
+
     def _forward_packed(self, source: Tensor) -> Tensor:
         drive = self.reader(source)
         pole_x, pole_y = self.pole_scan.pole_coefficients((*drive.shape[:-1], self.pole_modes))
-        if self.feature_nr4_correlation:
+        if isinstance(self.path_collapse, (AnchoredFullRankObservableCollapse, ScalarAnchoredCoherentReadout)):
+            real, imag = self._anchored_scan(pole_x, pole_y, drive)
+            projected = (
+                (real, imag) if self.memory_projection is None else self.memory_projection(real, imag)
+            )
+            memory = torch.cat(projected, dim=-1) if isinstance(projected, tuple) else projected
+        elif self.feature_nr4_correlation:
             memory = self._collapse_nr4(pole_x, pole_y, drive)
             if self.memory_projection is not None:
                 memory = self.memory_projection.forward_packed(memory)

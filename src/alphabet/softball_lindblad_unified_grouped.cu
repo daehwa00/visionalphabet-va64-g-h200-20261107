@@ -47,8 +47,8 @@ __device__ void collapse_grouped(const float* fields, Weights weights, const T* 
             readout.backward(states, grads, g, qg, partial);
             #pragma unroll
             for (int dir = 0; dir < 4; ++dir) {
-                store(dx, base + dir * 64, 32, grads[dir]);
                 if constexpr (Residual) store(gemm_grad, base + dir * 64, 32, grads[dir]);
+                else store(dx, base + dir * 64, 32, grads[dir]);
             }
         } else {
             store(out, index, modes, readout.linear(states) + q * inv);

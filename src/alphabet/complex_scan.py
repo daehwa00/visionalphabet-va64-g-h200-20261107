@@ -28,6 +28,7 @@ from .complex_scan_transitions import (
     ComplexRMSNorm,
     _dtype_aligned_rms_norm,
 )
+from .fixed_graph import PreparedCudaGraphInference
 from .image_layers import CifarConvStem, LayerNorm2d, LowRankQuadraticModalHead
 
 FactorizedQuadrantPathModeCFFNCombiner = _path_cffn.FactorizedQuadrantPathModeCFFNCombiner
@@ -692,6 +693,18 @@ class ComplexScanBackbone(nn.Module):
                 active.output_dim,
                 active.quadratic_rank,
             )
+        )
+
+    def capture_prepared_inference_graph(
+        self, x: Tensor, *, clone_outputs: bool = True, bake_static: bool = True,
+    ) -> PreparedCudaGraphInference:
+        """Prepare and capture a fixed input slot under the current autocast policy."""
+        if not x.is_cuda:
+            raise RuntimeError("compiled CUDA graph requires CUDA inputs")
+        with torch.autocast(x.device.type, enabled=False):
+            self.prepare_for_inference_()
+        return PreparedCudaGraphInference(
+            self, x, clone_outputs=clone_outputs, bake_static=bake_static,
         )
 
     def prepare_for_inference_(self) -> ComplexScanBackbone:

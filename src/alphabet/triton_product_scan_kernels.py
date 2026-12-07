@@ -198,6 +198,7 @@ def _product_scan_coarse4_associative_forward_kernel(  # noqa: C901, PLR0912, PL
     gain_kind: tl.constexpr,
     EMIT_COARSE: tl.constexpr,
     FULL_COARSE: tl.constexpr,
+    FULL_GRID: tl.constexpr,
     COLLAPSE_PATHS: tl.constexpr,
     PATH_SWIGLU: tl.constexpr,
     SWIGLU_HIDDEN: tl.constexpr,
@@ -607,10 +608,15 @@ def _product_scan_coarse4_associative_forward_kernel(  # noqa: C901, PLR0912, PL
             local1 = 2 * (1 - parity_x) + parity_y
             local2 = 2 * parity_x + (1 - parity_y)
             local3 = 2 * (1 - parity_x) + (1 - parity_y)
-            base0 = ((cell * 4) * 4 + local0) * modes + mode
-            base1 = ((cell * 4 + 1) * 4 + local1) * modes + mode
-            base2 = ((cell * 4 + 2) * 4 + local2) * modes + mode
-            base3 = ((cell * 4 + 3) * 4 + local3) * modes + mode
+            if FULL_GRID:
+                grid_base = (((batch * height + y) * width + x) * 4) * modes + mode
+                base0, base1 = grid_base, grid_base + 2 * modes
+                base2, base3 = grid_base + modes, grid_base + 3 * modes
+            else:
+                base0 = ((cell * 4) * 4 + local0) * modes + mode
+                base1 = ((cell * 4 + 1) * 4 + local1) * modes + mode
+                base2 = ((cell * 4 + 2) * 4 + local2) * modes + mode
+                base3 = ((cell * 4 + 3) * 4 + local3) * modes + mode
             _store_complex_coordinates(
                 coarse_real,
                 coarse_imag,
@@ -891,6 +897,7 @@ def _product_scan_coarse4_associative_backward_kernel(  # noqa: C901, PLR0912, P
     gain_kind: tl.constexpr,
     HAS_COARSE_GRAD: tl.constexpr,
     FULL_COARSE_GRAD: tl.constexpr,
+    FULL_GRID: tl.constexpr,
     COLLAPSE_PATHS_GRAD: tl.constexpr,
     PATH_SWIGLU: tl.constexpr,
     SWIGLU_HIDDEN: tl.constexpr,
@@ -906,6 +913,7 @@ def _product_scan_coarse4_associative_backward_kernel(  # noqa: C901, PLR0912, P
     COMBINED_STATE_GRADS: tl.constexpr = 0,
     MEAN_DESCRIPTOR_GRAD: tl.constexpr = 0,
     BATCH_PARTIAL_GRADS: tl.constexpr = 0,
+    ORDERED_POLE_GRADS: tl.constexpr = 0,
     ZERO_UNUSED_COARSE_GRADS: tl.constexpr = 1,
     LINES_PER_GROUP: tl.constexpr = 0,
     COMPACT_CHANNELS: tl.constexpr = 0,
@@ -2017,10 +2025,15 @@ def _product_scan_coarse4_associative_backward_kernel(  # noqa: C901, PLR0912, P
                 local1 = 2 * (1 - parity_x) + parity_y
                 local2 = 2 * parity_x + (1 - parity_y)
                 local3 = 2 * (1 - parity_x) + (1 - parity_y)
-                base0 = ((cell * 4) * 4 + local0) * modes + mode
-                base1 = ((cell * 4 + 1) * 4 + local1) * modes + mode
-                base2 = ((cell * 4 + 2) * 4 + local2) * modes + mode
-                base3 = ((cell * 4 + 3) * 4 + local3) * modes + mode
+                if FULL_GRID:
+                    grid_base = (((batch * height + y) * width + x) * 4) * modes + mode
+                    base0, base1 = grid_base, grid_base + 2 * modes
+                    base2, base3 = grid_base + modes, grid_base + 3 * modes
+                else:
+                    base0 = ((cell * 4) * 4 + local0) * modes + mode
+                    base1 = ((cell * 4 + 1) * 4 + local1) * modes + mode
+                    base2 = ((cell * 4 + 2) * 4 + local2) * modes + mode
+                    base3 = ((cell * 4 + 3) * 4 + local3) * modes + mode
                 grad_r0 += (
                     tl.load(
                         grad_coarse_real + _coordinate_offset(base0, mode, PACKED_OUTPUT),
@@ -2321,30 +2334,39 @@ def _product_scan_coarse4_associative_backward_kernel(  # noqa: C901, PLR0912, P
     )
     coefficient_mode = mode_vector
     valid_coefficient_mode = mode_vector < modes
-    tl.atomic_add(
-        grad_decay_real + coefficient_mode,
-        grad_dr,
-        mask=valid_coefficient_mode,
-        sem="relaxed",
-    )
-    tl.atomic_add(
-        grad_decay_imag + coefficient_mode,
-        grad_di,
-        mask=valid_coefficient_mode,
-        sem="relaxed",
-    )
-    tl.atomic_add(
-        grad_gamma_real + coefficient_mode,
-        grad_gr,
-        mask=valid_coefficient_mode,
-        sem="relaxed",
-    )
-    tl.atomic_add(
-        grad_gamma_imag + coefficient_mode,
-        grad_gi,
-        mask=valid_coefficient_mode,
-        sem="relaxed",
-    )
+    if ORDERED_POLE_GRADS:
+        # Each physical column owns one partial for every pole.
+        offset = line_group * modes + coefficient_mode
+        tl.store(grad_decay_real + offset, grad_dr, mask=valid_coefficient_mode)
+        tl.store(grad_decay_imag + offset, grad_di, mask=valid_coefficient_mode)
+        tl.store(grad_gamma_real + offset, grad_gr, mask=valid_coefficient_mode)
+        tl.store(grad_gamma_imag + offset, grad_gi, mask=valid_coefficient_mode)
+    else:
+        tl.atomic_add(
+            grad_decay_real + coefficient_mode,
+            grad_dr,
+            mask=valid_coefficient_mode,
+            sem="relaxed",
+        )
+        tl.atomic_add(
+            grad_decay_imag + coefficient_mode,
+            grad_di,
+            mask=valid_coefficient_mode,
+            sem="relaxed",
+        )
+        tl.atomic_add(
+            grad_gamma_real + coefficient_mode,
+            grad_gr,
+            mask=valid_coefficient_mode,
+            sem="relaxed",
+        )
+        tl.atomic_add(
+            grad_gamma_imag + coefficient_mode,
+            grad_gi,
+            mask=valid_coefficient_mode,
+            sem="relaxed",
+        )
+
 
 
 __all__ = [

@@ -20,10 +20,16 @@ from alphabet_packed_backbone import (
 from torch import Tensor, nn
 from torch.nn.utils.parametrizations import orthogonal
 
+from alphabet.anchored_fullrank_observable import (
+    ObservableBackend,
+    ObservableOrder,
+    install_anchored_fullrank_observable_,
+)
 from alphabet.classifier_heads import AffineCorrelationClassifier
 from alphabet.complex_scan import ComplexScanBackbone, ComplexScanConfig, ComplexScanStage
 from alphabet.depthwise_memory_reader import replace_readers_
 from alphabet.factorized_complex_scan_reader import FactorizedComplexConv2dReader
+from alphabet.fixed_graph import PreparedCudaGraphInference
 from alphabet.gated_post_fusion import GatedPoleExcitationS2DTransition
 from alphabet.image_layers import (
     ModeScaledTwoConvStem,
@@ -37,6 +43,7 @@ from alphabet.phase_gated_transition import PathOnlyCollapse
 from alphabet.pole_initialization import install_pole_initialization
 from alphabet.same_resolution_depth import SameResolutionPoleScanBlock
 from alphabet.terminal_imaginary_correlation import complex_correlation_descriptor
+from alphabet.terminal_coherent_g_fast import install_terminal_coherent_g_fast_
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -108,11 +115,6 @@ class VisionAlphabetIN100(MemoryBackbone):
         self.forward_vertical_only = forward_vertical_only
         self.non_redundant_four_directions = non_redundant_four_directions
 
-    def enable_terminal_coherent_mixing_(self):
-        modes = self.backbone.terminal.modes
-        self.delta_re = nn.Parameter(torch.zeros(modes, modes))
-        self.delta_im = nn.Parameter(torch.zeros_like(self.delta_re))
-
     @property
     def classifier(self) -> TerminalAffineClassifier:
         classifier = self.backbone.classifier
@@ -121,6 +123,17 @@ class VisionAlphabetIN100(MemoryBackbone):
                 "ImageNet-100 real-memory training requires the original Q4 affine head"
             )
         return classifier
+
+    def capture_prepared_inference_graph(
+        self, x: Tensor, *, clone_outputs: bool = True, bake_static: bool = True,
+    ) -> PreparedCudaGraphInference:
+        """Prepare and capture a fixed input slot under the current autocast policy."""
+        if not x.is_cuda:
+            raise RuntimeError("compiled CUDA graph requires CUDA inputs")
+        with torch.autocast(x.device.type, enabled=False):
+            self.backbone.prepare_for_inference_()
+        self.eval()
+        return PreparedCudaGraphInference(self, x, clone_outputs=clone_outputs, bake_static=bake_static)
 
     def prepare_for_compiled_training_(self) -> VisionAlphabetIN100:
         cast("PackedVA128Backbone", self.backbone).prepare_for_compiled_training_()
@@ -133,7 +146,6 @@ class VisionAlphabetIN100(MemoryBackbone):
         px, py = terminal.pole_coefficients((*drive.shape[:-1], terminal.modes))
         return complex_correlation_descriptor(
             px, py, drive, normalize=self.normalize,
-            mixing=(self.delta_re, self.delta_im) if hasattr(self, "delta_re") else None,
             forward_vertical_only=(
                 self.forward_vertical_only if forward_vertical_only is None else forward_vertical_only
             ),
@@ -393,6 +405,33 @@ def build_dw_terminal_rmsnorm(
     return result
 
 
+def build_pico_v11(
+    config: ComplexScanConfig | None = None, *,
+    anchored_order: ObservableOrder | None = None,
+    observable_backend: ObservableBackend = "cuda",
+    terminal_coherent_g: bool = False,
+) -> VisionAlphabetIN100:
+    """Build the Pico-v11 schedule and optionally install the E100 readouts."""
+    model = build_dw_terminal_rmsnorm(
+        config, channels=(64, 72, 80, 128), poles=(32, 64, 64, 64),
+        depth=(2, 2, 6, 2), post_hidden_ratio=1.75,
+        factorized_reader=True, non_redundant_four_directions=True,
+    )
+    for stage in model.modules():
+        if isinstance(stage, ComplexScanStage):
+            stage.enable_pole_unclamp_()
+    if anchored_order is not None:
+        install_anchored_fullrank_observable_(
+            model, order=anchored_order, backend=observable_backend,
+        )
+    if terminal_coherent_g or anchored_order is not None:
+        modes = model.backbone.terminal.modes
+        model.delta_re = nn.Parameter(torch.zeros(modes, modes))
+        model.delta_im = nn.Parameter(torch.zeros_like(model.delta_re))
+        install_terminal_coherent_g_fast_(model)
+    return model
+
+
 def add_multiscale_readout(model: VisionAlphabetIN100) -> MultiScaleVisionAlphabetIN100:
     backbone = model.backbone
     terminal = backbone.terminal
@@ -448,16 +487,18 @@ def build_optimizer(
     no_decay: list[nn.Parameter] = []
     modal_no_decay: list[nn.Parameter] = []
     geometry: list[nn.Parameter] = []
+    obs_direction: list[nn.Parameter] = []
+    unified = any(getattr(module, "_unified_anchored_v2", False) for module in model.modules())
     for name, parameter in model.named_parameters():
         parameter_name = name.rsplit(".", maxsplit=1)[-1]
-        if id(parameter) in phase_gated_projection_ids:
+        if unified and parameter_name == "obs_dir":
+            obs_direction.append(parameter)
+        elif id(parameter) in phase_gated_projection_ids:
             no_decay.append(parameter)
-        elif (
-            "damping_logits" in parameter_name
-            or parameter_name.startswith("phase_")
-            or name.endswith((".pole_scan.theta_h", ".pole_scan.theta_v",
-                              ".pole_scan.eta_raw_h", ".pole_scan.eta_raw_v"))
-        ):
+        elif ("damping_logits" in parameter_name or parameter_name.startswith("phase_")
+              or (unified and name.endswith((".pole_scan.theta_h", ".pole_scan.theta_v",
+                                             ".pole_scan.eta_raw_h", ".pole_scan.eta_raw_v",
+                                             ".pole_scan.dephase_raw_h", ".pole_scan.dephase_raw_v")))):
             geometry.append(parameter)
         elif (
             "analysis" in name
@@ -485,6 +526,10 @@ def build_optimizer(
             "weight_decay": 0.0,
         },
     ]
+    if obs_direction:
+        for group, name in zip(groups, ("standard", "bias_norm", "modal_analysis", "pole_geometry"), strict=True):
+            group["name"] = name
+        groups.append({"params": obs_direction, "name": "obs_direction", "lr": learning_rate, "weight_decay": 0.0})
     optimizer = torch.optim.AdamW(groups, fused=bool(recipe.get("fused_optimizer", False)))
     destination = os.environ.get("ALPHABET_IMAGENET100_PROGRESS_PATH")
     if destination and atomic_json is not None:

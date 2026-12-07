@@ -3,6 +3,43 @@
 #endif
 
 namespace unified {
+template <typename T>
+__device__ Pair diagonal_contract_gradient(Pair g, Pair skip, float4 q, Pair s,
+                                  int lane, float4* dq, bool valid) {
+    int row = (lane + 1) / 3, col = (lane + 1) % 3;
+    Pair gy{gather(g.r, row), gather(g.i, row)};
+    Pair cm = rounded<T>({2 * gy.r, 2 * gy.i});
+    Pair v = rounded<T>(psi(q, col));
+    s = rounded<T>(s);
+    Pair ds{cm.r * v.r + cm.i * v.i, cm.i * v.r - cm.r * v.i};
+    if (valid && lane == 4) {
+        ds.r += skip.r;
+        ds.i += skip.i;
+    }
+
+    // The direct query edge includes both M Psi and -||Psi||² Psi.
+    Pair dv{cm.r * s.r + cm.i * s.i, cm.i * s.r - cm.r * s.i};
+    Pair u = psi(q, 1), w = psi(q, 2);
+    float norm = query_norm<T>(u, w);
+    Pair vrow = rounded<T>(psi(q, lane));
+    float dn = round_to<T>(group_sum(-g.r * vrow.r - g.i * vrow.i));
+    // The shuffle tree for lane zero has only three nonzero leaves per column.
+    float dar = (gather(dv.r, 0) + gather(dv.r, 6)) + gather(dv.r, 3) - gather(g.r, 1) * norm;
+    float dai = (gather(dv.i, 0) + gather(dv.i, 6)) + gather(dv.i, 3) - gather(g.i, 1) * norm;
+    float dbr = gather(dv.r, 4) + (gather(dv.r, 1) + gather(dv.r, 7)) - gather(g.r, 2) * norm;
+    float dbi = gather(dv.i, 4) + (gather(dv.i, 1) + gather(dv.i, 7)) - gather(g.i, 2) * norm;
+    if (valid && lane == 0) {
+        float4 old = *dq;
+        *dq = make_float4(
+            old.x + (round_to<T>(dar) + 2 * dn * u.r) * kInvSqrtTwo,
+            old.y + (round_to<T>(dbr) + 2 * dn * w.r) * kInvSqrtTwo,
+            old.z + (round_to<T>(dai) + 2 * dn * u.i) * kInvSqrtTwo,
+            old.w + (round_to<T>(dbi) + 2 * dn * w.i) * kInvSqrtTwo);
+    }
+    return rounded<T>(ds);
+}
+
+
 template <typename T> constexpr bool kNormalizedGrad = true;
 template <> constexpr bool kNormalizedGrad<void> = false;
 
@@ -206,6 +243,14 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     constexpr bool WideForward = H == 14 && W == 14 && Direct && !Backward && Threads == 512;
     constexpr bool CacheDrive = (KeepCheckpoint || WideForward) && !Jump;
     constexpr bool ParallelReplay = WideForward || (KeepCheckpoint && Threads == 512);
+#ifdef UNIFIED_CACHE_GROUPED_INPUTS
+    constexpr bool CacheGrouped = Grouped && Backward && !Jump && H == 14 && W == 14;
+#else
+    constexpr bool CacheGrouped = false;
+#endif
+    // Keep the original FP32 rounding when these quantities are reused.
+    Pair* grouped_amplitude = CacheGrouped ? reinterpret_cast<Pair*>(&sm + 1) : nullptr;
+    float* grouped_scale = CacheGrouped ? reinterpret_cast<float*>(grouped_amplitude + Area) : nullptr;
     Pair* alternate = Backward ? sm.dh : reinterpret_cast<Pair*>(&sm + 1);
     Pair* drive_amp = WideForward ? alternate + Area * 8 : nullptr;
     const int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles, mode = 4 * pole;
@@ -229,6 +274,14 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
         float scale = rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(q.x, q.z),
                                                 diagonal<true>(q.y, q.w)), 1.f));
         sm.q[p] = make_float4(scale * q.x, scale * q.y, scale * q.z, scale * q.w);
+        if constexpr (CacheGrouped) {
+            const float4 normalized = sm.q[p];
+            grouped_scale[p] = scale;
+            grouped_amplitude[p] = {
+                0.5f * diagonal<true>(normalized.x, normalized.z),
+                0.5f * diagonal<true>(normalized.y, normalized.w)
+            };
+        }
         if constexpr (CacheDrive) {
             float4 v = sm.q[p];
             Pair amplitude{0.5f * diagonal<true>(v.x, v.z), 0.5f * diagonal<true>(v.y, v.w)};
@@ -248,6 +301,8 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 Pair input;
                 if (cached && lane == 3) input = {WideForward ? drive_amp[p].r : sm.dq[p].x, 0};
                 else if (cached && lane == 7) input = {WideForward ? drive_amp[p].i : sm.dq[p].y, 0};
+                else if (CacheGrouped && lane == 3) input = {grouped_amplitude[p].r, 0};
+                else if (CacheGrouped && lane == 7) input = {grouped_amplitude[p].i, 0};
                 else input = drive(sm.q[p], lane);
                 state = recurrence<Jump>(a, b, state, input);
                 target[slot(line, c)] = state;
@@ -334,17 +389,23 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 int v = KeepCheckpoint ? 1 - vstep : vstep;
                 const Pair a = directional_pole(py, v), b = directional_pole(my, v);
                 const int dir = pauli(h, v);
+                // Keep the vertical states in registers for the grouped 14-row adjoint.
+                constexpr bool RegisterReplay = Grouped && !Jump && H == 14;
+                Pair history[RegisterReplay ? H : 1];
                 Pair state{};
                 bool reuse = KeepCheckpoint && h == 1 && vstep == 0;
                 if (reuse && column_valid)
                     state = sm.checkpoint[((Saved - 1) * W + column) * 8 + lane];
+                #pragma unroll (RegisterReplay ? H : 1)
                 for (int n = reuse ? 2 * Saved : 0; n < H; ++n) {
                     int r = v ? H - n - 1 : n;
                     state = recurrence<Jump>(a, b, state, sm.h[slot(r, column)]);
-                    if ((n & 1) && n / 2 < Saved && column_valid)
+                    if constexpr (RegisterReplay) history[n] = state;
+                    else if ((n & 1) && n / 2 < Saved && column_valid)
                         sm.checkpoint[(n / 2 * W + column) * 8 + lane] = state;
                 }
                 Pair adj{}, decay{}, mix{};
+                #pragma unroll (RegisterReplay ? H : 1)
                 for (int n = H - 1; n >= 0; --n) {
                     int r = v ? H - n - 1 : n, p = r * W + column;
                     Pair g{}, skip{};
@@ -359,19 +420,26 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         if (lane == 4) skip = incoming;
                         else g = incoming;
                     }
-                    Pair local = contract_gradient<T>(g, skip, sm.q[p], state, lane, sm.dq + p, column_valid);
+                    Pair local;
+                    if constexpr (Grouped && !Jump)
+                        local = diagonal_contract_gradient<T>(g, skip, sm.q[p], state, lane, sm.dq + p, column_valid);
+                    else
+                        local = contract_gradient<T>(g, skip, sm.q[p], state, lane, sm.dq + p, column_valid);
                     adj = recurrence<Jump>(conj(a), conj(b), adj, local);
                     if (column_valid) {
                         Pair prev{};
                         if (n > 0) {
                             int t = n - 1;
-                            if (t > 0) {
-                                int checkpoint = (t - 1) / 2;
-                                prev = sm.checkpoint[(checkpoint * W + column) * 8 + lane];
-                            }
-                            if (!(t & 1)) {
-                                int rr = v ? H - t - 1 : t;
-                                prev = recurrence<Jump>(a, b, prev, sm.h[slot(rr, column)]);
+                            if constexpr (RegisterReplay) prev = history[t];
+                            else {
+                                if (t > 0) {
+                                    int checkpoint = (t - 1) / 2;
+                                    prev = sm.checkpoint[(checkpoint * W + column) * 8 + lane];
+                                }
+                                if (!(t & 1)) {
+                                    int rr = v ? H - t - 1 : t;
+                                    prev = recurrence<Jump>(a, b, prev, sm.h[slot(rr, column)]);
+                                }
                             }
                             decay = add(decay, pole_gradient(adj, prev));
                             if constexpr (Jump) {
@@ -409,7 +477,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
         draw += image * Area * 128 + 2 * pole;
         for (int p = threadIdx.x; p < Area; p += Threads) {
             const T* ptr = raw + p * 128;
-            float scale = rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),
+            float scale = CacheGrouped ? grouped_scale[p] : rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),
                                                     diagonal<true>(float(ptr[1]), float(ptr[65]))), 1.f));
             float4 q = sm.q[p], g = sm.dq[p];
             float dot = q.x * g.x + q.y * g.y + q.z * g.z + q.w * g.w;

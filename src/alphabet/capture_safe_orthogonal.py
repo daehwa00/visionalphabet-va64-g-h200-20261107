@@ -18,6 +18,11 @@ from torch import Tensor, nn
 
 DEFAULT_TAYLOR_DEGREE: Final = 14
 DEFAULT_SCALING_STEPS: Final = 2
+_PADE13: Final = (
+    64764752532480000, 32382376266240000, 7771770303897600, 1187353796428800,
+    129060195264000, 10559470521600, 670442572800, 33522128640, 1323241920, 40840800,
+    960960, 16380, 182, 1,
+)
 
 
 @torch.library.custom_op("alphabet::ortho_mm", mutates_args=())
@@ -111,6 +116,38 @@ def _paterson_stockmeyer_14(scaled: Tensor, identity: Tensor, scaling_steps: int
     return identity + residual
 
 
+def fixed_pade_matrix_exp(matrix: Tensor, *, scaling_steps: int = 3) -> Tensor:
+    """Evaluate Higham's Padé [13/13] in double precision with fixed scaling.
+
+    The caller selects scaling so the scaled matrix has 1-norm at most 5.37.
+    This is a numerical alternative to ATen's adaptive Taylor implementation.
+    """
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("Padé matrix exponential requires a square 2D input")
+    if not (matrix.is_floating_point() or matrix.is_complex()) or scaling_steps < 0:
+        raise ValueError("Padé requires floating-point or complex input and nonnegative scaling")
+    with torch.amp.autocast(device_type=matrix.device.type, enabled=False):
+        dtype = torch.complex128 if matrix.is_complex() else torch.float64
+        a = matrix.to(dtype) * (2.0**-scaling_steps)
+        identity = torch.eye(a.shape[0], dtype=dtype, device=a.device)
+        a2 = a @ a
+        a4 = a2 @ a2
+        a6 = a4 @ a2
+        b = _PADE13
+        u = a @ (
+            a6 @ (b[13] * a6 + b[11] * a4 + b[9] * a2)
+            + b[7] * a6 + b[5] * a4 + b[3] * a2 + b[1] * identity
+        )
+        v = (
+            a6 @ (b[12] * a6 + b[10] * a4 + b[8] * a2)
+            + b[6] * a6 + b[4] * a4 + b[2] * a2 + b[0] * identity
+        )
+        result = torch.linalg.solve_ex(v - u, v + u, check_errors=False).result
+        for _ in range(scaling_steps):
+            result = result @ result
+        return result.to(matrix.dtype)
+
+
 class CaptureSafeMatrixExpOrthogonal(nn.Module):
     """Drop-in forward map for PyTorch matrix-exp dynamic trivialization."""
 
@@ -124,6 +161,7 @@ class CaptureSafeMatrixExpOrthogonal(nn.Module):
         taylor_degree: int = DEFAULT_TAYLOR_DEGREE,
         scaling_steps: int = DEFAULT_SCALING_STEPS,
         compute_dtype: torch.dtype | None = None,
+        pade: bool = False,
     ) -> None:
         super().__init__()
         if len(shape) != 2:
@@ -148,6 +186,7 @@ class CaptureSafeMatrixExpOrthogonal(nn.Module):
         self.taylor_degree = taylor_degree
         self.scaling_steps = scaling_steps
         self.compute_dtype = compute_dtype
+        self.pade = pade
         self.register_buffer("base", base)
         self.base = base
 
@@ -161,13 +200,16 @@ class CaptureSafeMatrixExpOrthogonal(nn.Module):
         if rows != columns:
             padding = lower.new_zeros((rows, rows - columns))
             lower = torch.cat((lower, padding), dim=-1)
-        skew = lower - lower.mT
-        orthogonal = fixed_taylor_matrix_exp(
-            skew,
-            taylor_degree=self.taylor_degree,
-            scaling_steps=self.scaling_steps,
-            compute_dtype=self.compute_dtype,
-        )
+        skew = lower - lower.mH
+        if self.pade:
+            orthogonal = fixed_pade_matrix_exp(skew, scaling_steps=self.scaling_steps)
+        else:
+            orthogonal = fixed_taylor_matrix_exp(
+                skew,
+                taylor_degree=self.taylor_degree,
+                scaling_steps=self.scaling_steps,
+                compute_dtype=self.compute_dtype,
+            )
         if rows != columns:
             orthogonal = orthogonal[:, :columns]
         orthogonal = torch.matmul(self.base, orthogonal)
@@ -181,6 +223,7 @@ def replace_matrix_exp_orthogonal_(
     taylor_degree: int = DEFAULT_TAYLOR_DEGREE,
     scaling_steps: int = DEFAULT_SCALING_STEPS,
     compute_dtype: torch.dtype | None = None,
+    pade: bool = False,
 ) -> bool:
     """Replace one existing PyTorch matrix-exp parametrization in place.
 
@@ -209,6 +252,7 @@ def replace_matrix_exp_orthogonal_(
             taylor_degree=taylor_degree,
             scaling_steps=scaling_steps,
             compute_dtype=compute_dtype,
+            pade=pade,
         )
         replacement.train(candidate.training)
         replacements.append((index, replacement))
@@ -226,6 +270,7 @@ def prepare_capture_safe_orthogonal_(
     compute_dtype: torch.dtype | None = None,
     auto: bool = True,
     respect_env: bool = True,
+    pade: bool = False,
 ) -> tuple[str, ...]:
     """Replace every existing matrix-exp orthogonal parametrization in ``model``.
 
@@ -257,6 +302,7 @@ def prepare_capture_safe_orthogonal_(
                 taylor_degree=taylor_degree,
                 scaling_steps=scaling_steps,
                 compute_dtype=compute_dtype,
+                pade=pade,
             )
         )
     return tuple(replaced)
@@ -266,6 +312,7 @@ __all__ = [
     "DEFAULT_SCALING_STEPS",
     "DEFAULT_TAYLOR_DEGREE",
     "CaptureSafeMatrixExpOrthogonal",
+    "fixed_pade_matrix_exp",
     "fixed_taylor_matrix_exp",
     "prepare_capture_safe_orthogonal_",
     "replace_matrix_exp_orthogonal_",

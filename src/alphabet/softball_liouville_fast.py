@@ -14,6 +14,11 @@ from .softball_liouville_flash import flash_mlp
 _RELATIONSHIP_SHIFT = math.log(math.expm1(1.0))
 
 
+def lindblad_damping(sigma: Tensor, eta_raw: Tensor) -> Tensor:
+    """Map the two trainable coordinates to nonnegative damping."""
+    return 0.5 * sigma.reshape(-1, 1) * F.softplus(eta_raw - 4.0)
+
+
 def effective_poles(
     real: Tensor,
     imag: Tensor,
@@ -21,6 +26,7 @@ def effective_poles(
     *,
     sigma: Tensor | None = None,
     eta_raw: Tensor | None = None,
+    lindblad: bool = False,
 ) -> tuple[Tensor, Tensor]:
     """Return the FP32 real and imaginary planes in row-major nonzero entry order.
 
@@ -44,9 +50,11 @@ def effective_poles(
     out_real, out_imag = real * cos - imag * sin, imag * cos + real * sin
 
     if eta_raw is not None:
-        eta = 0.5 * sigma.float().reshape(32, 1) * (
-            F.softplus(eta_raw.float() + _RELATIONSHIP_SHIFT) - 1
-        )
+        sigma, eta_raw = sigma.float(), eta_raw.float()
+        if lindblad:
+            eta = lindblad_damping(sigma, eta_raw)
+        else:
+            eta = 0.5 * sigma.reshape(32, 1) * (F.softplus(eta_raw + _RELATIONSHIP_SHIFT) - 1)
         first, second = eta.unbind(-1)
         pair = first + second
         attenuation = torch.stack(
@@ -56,7 +64,8 @@ def effective_poles(
     return out_real, out_imag
 
 
-def _block_poles(scan: nn.Module, shape: tuple[int, int, int, int]) -> tuple[Tensor, ...]:
+def _block_poles(scan: nn.Module, shape: tuple[int, int, int, int],
+                 *, lindblad: bool = False) -> tuple[Tensor, ...]:
     horizontal, vertical = scan.pole_coefficients(shape)
     # The archived block expands each of the 32 base poles to four readout
     # modes. The recurrence uses the base pole before any readout expansion.
@@ -66,8 +75,8 @@ def _block_poles(scan: nn.Module, shape: tuple[int, int, int, int]) -> tuple[Ten
     eta_h, eta_v = getattr(scan, "eta_raw_h", None), getattr(scan, "eta_raw_v", None)
     sigma_h, sigma_v = scan._damping_fields() if eta_h is not None else (None, None)
     return (
-        *effective_poles(h_real, h_imag, theta_h, sigma=sigma_h, eta_raw=eta_h),
-        *effective_poles(v_real, v_imag, theta_v, sigma=sigma_v, eta_raw=eta_v),
+        *effective_poles(h_real, h_imag, theta_h, sigma=sigma_h, eta_raw=eta_h, lindblad=lindblad),
+        *effective_poles(v_real, v_imag, theta_v, sigma=sigma_v, eta_raw=eta_v, lindblad=lindblad),
     )
 
 
@@ -79,10 +88,10 @@ def _forward_packed(block: nn.Module, source: Tensor) -> Tensor:
     if wi.shape[1] not in (8, 16):
         return type(block)._forward_packed(block, source)
     drive = block.reader(source)
-    poles = _block_poles(block.pole_scan, (batch, height, width, 256))
+    exact, threads, lindblad = block._softball_liouville_config
+    poles = _block_poles(block.pole_scan, (batch, height, width, 256), lindblad=lindblad)
     promote = torch.is_autocast_enabled("cuda")
     dtype = torch.get_autocast_dtype("cuda") if promote else drive.dtype
-    exact, threads = block._softball_liouville_config
     collapsed = flash_mlp(
         drive, *poles, *(p.to(dtype) for p in (wi, bi, wo, bo)),
         exact, promote, threads[0 if height == 7 else 1],
@@ -97,6 +106,7 @@ def install_softball_liouville_fast_(
     block_type: type[nn.Module],
     exact_rounding: bool = True,
     mlp_threads: tuple[int, int] = (128, 512),
+    lindblad: bool = False,
 ) -> nn.Module:
     """Swap execution of six archived S3/S4 blocks while preserving their parameters.
 
@@ -110,6 +120,6 @@ def install_softball_liouville_fast_(
                               for block in blocks):
         raise ValueError("Expected six Soft-Ball 3×3 blocks with 32 base poles")
     for block in blocks:
-        block._softball_liouville_config = (exact_rounding, mlp_threads)
+        block._softball_liouville_config = (exact_rounding, mlp_threads, lindblad)
         block._forward_packed = MethodType(_forward_packed, block)
     return model

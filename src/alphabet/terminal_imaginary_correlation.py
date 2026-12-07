@@ -170,7 +170,6 @@ def _vertical_correlations(
     pole: PoleTensors,
     source: SourcePair,
     *,
-    mixing: SourcePair | None = None,
     normalize: bool = False,
     forward_vertical_only: bool = False,
 ) -> list[tuple[Tensor, Tensor]]:
@@ -191,17 +190,6 @@ def _vertical_correlations(
                 torch.complex(gr, gi) * source_complex,
             )
             sr, si = states.real.clone().transpose(1, 2), states.imag.clone().transpose(1, 2)
-        if mixing is not None:
-            # Row-vector form of W^H x: x + x @ conj(delta).
-            a, b = mixing
-            with torch.autocast(device_type=sr.device.type, enabled=False):
-                block = torch.cat((torch.cat((a, -b), 1), torch.cat((b, a), 1)), 0)
-                state = torch.cat((sr, si), -1).float()
-                drive = torch.cat((ur, ui), -1).float()
-                dsr, dsi = (state @ block).chunk(2, -1)
-                sr, si = sr + dsr, si + dsi
-                dur, dui = (drive @ block).chunk(2, -1)
-                ur, ui = ur + dur, ui + dui
         return [_correlate(sr, si, ur, ui, normalize=normalize)]
 
     states = _scan(pole, (real.transpose(1, 2).contiguous(), imag.transpose(1, 2).contiguous()))
@@ -593,7 +581,6 @@ _nonredundant_four_directions_correlation.register_autograd(
 
 def _nonredundant_four_directions_axis(
     pole: PoleTensors, states: StateQuad, *, normalize: bool, fused: bool, warp_tile: bool,
-    mixing: SourcePair | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     if fused:
         stats = _nonredundant_four_directions_correlation(
@@ -607,7 +594,7 @@ def _nonredundant_four_directions_axis(
         (fwd_re, fwd_im), (rev_re, rev_im) = (
             _vertical_correlations(
                 pole, (states[index], states[index + 1]), normalize=normalize,
-                forward_vertical_only=True, mixing=mixing,
+                forward_vertical_only=True,
             )[0]
             for index in (0, 2)
         )
@@ -620,7 +607,6 @@ def complex_correlation_descriptor(
     drive: Tensor,
     *,
     gain_normalization: str | None = None,
-    mixing: SourcePair | None = None,
     normalize: bool = False,
     forward_vertical_only: bool = False,
     non_redundant_four_directions: bool = False,
@@ -631,7 +617,7 @@ def complex_correlation_descriptor(
     horizontal = _scan(pole_x, (real_drive, imag_drive))
     if non_redundant_four_directions:
         fused = (
-            mixing is None and drive.is_cuda and drive.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            drive.is_cuda and drive.dtype in (torch.float32, torch.float16, torch.bfloat16)
             and min(drive.shape) > 0 and max(drive.shape[1:3]) <= 128
             and drive.shape[0] <= 65_535
             and os.environ.get("ALPHABET_FUSED_NONREDUNDANT_FOUR_DIRECTIONS") != "0"
@@ -644,14 +630,14 @@ def complex_correlation_descriptor(
             )
         )
         h_fwd_re, h_rev_re, h_fwd_im, h_rev_im = _nonredundant_four_directions_axis(
-            pole_y, horizontal, normalize=normalize, fused=fused, warp_tile=warp_tile, mixing=mixing,
+            pole_y, horizontal, normalize=normalize, fused=fused, warp_tile=warp_tile,
         )
         transposed_drive = drive.transpose(1, 2)
         if not fused:
             transposed_drive = transposed_drive.contiguous()
         vertical = _scan(pole_y, transposed_drive.chunk(2, dim=-1), transposed=fused)
         v_fwd_re, v_rev_re, v_fwd_im, v_rev_im = _nonredundant_four_directions_axis(
-            pole_x, vertical, normalize=normalize, fused=fused, warp_tile=warp_tile, mixing=mixing,
+            pole_x, vertical, normalize=normalize, fused=fused, warp_tile=warp_tile,
         )
         return torch.cat(
             (h_fwd_re, h_rev_re, v_fwd_re, v_rev_re, h_fwd_im, h_rev_im, v_fwd_im, v_rev_im),
