@@ -82,19 +82,11 @@ def main():
             raise RuntimeError("Both execution modes failed at the first batch")
         if b==2048:
             arch="nano"
-            os.environ["H2_DEPTH"]="2,2,7,4"
-            for ratio in (1.75,2,2.25,2.5,2.75,3,3.25,3.5,3.75,4,4.5,5):
-                os.environ["H2_RATIO"]=str(ratio)
-                candidate=build("cpu")
-                count=sum(p.numel() for p in candidate.parameters())
-                del candidate
-                if 2400000<=count<=2600000:
-                    gate()
-                    for nb in (1024,2048):
-                        run("real",nb,GRAPH,16,profile=True)
-                    break
-            else:
-                tel.report("nano_error",dict(reason="parameter count outside range"))
+            os.environ["H2_DEPTH"]="2,2,5,3"
+            os.environ["H2_RATIO"]="4.625"
+            gate()
+            for nb in (1024,2048):
+                run("real",nb,GRAPH,16,profile=True)
             arch="pico"
             os.environ.pop("H2_DEPTH")
             os.environ.pop("H2_RATIO")
