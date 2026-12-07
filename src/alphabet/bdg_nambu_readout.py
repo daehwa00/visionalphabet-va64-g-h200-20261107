@@ -224,10 +224,6 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
 
         source = paths.reshape(4, -1, 64)
         rounded = weight.bfloat16()
-        from .early_nambu_scan import is_hopper
-        ctx.hopper = is_hopper(paths.device)
-        if ctx.hopper:
-            from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         ctx.save_for_backward(source, rounded)
         ctx.tile = tile or source.shape[1]
         ctx.path_shape = paths.shape
@@ -237,8 +233,6 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
     def backward(ctx, grad):
         from .grouped_pole_gemm import grouped_pole_residual
 
-        if ctx.hopper:
-            from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         source, weight = ctx.saved_tensors
         dy = grad.reshape_as(source)
         block = ctx.tile
@@ -435,15 +429,13 @@ class BdGNambuReadout(UnifiedObservable):
             tile = self._mixer_tile(grouped.shape[1], paths.device)
             output = getattr(self, "experimental_pole_output", None)
             if (output is not None and paths.is_cuda and paths.dtype == torch.bfloat16
-                    and self.adjoint_precision == "bf16"):
-                from .early_nambu_scan import is_hopper, is_rtx4090
-                enabled = (grouped.shape[1] in (25088, 100352, 401408) and is_rtx4090(paths.device)) or (
-                    is_hopper(paths.device) and paths.shape[1] in (512, 1024, 2048)
-                )
+                    and self.adjoint_precision == "bf16" and grouped.shape[1] in (25088, 100352, 401408)):
+                from .early_nambu_scan import is_rtx4090
+                enabled = is_rtx4090(paths.device)
             else:
                 enabled = False
             if enabled:
-                mixed = _GroupedResidualPoleMix.apply(paths, self._mixer_weight(), tile, output == "fp32" or is_hopper(paths.device))
+                mixed = _GroupedResidualPoleMix.apply(paths, self._mixer_weight(), tile, output == "fp32")
             else:
                 mixed = self._mix_grouped(grouped, tile).reshape_as(paths)
             return self.from_pole_mixed(mixed, grouped=True)
