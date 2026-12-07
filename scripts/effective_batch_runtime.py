@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import fcntl
+import random
 import socket
 import subprocess
 import tempfile
+import time
 import warnings
+from math import isqrt
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from automatic_training_layout import (
     AutomaticTrainingRuntime,
@@ -24,7 +28,164 @@ from imagenet100_checkpoint_runtime import atomic_json
 
 from alphabet.training_compiler import compile_training_update
 
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
 Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, float | torch.Tensor]
+type ProbeModel = Callable[[], torch.nn.Module]
+type ProbeLoss = Callable[[torch.nn.Module, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+
+
+def divisor_microbatches(effective_batch: int, minimum: int, maximum: int) -> list[int]:
+    """Return the eligible divisors, trying larger microbatches first."""
+    divisors = set()
+    for divisor in range(1, isqrt(effective_batch) + 1):
+        if effective_batch % divisor == 0:
+            divisors.update((divisor, effective_batch // divisor))
+    return sorted((size for size in divisors if minimum <= size <= maximum), reverse=True)
+
+
+def _probe_microbatch(
+    factory: ProbeModel,
+    loss_fn: ProbeLoss,
+    *,
+    batch_size: int,
+    accumulation_steps: int,
+    device: torch.device,
+    precision: str,
+    channels_last: bool,
+    num_classes: int,
+) -> dict[str, Any]:
+    model = factory().train()
+    memory_format = torch.channels_last if channels_last else torch.contiguous_format
+    inputs = torch.empty(
+        (batch_size, 3, 224, 224), device=device, memory_format=memory_format,
+    ).normal_()
+    # The training prefetcher can hold the next input while the current graph runs.
+    next_inputs = torch.empty_like(inputs)
+    targets = torch.randint(num_classes, (batch_size,), device=device)
+    dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}[
+        precision
+    ]
+
+    def backward() -> None:
+        order = torch.randperm(batch_size, device=device)
+        mixed = (0.6 * inputs + 0.4 * inputs[order]).contiguous(memory_format=memory_format)
+        with torch.autocast(device.type, dtype=dtype, enabled=dtype != torch.float32):
+            loss = loss_fn(model, mixed, targets, targets[order])
+        (loss / accumulation_steps).backward()
+
+    backward()
+    model.zero_grad(set_to_none=True)
+    torch.cuda.synchronize(device)
+    start = time.perf_counter()
+    for index in range(2):
+        backward()
+        if (index + 1) % accumulation_steps == 0:
+            model.zero_grad(set_to_none=True)
+    torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - start
+    del next_inputs
+    return {
+        "images_per_second": 2 * batch_size / elapsed,
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
+    }
+
+
+def _measure_microbatch(
+    factory: ProbeModel, loss_fn: ProbeLoss, *, device: torch.device, **options: Any,
+) -> dict[str, Any]:
+    # Each candidate gets a fresh model, including non-persistent buffers and Python state.
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()  # noqa: NPY002
+    with torch.cuda.device(device), torch.random.fork_rng(devices=[device]):
+        try:
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            return _probe_microbatch(factory, loss_fn, device=device, **options)
+        except RuntimeError as exc:
+            if not isinstance(exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(
+                exc
+            ).lower():
+                raise
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)  # noqa: NPY002
+        # The exception frame has been released before returning to the selector.
+        return {"status": "oom"}
+
+
+def select_auto_microbatch(
+    factories: Mapping[str, ProbeModel],
+    loss_fn: ProbeLoss,
+    *,
+    device: torch.device,
+    batch_size: int,
+    accumulation_steps: int,
+    effective_batch: int,
+    minimum: int,
+    maximum: int | None,
+    max_vram_frac: float,
+    precision: str,
+    channels_last: bool,
+    num_classes: int,
+) -> dict[str, Any]:
+    summary = {
+        "batch_size": batch_size,
+        "gradient_accumulation_steps": accumulation_steps,
+        "effective_batch_size": batch_size * accumulation_steps,
+        "requested_effective_batch_size": effective_batch,
+        "min_batch": minimum,
+        "max_batch": maximum,
+        "max_vram_frac": max_vram_frac,
+        "variants": sorted(factories),
+        "candidates": [],
+    }
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return {**summary, "status": "cpu_fallback"}
+    sizes = divisor_microbatches(effective_batch, minimum, maximum or effective_batch)
+    if not sizes:
+        raise ValueError("No divisor of the effective batch size lies within the microbatch bounds")
+    total_memory = torch.cuda.get_device_properties(device).total_memory
+    summary["total_memory_bytes"] = total_memory
+    fitting = []
+    for size in sizes:
+        by_variant = {}
+        for variant, factory in factories.items():
+            result = _measure_microbatch(
+                factory, loss_fn, device=device, batch_size=size,
+                accumulation_steps=effective_batch // size, precision=precision,
+                channels_last=channels_last, num_classes=num_classes,
+            )
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+            if result.get("status") != "oom":
+                peak = max(result["peak_reserved_bytes"], result["peak_allocated_bytes"])
+                result["status"] = "vram_limit" if peak > max_vram_frac * total_memory else "ok"
+            by_variant[variant] = result
+            if result["status"] != "ok":
+                break
+        summary["candidates"].append({"batch_size": size, "variants": by_variant})
+        if all(result["status"] == "ok" for result in by_variant.values()):
+            # Equal sample counts per variant give a harmonic mean across workloads.
+            rate = len(by_variant) / sum(
+                1 / result["images_per_second"] for result in by_variant.values()
+            )
+            fitting.append((size, rate))
+            if len(fitting) == 2:
+                break
+    if not fitting:
+        raise RuntimeError(f"No auto-microbatch candidate fits the VRAM budget: {summary}")
+    fastest = max(rate for _, rate in fitting)
+    chosen = max(size for size, rate in fitting if rate >= 0.95 * fastest)
+    return {
+        **summary,
+        "status": "selected",
+        "batch_size": chosen,
+        "gradient_accumulation_steps": effective_batch // chosen,
+        "effective_batch_size": effective_batch,
+    }
 
 
 class EffectiveTrainingRuntime(AutomaticTrainingRuntime):

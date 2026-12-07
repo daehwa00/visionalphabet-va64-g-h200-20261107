@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,7 +12,9 @@ if TYPE_CHECKING:
     from effective_batch_runtime import Batch, EffectiveTrainingRuntime
     from torch.utils.data import DataLoader
 
-from imagenet100_data_runtime import device_batches
+from imagenet100_data_runtime import training_device_batches
+
+from alphabet.training_compiler import training_compiler_features
 
 
 def prepare(
@@ -65,19 +68,25 @@ def train_epoch(
     losses = []
     diagnostics = {}
     count = 0
-    for i, (x, y) in enumerate(device_batches(loader, device, channels_last=channels_last)):
-        groups.append(prepare(x, y, mixup_generator, mixup_alpha, cutmix_alpha))
-        if len(groups) != group_size and i + 1 != len(loader):
-            continue
-        batch = combine(groups)
-        groups.clear()
-        result = runtime.logical_update(batch)
-        n = result["samples"]
-        losses.append(result["loss"] * n)
-        correct.append(result["correct"])
-        for key, value in result["diagnostics"].items():
-            diagnostics.setdefault(key, []).append(value * n)
-        count += n
+    borrow = device.type == "cuda" and training_compiler_features() & {
+        "async_h2d_prefetch", "async_h2d_prefetch3", "uint8_training_prefetch",
+    }
+    with closing(training_device_batches(loader, device, channels_last=channels_last)) as batches:
+        for i, (x, y) in enumerate(batches):
+            # The logical update may retain labels after the staging slot is reused.
+            targets = y.clone() if borrow and group_size > 1 else y
+            groups.append(prepare(x, targets, mixup_generator, mixup_alpha, cutmix_alpha))
+            if len(groups) != group_size and i + 1 != len(loader):
+                continue
+            batch = combine(groups)
+            groups.clear()
+            result = runtime.logical_update(batch)
+            n = result["samples"]
+            losses.append(result["loss"] * n)
+            correct.append(result["correct"])
+            for key, value in result["diagnostics"].items():
+                diagnostics.setdefault(key, []).append(value * n)
+            count += n
     model._latest_training_diagnostics = {
         k: float(torch.stack(v).double().sum()) / count for k, v in diagnostics.items()
     }

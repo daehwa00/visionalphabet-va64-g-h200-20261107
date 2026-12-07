@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import alphabet_model_builder as builder
 import torch
 
+from alphabet.gpu_preset_names import RESIDENT_FP8_ARM, SPLIT_BF16_ARM
 from alphabet.capture_safe_orthogonal import prepare_capture_safe_orthogonal_
 
 if TYPE_CHECKING:
@@ -261,7 +262,7 @@ def main() -> None:
     from alphabet.complex_scan_config import ComplexScanConfig
 
     args = runtime.parse_args(variants=VARIANTS, seeds=SEEDS, stage4_feature_flag=True)
-    if args.arm in ("hopper_fp8_resident", "hopper_bf16_split"):
+    if args.arm in (RESIDENT_FP8_ARM, SPLIT_BF16_ARM):
         from alphabet.gpu_policy import apply_fixed_arm
 
         apply_fixed_arm(args.arm)

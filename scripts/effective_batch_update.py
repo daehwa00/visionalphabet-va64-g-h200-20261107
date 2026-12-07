@@ -8,6 +8,8 @@ import torch
 from alphabet_imagenet100_runtime import training_objective
 from imagenet100_data_runtime import begin_cudagraph_step
 
+from alphabet.training_compiler import backward_training_loss, partitioned_training_runtime
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -29,6 +31,7 @@ def run_update(
     if torch.is_tensor(mixing) and mixing.shape != targets.shape:
         raise ValueError("Per-example MixUp weights must match the logical batch")
     device = x.device
+    runtime = partitioned_training_runtime(model, runtime)
     if capture or compiled_update is None:
         optimizer.zero_grad(set_to_none=True)
     if capture:
@@ -47,7 +50,7 @@ def run_update(
         ):
             output = runtime(x[sl])
             logits, loss, diag = training_objective(model, output, targets[sl], other[sl], lam)
-        (loss * ((end - start) / count)).backward()
+        backward_training_loss(loss * ((end - start) / count))
         if capture:
             for name, value in zip(OUTPUT_NAMES, output, strict=True):
                 head_values[name].append(value.detach().cpu().clone())

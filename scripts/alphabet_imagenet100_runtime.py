@@ -10,8 +10,9 @@ import os
 import platform
 import random
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -19,16 +20,16 @@ import imagenet100_checkpoint_runtime as checkpoint_runtime
 import imagenet100_data_runtime as data_runtime
 import numpy as np
 import torch
-from alphabet_model_builder import model_config as default_model_config
 from torch import Tensor, nn
 from torch._inductor import config as inductor_config
 from torch.nn import functional
 from torch.nn.utils import parametrize
 
+from alphabet.gpu_preset_names import RESIDENT_FP8_ARM, SPLIT_BF16_ARM
 from alphabet.capture_safe_orthogonal import prepare_capture_safe_orthogonal_
-from alphabet.classifier_heads import AffineCorrelationClassifier, expected_calibration_error
 from alphabet.training_compiler import (
     AUTOTUNE_FEATURES,
+    backward_training_loss,
     compile_training_model,
     compile_training_update,
     prepare_training_model_,
@@ -41,9 +42,18 @@ if TYPE_CHECKING:
     from torch.utils.data import DataLoader
     from wandb.sdk.wandb_run import Run as WandbRun
 
+    from alphabet.classifier_heads import AffineCorrelationClassifier
+    from alphabet.complex_scan_config import ComplexScanConfig
+
 _CUDA_GRAPH_COMPILE_MODES = data_runtime.CUDA_GRAPH_COMPILE_MODES
 atomic_json = checkpoint_runtime.atomic_json
 atomic_torch = checkpoint_runtime.atomic_torch
+
+
+def default_model_config(*, output_dim: int = 100) -> ComplexScanConfig:
+    from alphabet_model_builder import model_config
+
+    return model_config(output_dim=output_dim)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +71,6 @@ class RunnerBindings:
     evaluate: Callable[..., dict[str, float]]
     wandb_model_metrics: Callable[[nn.Module], dict[str, float]]
     summarize: Callable[[Path, dict[str, Any]], dict[str, Any] | None]
-    calibrated_validation: bool = False
     close_evaluator: Callable[[], None] | None = None
 
 
@@ -70,7 +79,7 @@ def parse_args(
 ) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", type=torch.device, default=torch.device("cuda"))
-    parser.add_argument("--arm", choices=("auto", "hopper_fp8_resident", "hopper_bf16_split"))
+    parser.add_argument("--arm", choices=("auto", RESIDENT_FP8_ARM, SPLIT_BF16_ARM))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--variants", choices=variants, nargs="+", default=list(variants))
@@ -79,6 +88,22 @@ def parse_args(
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--effective-batch-size", type=int, default=None)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
+    parser.add_argument(
+        "--auto-microbatch", action="store_true",
+        help="Probe the target GPU before training and preserve the effective batch size.",
+    )
+    parser.add_argument(
+        "--auto-microbatch-max-vram-frac", type=float, default=0.85,
+        help="Maximum fraction of total VRAM allowed during probing (default: 0.85).",
+    )
+    parser.add_argument(
+        "--auto-microbatch-min-batch", type=int, default=32,
+        help="Smallest candidate microbatch size (default: 32).",
+    )
+    parser.add_argument(
+        "--auto-microbatch-max-batch", type=int,
+        help="Largest candidate microbatch size (default: the effective batch size).",
+    )
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument(
         "--precision",
@@ -101,7 +126,6 @@ def parse_args(
     parser.add_argument("--eval-dense-from", type=int)
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--progress-every", type=int)
-    parser.add_argument("--dual-eval", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--val-persistent-workers", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--isolated-validation", action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
@@ -121,6 +145,23 @@ def parse_args(
     target = args.effective_batch_size
     if target is None and args.batch_size is None and args.gradient_accumulation_steps is None:
         target = nominal * resume_recipe["gradient_accumulation_steps"] if "gradient_accumulation_steps" in resume_recipe else 1024
+    if args.auto_microbatch:
+        if args.effective_batch_size is None and "auto_microbatch" in resume_recipe:
+            target = resume_recipe["auto_microbatch"]["requested_effective_batch_size"]
+        accumulation = args.gradient_accumulation_steps
+        if accumulation is None:
+            accumulation = target // nominal if target is not None and target % nominal == 0 else 1
+        if accumulation < 1 or (target is not None and target < 1):
+            parser.error("effective batch and gradient accumulation must be positive")
+        if not 0 < args.auto_microbatch_max_vram_frac <= 1:
+            parser.error("--auto-microbatch-max-vram-frac must be in (0, 1]")
+        minimum, maximum = args.auto_microbatch_min_batch, args.auto_microbatch_max_batch
+        if minimum < 1 or (maximum is not None and maximum < minimum):
+            parser.error("auto-microbatch bounds must be positive and ordered")
+        args.batch_size = nominal
+        args.gradient_accumulation_steps = accumulation
+        args.effective_batch_size = target if target is not None else nominal * accumulation
+        return args
     if target is not None:
         if target <= 0 or target % nominal:
             parser.error("--effective-batch-size must be a positive multiple of --batch-size")
@@ -180,7 +221,6 @@ def base_contract(
             "validation_loader_persistent_workers": bool(val_persistent_workers and loader_workers),
             "validation_loader_workers": min(4, loader_workers) if isolated else loader_workers,
             "isolated_validation": isolated,
-            "dual_eval": getattr(args, "dual_eval", True),
             "eval_every": eval_every,
             "eval_dense_from": getattr(args, "eval_dense_from", None),
             "checkpoint_every": getattr(args, "checkpoint_every", 1),
@@ -304,50 +344,52 @@ def train_epoch(
     diagnostics: dict[str, list[Tensor]] = {}
     count = 0
     batch_count = len(loader)
-    batches = data_runtime.device_batches(loader, device, channels_last=channels_last)
     update = compile_training_update(model, optimizer)
-    for batch_index, (inputs, targets) in enumerate(batches):
-        group_offset = batch_index % gradient_accumulation_steps
-        if group_offset == 0 and (update is None or batch_index == 0):
-            optimizer.zero_grad(set_to_none=True)
-        group_size = min(
-            gradient_accumulation_steps,
-            batch_count - (batch_index - group_offset),
-        )
-        permutation = torch.randperm(targets.numel(), device=device)
-        permuted_targets = targets[permutation]
-        mixing = float(mixup_generator.beta(mixup_alpha, mixup_alpha))
-        mixed_inputs = mixing * inputs + (1.0 - mixing) * inputs[permutation]
-        with training_microbatch(
-            runtime, mixed_inputs, targets, permuted_targets, mixing, group_size, group_offset,
-        ) as active_runtime:
-            data_runtime.begin_cudagraph_step(device)
-            with torch.autocast(
-                device_type=device.type,
-                dtype=torch.bfloat16,
-                enabled=precision == "bfloat16",
-            ):
-                output = active_runtime(mixed_inputs)
-                logits, loss, active_diagnostics = training_objective(
-                    model,
-                    output,
-                    targets,
-                    permuted_targets,
-                    mixing,
-                )
-            (loss / group_size).backward()
-            group_complete = group_offset + 1 == group_size or batch_index + 1 == batch_count
-            if group_complete:
-                if update is None:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    optimizer.step()
-                else:
-                    update()
-        loss_terms.append(loss.detach() * targets.numel())
-        correct_terms.append(logits.argmax(dim=-1).eq(targets).sum())
-        for name, value in active_diagnostics.items():
-            diagnostics.setdefault(name, []).append(value.detach() * targets.numel())
-        count += targets.numel()
+    with closing(
+        data_runtime.training_device_batches(loader, device, channels_last=channels_last),
+    ) as batches:
+        for batch_index, (inputs, targets) in enumerate(batches):
+            group_offset = batch_index % gradient_accumulation_steps
+            if group_offset == 0 and (update is None or batch_index == 0):
+                optimizer.zero_grad(set_to_none=True)
+            group_size = min(
+                gradient_accumulation_steps,
+                batch_count - (batch_index - group_offset),
+            )
+            permutation = torch.randperm(targets.numel(), device=device)
+            permuted_targets = targets[permutation]
+            mixing = float(mixup_generator.beta(mixup_alpha, mixup_alpha))
+            mixed_inputs = mixing * inputs + (1.0 - mixing) * inputs[permutation]
+            with training_microbatch(
+                runtime, mixed_inputs, targets, permuted_targets, mixing, group_size, group_offset,
+            ) as active_runtime:
+                data_runtime.begin_cudagraph_step(device)
+                with torch.autocast(
+                    device_type=device.type,
+                    dtype=torch.bfloat16,
+                    enabled=precision == "bfloat16",
+                ):
+                    output = active_runtime(mixed_inputs)
+                    logits, loss, active_diagnostics = training_objective(
+                        model,
+                        output,
+                        targets,
+                        permuted_targets,
+                        mixing,
+                    )
+                backward_training_loss(loss / group_size)
+                group_complete = group_offset + 1 == group_size or batch_index + 1 == batch_count
+                if group_complete:
+                    if update is None:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        optimizer.step()
+                    else:
+                        update()
+            loss_terms.append(loss.detach() * targets.numel())
+            correct_terms.append(logits.argmax(dim=-1).eq(targets).sum())
+            for name, value in active_diagnostics.items():
+                diagnostics.setdefault(name, []).append(value.detach() * targets.numel())
+            count += targets.numel()
     result = {
         "loss": float(torch.stack(loss_terms).double().sum()) / count,
         "mixed_accuracy": int(torch.stack(correct_terms).sum()) / count,
@@ -369,6 +411,8 @@ def evaluate(
     channels_last: bool = False,
 ) -> dict[str, float]:
     """Evaluate ImageNet-100 validation accuracy, cross-entropy, and ECE."""
+    from alphabet.classifier_heads import AffineCorrelationClassifier, expected_calibration_error
+
     classifier = cast("Any", model).classifier
     if not isinstance(classifier, AffineCorrelationClassifier):
         raise TypeError("expected AffineCorrelationClassifier for evaluation")
@@ -714,6 +758,7 @@ def _run_job_with_loaders(
     runtime_type = AutomaticTrainingRuntime
     if (
         recipe.get("effective_batch_size", 0) >= 32
+        and "auto_microbatch" not in recipe
         and os.environ.get("ALPHABET_DISABLE_EFFECTIVE_BATCH_SEARCH") != "1"
     ):
         from effective_batch_runtime import EffectiveTrainingRuntime
@@ -727,14 +772,13 @@ def _run_job_with_loaders(
     progress_every = recipe.get("progress_every")
     final_validation = None
 
-    def evaluate_epoch(*, dual: bool) -> dict[str, float]:
-        options = {"dual_eval": dual} if bindings.calibrated_validation else {}
+    def evaluate_epoch() -> dict[str, float]:
         with ExitStack() as evaluation:
             if isolated:
                 evaluation.enter_context(torch.random.fork_rng(devices=cuda_devices))
             return bindings.evaluate(
                 model, runtime, validation_loader, device,
-                precision=recipe["precision"], channels_last=channels_last, **options,
+                precision=recipe["precision"], channels_last=channels_last,
             )
 
     def record_step(steps: int) -> None:
@@ -776,7 +820,7 @@ def _run_job_with_loaders(
             epoch_number, epochs=recipe["epochs"], eval_every=eval_every,
             eval_dense_from=recipe.get("eval_dense_from"),
         ):
-            validation = evaluate_epoch(dual=final_epoch or recipe.get("dual_eval", True))
+            validation = evaluate_epoch()
             if final_epoch:
                 final_validation = validation
         row = {
@@ -829,7 +873,7 @@ def _run_job_with_loaders(
             },
         )
     if final_validation is None:
-        final_validation = evaluate_epoch(dual=True)
+        final_validation = evaluate_epoch()
     best_accuracy = max(
         (row["validation_accuracy"] for row in history if "validation_accuracy" in row),
         default=final_validation["accuracy"],
@@ -845,7 +889,7 @@ def _run_job_with_loaders(
         with torch.random.fork_rng(devices=cuda_devices):
             _, sample_count, stats = freeze_full_dataset_rms(
                 model, runtime, data_root, device,
-                batch_size=min(128, recipe["batch_size"]),
+                batch_size=recipe["batch_size"],
                 workers=workers, precision=recipe["precision"], channels_last=channels_last,
             )
         export_metadata = {
@@ -906,18 +950,98 @@ def _run_job_with_loaders(
         wandb_run.finish()
 
 
+def _build_probe_model(
+    bindings: RunnerBindings, contract: dict[str, Any], device: torch.device, seed: int, variant: str,
+) -> nn.Module:
+    random.seed(seed)
+    torch.random.default_generator.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+    model = bindings.build_model(variant, bindings.model_config(**contract["model"])).to(device)
+    return bindings.prepare_model(model, contract["recipe"])
+
+
+def _probe_training_loss(
+    model: nn.Module, inputs: Tensor, targets: Tensor, shuffled: Tensor,
+) -> Tensor:
+    return training_objective(model, model(inputs), targets, shuffled, 0.6)[1]
+
+
+def _configure_auto_microbatch(
+    args: argparse.Namespace, bindings: RunnerBindings, contract: dict[str, Any],
+    device: torch.device,
+) -> None:
+    from effective_batch_runtime import select_auto_microbatch
+
+    recipe = contract["recipe"]
+    options = {
+        "requested_effective_batch_size": args.effective_batch_size,
+        "min_batch": args.auto_microbatch_min_batch,
+        "max_batch": args.auto_microbatch_max_batch,
+        "max_vram_frac": args.auto_microbatch_max_vram_frac,
+    }
+    path = args.root / "contract.json"
+    if path.is_file():
+        # Timing is nondeterministic and the existing loader/optimizer schedule is immutable.
+        summary = json.loads(path.read_text())["recipe"].get("auto_microbatch")
+        if (
+            summary is None
+            or any(summary[key] != value for key, value in options.items())
+            or not set(args.variants) <= set(summary["variants"])
+            or (summary["status"] == "selected") != (device.type == "cuda")
+            or (
+                device.type == "cuda"
+                and summary["total_memory_bytes"] != torch.cuda.get_device_properties(device).total_memory
+            )
+        ):
+            raise RuntimeError("existing experiment root has a different auto-microbatch configuration")
+    else:
+        summary = select_auto_microbatch(
+            {
+                variant: partial(
+                    _build_probe_model, bindings, contract, device, args.run_seeds[0], variant,
+                )
+                for variant in args.variants
+            },
+            _probe_training_loss,
+            device=device,
+            batch_size=args.batch_size,
+            accumulation_steps=args.gradient_accumulation_steps,
+            effective_batch=options["requested_effective_batch_size"],
+            minimum=options["min_batch"],
+            maximum=options["max_batch"],
+            max_vram_frac=options["max_vram_frac"],
+            precision=recipe["precision"],
+            channels_last=recipe["channels_last"],
+            num_classes=contract["num_classes"],
+        )
+    recipe.update(
+        auto_microbatch=summary,
+        batch_size=summary["batch_size"],
+        gradient_accumulation_steps=summary["gradient_accumulation_steps"],
+        effective_batch_size=summary["effective_batch_size"],
+    )
+    args.batch_size = recipe["batch_size"]
+    args.gradient_accumulation_steps = recipe["gradient_accumulation_steps"]
+    print(json.dumps({"auto_microbatch": summary}, sort_keys=True), flush=True)
+
+
 def main(bindings: RunnerBindings, *, args: argparse.Namespace | None = None) -> None:
     if args is None:
         args = parse_args(variants=bindings.variants, seeds=bindings.seeds)
     device = args.device
+    auto_microbatch = getattr(args, "auto_microbatch", False)
     if device.type != "cuda" or not torch.cuda.is_available():
-        raise RuntimeError("ImageNet-100 runner requires CUDA")
-    if device.index is not None:
+        if not auto_microbatch:
+            raise RuntimeError("ImageNet-100 runner requires CUDA")
+        device = torch.device("cpu")
+    if device.type == "cuda" and device.index is not None:
         torch.cuda.set_device(device)
     data_runtime.configure_cpu_affinity()
     if not set(args.run_seeds) <= set(bindings.seeds):
         raise ValueError("run seeds fall outside the configured contract")
     contract = bindings.contract(args)
+    if auto_microbatch:
+        _configure_auto_microbatch(args, bindings, contract, device)
     _configure_compile_runtime(contract["recipe"])
     args.root.mkdir(parents=True, exist_ok=True)
     _initialize(args.root, contract)

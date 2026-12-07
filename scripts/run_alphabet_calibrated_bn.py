@@ -78,7 +78,6 @@ def build_bindings() -> runtime.RunnerBindings:
         evaluate=_evaluate,
         wandb_model_metrics=runtime.wandb_model_metrics,
         summarize=runtime.summarize,
-        calibrated_validation=True,
         close_evaluator=_close_evaluator,
     )
 

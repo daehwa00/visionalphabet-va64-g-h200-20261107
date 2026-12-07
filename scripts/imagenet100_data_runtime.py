@@ -16,20 +16,25 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 from torchvision.transforms import InterpolationMode
 
+from alphabet.async_h2d_prefetch import async_h2d_batches
 from alphabet.training_compiler import mark_training_step_begin, training_compiler_features
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
 CUDA_GRAPH_COMPILE_MODES = frozenset({"reduce-overhead", "max-autotune"})
 PREFETCH_FACTOR = 2
 WANDB_MODEL_ALIASES = {"product_four": "Product4", "pole_free": "PoleFree"}
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def begin_cudagraph_step(device: torch.device) -> None:
     """Declare one model invocation boundary for compiled CUDA Graph runtimes."""
-    if device.type == "cuda" and "cuda_graphs" in training_compiler_features():
+    if device.type == "cuda" and training_compiler_features() & {
+        "cuda_graphs", "partitioned_training_cudagraph",
+    }:
         mark_training_step_begin()
         return
     if (
@@ -184,8 +189,6 @@ def dataset_digest(root: Path) -> tuple[str, int, int]:
 
 
 def transforms_for_imagenet100() -> tuple[transforms.Compose, transforms.Compose]:
-    mean = (0.485, 0.456, 0.406)
-    standard_deviation = (0.229, 0.224, 0.225)
     train = transforms.Compose(
         [
             transforms.RandomResizedCrop(
@@ -196,7 +199,7 @@ def transforms_for_imagenet100() -> tuple[transforms.Compose, transforms.Compose
             transforms.RandomHorizontalFlip(),
             transforms.RandAugment(num_ops=2, magnitude=9),
             transforms.ToTensor(),
-            transforms.Normalize(mean, standard_deviation),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
             transforms.RandomErasing(p=0.25),
         ]
     )
@@ -205,10 +208,73 @@ def transforms_for_imagenet100() -> tuple[transforms.Compose, transforms.Compose
             transforms.Resize(256, interpolation=InterpolationMode.BICUBIC),
             transforms.CenterCrop(224),
             transforms.ToTensor(),
-            transforms.Normalize(mean, standard_deviation),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
         ]
     )
     return train, evaluation
+
+
+class _Uint8TrainingTransform:
+    """Keep Pillow operations and the RandomErasing RNG in the loader worker."""
+
+    def __init__(self, archived: transforms.Compose) -> None:
+        self.spatial = transforms.Compose(archived.transforms[:3])
+        self.erasing = archived.transforms[-1]
+
+    def __call__(self, image: Any) -> tuple[Tensor, Tensor]:
+        pixels = transforms.functional.pil_to_tensor(self.spatial(image)).contiguous()
+        rect = (0, 0, 0, 0)
+        if torch.rand(1) < self.erasing.p:
+            top, left, height, width, _ = self.erasing.get_params(
+                pixels, self.erasing.scale, self.erasing.ratio, [0.0],
+            )
+            if (height, width) != tuple(pixels.shape[-2:]):
+                rect = top, left, top + height, left + width
+        return pixels, torch.tensor(rect, dtype=torch.int32)
+
+
+def _uses_uint8_training_transform(loader: DataLoader[Any]) -> bool:
+    return isinstance(
+        getattr(getattr(loader, "dataset", None), "transform", None), _Uint8TrainingTransform,
+    )
+
+
+def _normalize_uint8(
+    pixels: Tensor, rect: Tensor, table: Tensor, offsets: Tensor, *, channels_last: bool,
+) -> Tensor:
+    top, left, bottom, right = rect.unbind(1)
+    rows = torch.arange(pixels.size(-2), device=pixels.device)
+    cols = torch.arange(pixels.size(-1), device=pixels.device)
+    in_rows = (rows >= top[:, None]) & (rows < bottom[:, None])
+    in_cols = (cols >= left[:, None]) & (cols < right[:, None])
+    mask = in_rows[:, None, :, None] & in_cols[:, None, None, :]
+    normalized = table.view(-1)[pixels.long() + offsets].masked_fill_(mask, 0)
+    return normalized.contiguous(memory_format=torch.channels_last) if channels_last else normalized
+
+
+_normalize_uint8_cuda = torch.compile(
+    _normalize_uint8, fullgraph=True, dynamic=False, options={"triton.cudagraphs": False},
+)
+
+
+def _uint8_training_batches(
+    loader: DataLoader[Any], device: torch.device, *, channels_last: bool, slot_count: int,
+) -> Generator[tuple[Tensor, Tensor]]:
+    # Evaluate the archived FP operations on CPU for all possible input values.
+    # This keeps CPU and CUDA division/rounding differences out of the recipe.
+    dtype = torch.get_default_dtype()
+    values = torch.arange(256, dtype=dtype).div(255)
+    table = (values - torch.tensor(IMAGENET_MEAN, dtype=dtype)[:, None]).div(
+        torch.tensor(IMAGENET_STD, dtype=dtype)[:, None]
+    ).to(device)
+    offsets = torch.arange(3, device=device).mul_(256).view(1, 3, 1, 1)
+    normalize = _normalize_uint8_cuda if device.type == "cuda" else _normalize_uint8
+
+    def prepare(batch: tuple[tuple[Tensor, Tensor], Tensor]) -> tuple[Tensor, Tensor]:
+        (pixels, rect), labels = batch
+        return normalize(pixels, rect, table, offsets, channels_last=channels_last), labels
+
+    yield from async_h2d_batches(loader, device, slot_count=slot_count, prepare=prepare)
 
 
 def loaders(
@@ -222,6 +288,8 @@ def loaders(
     isolated_validation: bool = False,
 ) -> tuple[DataLoader[Any], DataLoader[Any]]:
     train_transform, evaluation_transform = transforms_for_imagenet100()
+    if "uint8_training_prefetch" in training_compiler_features():
+        train_transform = _Uint8TrainingTransform(train_transform)
     train_dataset = datasets.ImageFolder(data_root / "train", train_transform)
     validation_dataset = datasets.ImageFolder(data_root / "val", evaluation_transform)
     if train_dataset.classes != validation_dataset.classes:
@@ -288,8 +356,14 @@ def device_batches(
     device: torch.device,
     *,
     channels_last: bool,
-) -> Iterator[tuple[Tensor, Tensor]]:
+) -> Generator[tuple[Tensor, Tensor]]:
     """Transfer batches in order while overlapping the next H2D copy on CUDA."""
+    if _uses_uint8_training_transform(loader):
+        slot_count = 3 if "async_h2d_prefetch3" in training_compiler_features() else 2
+        yield from _uint8_training_batches(
+            loader, device, channels_last=channels_last, slot_count=slot_count,
+        )
+        return
     if device.type != "cuda":
         for batch_inputs, batch_targets in loader:
             yield move_batch(
@@ -342,6 +416,22 @@ def device_batches(
             break
 
 
+def training_device_batches(
+    loader: DataLoader[Any], device: torch.device, *, channels_last: bool,
+) -> Generator[tuple[Tensor, Tensor]]:
+    features = training_compiler_features()
+    if (
+        device.type == "cuda"
+        and features & {"async_h2d_prefetch", "async_h2d_prefetch3"}
+        and not _uses_uint8_training_transform(loader)
+    ):
+        return async_h2d_batches(
+            loader, device, channels_last=channels_last,
+            slot_count=3 if "async_h2d_prefetch3" in features else 2,
+        )
+    return device_batches(loader, device, channels_last=channels_last)
+
+
 __all__ = [
     "PREFETCH_FACTOR",
     "active_loader_workers",
@@ -353,5 +443,6 @@ __all__ = [
     "digest",
     "loaders",
     "persistent_loader_workers",
+    "training_device_batches",
     "transforms_for_imagenet100",
 ]

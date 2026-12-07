@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -145,7 +143,7 @@ def calibrate_rms_moments(
             descriptors = engine(inputs)[-1]
         re, im = descriptors.double().chunk(2, dim=-1)
         sum_sq.add_((re.square() + im.square()).sum(dim=0))
-        sample_count += re.shape[0]
+        sample_count += inputs.shape[0]
     if sample_count == 0:
         raise RuntimeError("calibration loader produced zero batches")
     return (sum_sq / sample_count).float(), sample_count
@@ -162,16 +160,24 @@ def freeze_full_dataset_rms(
     workers: int,
     precision: str,
     channels_last: bool,
+    prefetch_factor: int | None = None,
 ) -> tuple[Tensor, int, dict[str, float | int]]:
-    """Replace terminal EMA moments with clean, full-training-split moments."""
+    """Replace terminal running moments with clean full-training-split moments."""
     std = model.classifier.affine.standardizer
     if not isinstance(std, LivePolewiseComplexRMS):
         raise TypeError("full-dataset RMS freeze requires LivePolewiseComplexRMS")
     dataset = ImageFolder(data_root / "train", data.transforms_for_imagenet100()[1])
+    active_workers = data.active_loader_workers(workers)
+    effective_prefetch = (
+        (data.PREFETCH_FACTOR if prefetch_factor is None else prefetch_factor)
+        if active_workers
+        else None
+    )
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
-        num_workers=data.active_loader_workers(workers),
+        num_workers=active_workers,
+        prefetch_factor=effective_prefetch,
         pin_memory=device.type == "cuda",
     )
     ms_full, sample_count = calibrate_rms_moments(
@@ -200,7 +206,6 @@ def _score_from_descriptors(
     classifier: Any,
     descriptors_gpu: Tensor,
     targets: Tensor,
-    reference_affine: Tensor | None = None,
 ) -> dict[str, float]:
     """Score terminal descriptors with the classifier's current evaluation moments."""
     classify = getattr(classifier, "forward_q4", classifier)
@@ -214,51 +219,8 @@ def _score_from_descriptors(
         "ece": expected_calibration_error(logits, targets),
         "affine_only_accuracy": float(affine.argmax(dim=-1).eq(targets).float().mean()),
         "affine_only_nll": float(functional.cross_entropy(affine, targets)),
-        "affine_reconstruction_max_error": (
-            float((affine - reference_affine).abs().max()) if reference_affine is not None else 0.0
-        ),
+        "affine_reconstruction_max_error": 0.0,
     }
-
-
-def _log_dual_evaluation(
-    model: nn.Module,
-    std: LivePolewiseComplexRMS,
-    stored: dict[str, float] | None,
-    calibrated: dict[str, float],
-    clean_ms: Tensor,
-    sample_count: int,
-) -> None:
-    backbone = getattr(model, "backbone", None)
-    terminal = getattr(backbone, "terminal", None)
-    path = os.environ.get("ALPHABET_DUAL_EVAL_LOG")
-    if os.environ.get("ALPHABET_DUAL_EVAL_LOG_SKIP") == "1" or (path is None and terminal is None):
-        return
-    clean_rms = clean_ms.sqrt()
-    record = {
-        "calibrated_rms_eval": calibrated,
-        "calibration_samples": sample_count,
-        "clean_pole_rms_min": float(clean_rms.min()),
-        "clean_pole_rms_median": float(clean_rms.median()),
-        "clean_pole_rms_max": float(clean_rms.max()),
-        "frac_pole_rms_lt_eps": float((clean_rms < std.eps).float().mean()),
-        "pole_count": clean_rms.numel(),
-    }
-    if stored is not None:
-        record["stored_rms_eval"] = stored
-    for field, stage in (
-        ("input_norm_rms", terminal),
-        ("input_norm_rms_s3", getattr(backbone, "terminal_s3", None)),
-    ):
-        projection = getattr(stage, "pole_input_projection", None)
-        weight = getattr(getattr(projection, "input_norm", None), "weight", None)
-        if weight is not None:
-            record[field] = float(weight.detach().float().square().mean().sqrt())
-    for axis in ("x", "y"):
-        damping = getattr(terminal, f"damping_logits_{axis}", None)
-        if damping is not None:
-            record[f"d{axis}_logit_mean"] = float(damping.detach().float().mean())
-    with Path(path or "dual-eval.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps(record, allow_nan=False) + "\n")
 
 
 @torch.inference_mode()
@@ -272,12 +234,11 @@ def _evaluate_live_rms(
     precision: str,
     channels_last: bool,
     std: LivePolewiseComplexRMS,
-    dual_eval: bool,
 ) -> dict[str, float]:
     buffers = (std.running_mean, std.running_ms, std.ema_weight)
     saved = tuple(buffer.clone() for buffer in buffers)
     try:
-        clean_ms, sample_count = calibrate_rms_moments(
+        clean_ms, _ = calibrate_rms_moments(
             model,
             engine,
             calibration_loader,
@@ -287,29 +248,20 @@ def _evaluate_live_rms(
         )
         descriptors: list[Tensor] = []
         targets: list[Tensor] = []
-        affine_outputs: list[Tensor] = []
         for inputs, labels in data.device_batches(loader, device, channels_last=channels_last):
             data.begin_cudagraph_step(device)
             with torch.autocast(
                 device_type=device.type, dtype=torch.bfloat16, enabled=precision == "bfloat16"
             ):
-                output = engine(inputs)
-            descriptors.append(output[-1].float().clone())
-            if dual_eval:
-                affine_outputs.append(output[1].float().cpu())
+                descriptor = engine(inputs)[-1]
+            descriptors.append(descriptor.float().clone())
             targets.append(labels.cpu())
-        descriptor = torch.cat(descriptors)
-        target = torch.cat(targets)
-        classifier = model.classifier
-        stored = (
-            _score_from_descriptors(classifier, descriptor, target, torch.cat(affine_outputs))
-            if dual_eval else None
-        )
         std.running_mean.zero_()
         std.running_ms.copy_(clean_ms)
         std.ema_weight.fill_(1.0)
-        calibrated = _score_from_descriptors(classifier, descriptor, target)
-        _log_dual_evaluation(model, std, stored, calibrated, clean_ms, sample_count)
+        calibrated = _score_from_descriptors(
+            model.classifier, torch.cat(descriptors), torch.cat(targets)
+        )
         model._latest_evaluation_metrics = calibrated
         return calibrated
     finally:
@@ -325,7 +277,6 @@ def evaluate(
     device: torch.device,
     *,
     calibration_loader: DataLoader[Any],
-    dual_eval: bool = True,
     precision: str,
     channels_last: bool = False,
 ) -> dict[str, float]:
@@ -341,7 +292,6 @@ def evaluate(
             precision=precision,
             channels_last=channels_last,
             std=bn,
-            dual_eval=dual_eval,
         )
     saved_mean = bn.running_mean.clone()
     saved_var = bn.running_var.clone()
