@@ -64,7 +64,7 @@ def kernel_spec(
 
 @cache
 def _module(
-    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False
+    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False, wide=False
 ):
     from .fused_stem_ops import _compile_source
 
@@ -74,13 +74,14 @@ def _module(
     source = _source() + "\n" + definition + "\n"
     capability = torch.cuda.get_device_capability(device)
     props = torch.cuda.get_device_properties(device)
-    tiled = grouped and selected("grouped", height, width, backward)
-    if grouped and backward and not jump and shared + 12 * height * width <= props.shared_memory_per_block_optin:
+    tiled = grouped and selected("grouped", height, width, backward, device)
+    if (grouped and backward and not jump and dtype == torch.bfloat16 and promote
+            and shared + 12 * height * width <= props.shared_memory_per_block_optin):
         if tiled or height * width > 64:
             source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
             shared += 12 * height * width
-    if tiled and dtype == torch.bfloat16 and (not backward or height * width > 64):
-        source = "#define UNIFIED_STRIP_CHECKPOINT\n" + source
+    if wide or tiled:
+        source = "#define UNIFIED_WIDE_OFFSETS\n" + source
     module = _CudaModule(_compile_source(capability, source), device)
     module.load_function("unified_tile", shared)
     return module, shared
@@ -126,10 +127,8 @@ def _launch(
     threads = _threads(height, width, drive.dtype, jump, direct, backward)
     # Only the first 16 eight-lane groups perform the grouped 14-row adjoint.
     # Four warps cover all live groups and preserve the four-warp pole reduction.
-    if grouped:
-        props = torch.cuda.get_device_properties(device)
-        if backward:
-            threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
+    if grouped and backward and not jump and promote and drive.dtype == torch.bfloat16:
+        threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
     with torch.cuda.device(device):
         module, shared = _module(
             device,
@@ -143,6 +142,7 @@ def _launch(
             threads,
             norm_grad,
             grouped,
+            batch * height * width * 1024 >= 2**31,
         )
         _ensure_context(module.driver, device)
         buffers = (

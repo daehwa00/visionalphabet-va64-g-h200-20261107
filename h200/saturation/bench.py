@@ -63,13 +63,8 @@ def real_batches(workers, batch_size):
     import shutil
 
     depth = int(os.environ.get("LOADER_DEPTH", "4"))
-    # Split loader tasks so all outstanding uint8 tensors fit comfortably in tmpfs.
-    capacity = shutil.disk_usage("/dev/shm").free
-    chunk = batch_size
-    while chunk > 1 and workers * depth * chunk * 3 * 224**2 > capacity * 0.65:
-        chunk = max(i for i in range(1, chunk) if batch_size % i == 0)
     loader, _ = data.loaders(
-        DATASET, batch_size=chunk, workers=workers, prefetch_factor=depth,
+        DATASET, batch_size=batch_size, workers=workers, prefetch_factor=depth, chunk_training_batches=True,
         training_generator=torch.Generator().manual_seed(SEED), clean_loader_workers=True,
         fast_gpu_augment=True, compact_manifest=True, tensor_crop=True, gpu_randaugment=True,
         rrc_scale_min=0.20, randaugment_num_ops=2, randaugment_magnitude=3, random_erasing_prob=0.0,
@@ -80,10 +75,9 @@ def real_batches(workers, batch_size):
     one_batch = batch_size * 3 * 224 * 224
     if shm < one_batch * 2:
         raise RuntimeError(f"/dev/shm has {shm / GIB:.2f} GiB free, less than two uint8 training batches")
-    print(f"ImageNet workers={workers}, prefetch_factor={depth}, task_images={chunk}, /dev/shm free={shm / GIB:.2f} GiB", flush=True)
+    print(f"ImageNet workers={workers}, prefetch_factor={depth}, task_images={loader.batch_size}, /dev/shm free={shm / GIB:.2f} GiB", flush=True)
     decisions = np.random.default_rng(SEED)
     permutation_generator = torch.Generator(device="cuda").manual_seed(SEED + 1)
-    loader.training_batch_size = batch_size
     batches = data.device_batches(loader, torch.device("cuda", 0), channels_last=True)
     try:
         for x, target in batches:
@@ -226,8 +220,16 @@ def measure(args, emit):
             optimizer, _ = optimizer_contract(model)
             reference_graph = training_step(model, optimizer, GRAPH, first, real, False)
             try:
-                reference_graph(first)
+                graph_loss, _ = reference_graph(first)
                 torch.cuda.synchronize()
+                default_loss, default_grads = torch.load(reference_path)
+                graph_grads = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+                delta = graph_grads - default_grads
+                emit("baseline_repeat", dict(loss_delta=graph_loss.item()-default_loss,
+                    max_abs_grad_delta=delta.abs().max().item(),
+                    relative_grad_l2=(delta.norm()/default_grads.norm()).item(),
+                    exact_gradient=torch.equal(graph_grads,default_grads)))
+                del graph_grads, default_grads, delta
                 path = ROOT / f"base-profile-{os.getenv('VALIDATION_ARCH')}-{batch_size}.json"
                 prof = profile_steps(lambda: reference_graph(next(batches)), PROFILE_STEPS, path)
                 emit("baseline_profile", prof)
@@ -281,7 +283,15 @@ def measure(args, emit):
                     grad = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
                     base_loss, base_grad = external_reference
                     diff = grad - base_grad
-                    emit("kernel_parity", dict(loss_delta=warm[0][0].item()-base_loss,
+                    offset = 0
+                    mismatches = {}
+                    for name, param in model.named_parameters():
+                        length = param.numel()
+                        error = diff[offset:offset+length].abs().max().item()
+                        if error:
+                            mismatches[name] = error
+                        offset += length
+                    emit("kernel_parity", dict(parameter_max_abs=mismatches, loss_delta=warm[0][0].item()-base_loss,
                         max_abs_grad_delta=diff.abs().max().item(),
                         relative_grad_l2=(diff.norm()/base_grad.norm()).item(),
                         exact_gradient=torch.equal(grad,base_grad)))

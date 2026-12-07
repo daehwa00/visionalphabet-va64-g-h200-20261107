@@ -32,7 +32,7 @@ def compact(r):
     if r["event"] in ("profile","baseline_profile"):
         keep=["steps","wall_ms_per_step","gpu_busy_fraction","subsystems"]
         r["data"]={k:d[k] for k in keep}
-        r["data"]["kernels"]=[[k["name"][:240],k["ms_per_step"],k["calls"]] for k in d["top_kernels"][:60]]
+        r["data"]["kernels"]=[[k["name"][:240],k["ms_per_step"],k["calls"]] for i,k in enumerate(d["top_kernels"]) if i<50 or any(name in k["name"] for name in ("cayley","replay","rms_backward","reader_", "unified_tile","_pole_residual","wide_nambu","wide_coarse"))]
     if r["event"]=="real":
         samples=d.pop("smi",[])
         d["mean_smi"]=[statistics.mean(s[1][i] for s in samples) for i in range(6)] if samples else None
@@ -95,11 +95,18 @@ def schedule(result,phase,run=train,send=emit_packet):
                 alt=case(arch,2048,32,"sweep")
                 result["workers"]=32 if alt>v else 24
     else:
+        for arch in result.get("validate",[]):
+            workers=result["workers"] if arch=="pico" else 24
+            case(arch,2048,workers,"reference")
+            case(arch,2048,workers,"parity")
         for arch,b in (("pico",1024),("nano",1024),("pico",3072),("nano",3072),("pico",4096)):
             case(arch,b,result["workers"],"window")
-        for arch,w,action in result.get("retry",[]):
-            if action=="parity":case(arch,2048,w,"reference")
-            case(arch,2048,w,action)
+        for arch,w,action in result.get("retry",[]):case(arch,2048,w,action)
+
+
+def device_geometry():
+    from alphabet.scan_tuning import device_geometry as geometry
+    return geometry(0)
 
 
 def main():
@@ -113,6 +120,21 @@ def main():
         result["selection"]=choose(result["micro"]["base"],result["micro"]["trial"])
     else:
         result.update(json.loads((HERE/"wave2_selected.json").read_text()))
+        path=ROOT/"rank-four-reader.json"
+        try:
+            cmd=[sys.executable,str(HERE/"reader_wave.py"),str(path)]
+            child=subprocess.run(cmd,env=child_env(False,{}),capture_output=True,text=True,timeout=360)
+            if child.returncode:result["reader_error"]=child.stderr[-1800:]
+            if path.exists():
+                reader=json.loads(path.read_text())
+                result["reader"]=reader
+                choices=reader.get("choices",{})
+                result["selection"].update(choices)
+                if any(choices.values()):result["validate"]=["pico","nano"]
+        except Exception as exc:result["reader_error"]=str(exc)
+    if phase!="primary":
+        # The reader packet includes physical CUDA properties from this allocation.
+        result["selection"]["device"]=result.get("reader",{}).get("device") or device_geometry()
     emit_packet(result)
     schedule(result,phase)
     emit_packet(result)

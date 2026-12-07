@@ -255,30 +255,28 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     Pair* drive_amp = WideForward ? alternate + Area * 8 : nullptr;
     const int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles, mode = 4 * pole;
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
-    const long long pixels = static_cast<long long>(gridDim.x / kPoles) * Area;
+#ifdef UNIFIED_WIDE_OFFSETS
+    using Offset = long long;
+#else
+    using Offset = int;
+#endif
+    const Offset pixels = static_cast<Offset>(gridDim.x / kPoles) * Area;
     auto readout_offset = [&](int p, int dir, int channel) {
-        const long long pixel = static_cast<long long>(image) * Area + p;
+        const Offset pixel = static_cast<Offset>(image) * Area + p;
         if constexpr (Grouped) return ((channel * 64 + pole) * pixels + pixel) * 4 + dir;
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
-    const long long plane_stride = Grouped ? 128 * pixels : Modes;
+    const Offset plane_stride = Grouped ? 128 * pixels : Modes;
     const bool column_valid = group < W, row_valid = group < H;
     const int column = column_valid ? group : 0, row = row_valid ? group : 0;
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
     const Pair mx = Jump && lane % 4 == 3 ? load_pair(x, pole * Entries + 8) : Pair{};
     const Pair my = Jump && lane % 4 == 3 ? load_pair(y, pole * Entries + 8) : Pair{};
-    raw += static_cast<long long>(image) * Area * 128 + 2 * pole;
+    raw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
     for (int p = threadIdx.x; p < Area; p += Threads) {
         const T* ptr = raw + p * 128;
         float4 q = make_float4(float(ptr[0]), float(ptr[1]), float(ptr[64]), float(ptr[65]));
-#ifdef UNIFIED_STRIP_CHECKPOINT
-        if constexpr (Grouped && sizeof(T)==2) {
-            const auto lo = *reinterpret_cast<const __nv_bfloat162*>(ptr);
-            const auto hi = *reinterpret_cast<const __nv_bfloat162*>(ptr+64);
-            const float2 l = __bfloat1622float2(lo), h = __bfloat1622float2(hi);
-            q=make_float4(l.x,l.y,h.x,h.y);
-        }
-#endif
+
         float scale = rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(q.x, q.z),
                                                 diagonal<true>(q.y, q.w)), 1.f));
         sm.q[p] = make_float4(scale * q.x, scale * q.y, scale * q.z, scale * q.w);
@@ -398,11 +396,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 const Pair a = directional_pole(py, v), b = directional_pole(my, v);
                 const int dir = pauli(h, v);
                 // Keep the vertical states in registers for the grouped 14-row adjoint.
-                #ifdef UNIFIED_STRIP_CHECKPOINT
-                constexpr bool RegisterReplay = false;
-#else
                 constexpr bool RegisterReplay = Grouped && !Jump && H == 14;
-#endif
                 Pair history[RegisterReplay ? H : 1];
                 Pair state{};
                 bool reuse = KeepCheckpoint && h == 1 && vstep == 0;
@@ -486,7 +480,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
             }
             __syncthreads();
         }
-        draw += static_cast<long long>(image) * Area * 128 + 2 * pole;
+        draw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
         for (int p = threadIdx.x; p < Area; p += Threads) {
             const T* ptr = raw + p * 128;
             float scale = CacheGrouped ? grouped_scale[p] : rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),

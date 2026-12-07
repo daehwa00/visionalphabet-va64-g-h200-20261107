@@ -263,6 +263,7 @@ def loaders(
     gpu_randaugment: bool = False,
     tensor_crop: bool = False,
     clean_loader_workers: bool = False,
+    chunk_training_batches: bool = False,
 ) -> tuple[DataLoader[Any], DataLoader[Any]]:
     if tensor_crop and (not fast_gpu_augment or (randaugment_num_ops and not gpu_randaugment)):
         raise ValueError(
@@ -332,6 +333,17 @@ def loaders(
         if clean_loader_workers:
             common["multiprocessing_context"] = clean_worker_context()
         common["prefetch_factor"] = prefetch_factor
+    task_images = batch_size
+    if chunk_training_batches and active_workers:
+        if not fast_gpu_augment:
+            raise ValueError("Chunked training requires the uint8 training transform")
+        import shutil
+        crop_h, crop_w = train_transform.transforms[0].size
+        per_image = 3 * crop_h * crop_w
+        depth = prefetch_factor or 2
+        free_bytes = shutil.disk_usage("/dev/shm").free
+        limit = max(1, int(0.65 * free_bytes) // (per_image * active_workers * depth))
+        task_images = next(i for i in range(min(batch_size, limit), 0, -1) if batch_size % i == 0)
     train_loader = DataLoader(
         train_dataset,
         shuffle=True,
@@ -339,8 +351,9 @@ def loaders(
         drop_last=True,
         persistent_workers=persistent_workers,
         **train_options,
-        **common,
+        **{**common, "batch_size": task_images},
     )
+    train_loader.training_batch_size = batch_size
     train_loader.random_erasing_prob = random_erasing_prob
     train_loader.gpu_randaugment = gpu_randaugment and randaugment_num_ops > 0
     train_loader.color_jitter = color_jitter

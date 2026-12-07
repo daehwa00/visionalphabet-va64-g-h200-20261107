@@ -1,0 +1,10 @@
+{
+  "selection": {
+    "grouped/7/7/1": true
+  },
+  "workers": 32,
+  "validate": [
+    "pico",
+    "nano"
+  ]
+}
