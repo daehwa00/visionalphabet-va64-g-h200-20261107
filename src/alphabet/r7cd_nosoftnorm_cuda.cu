@@ -4,8 +4,10 @@ namespace {
 
 #if __CUDA_ARCH__ >= 900
 using ElementOffset = long long;
+#define WIDE_ELEMENT(value) static_cast<long long>(value)
 #else
 using ElementOffset = int;
+#define WIDE_ELEMENT(value) (value)
 #endif
 
 constexpr int channels = 4;
@@ -158,7 +160,7 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
     for (int d = 0; d < directions; ++d)
         anchor = add(anchor, mul(conj(weight(w, holomorphic+d, holomorphic+4+d)), z[d]));
     Complex value = add(anchor, scale(quadratic(z, w), inverse_rms(z, epsilon)));
-    auto index = ElementOffset(pixel) * (2 * modes) + p * channels + g;
+    auto index = WIDE_ELEMENT(pixel) * (2 * modes) + p * channels + g;
     y[index] = value.re;
     y[index + modes] = value.im;
 }
@@ -185,7 +187,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
             z[d] = squeeze(z[d], w, d);
         }
 
-        auto index = ElementOffset(pixel) * (2 * modes) + p * channels + g;
+        auto index = WIDE_ELEMENT(pixel) * (2 * modes) + p * channels + g;
         Complex upstream = {dy[index], dy[index + modes]};
         float inv = inverse_rms(z, epsilon);
         Complex dq = scale(upstream, inv);
@@ -259,7 +261,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
     float* out = partial + (threadIdx.x / 32 * gridDim.x + blockIdx.x) * 32 + threadIdx.x % 32;
     #pragma unroll
     for (int i = 0; i < coordinates; ++i)
-        out[ElementOffset(i) * gridDim.x * modes] = sums[i];
+        out[WIDE_ELEMENT(i) * gridDim.x * modes] = sums[i];
 }
 
 }  // namespace
@@ -292,7 +294,7 @@ extern "C" __global__ void r7cd_nosoftnorm_reduce(const float* partial, int tile
     int index = blockIdx.x * 32 + lane;
     float value = 0;
     for (int tile = warp; tile < tiles; tile += 8)
-        value += partial[(ElementOffset(blockIdx.x) * tiles + tile) * 32 + lane];
+        value += partial[(WIDE_ELEMENT(blockIdx.x) * tiles + tile) * 32 + lane];
     subtotals[warp][lane] = value;
     __syncthreads();
     if (warp == 0) {

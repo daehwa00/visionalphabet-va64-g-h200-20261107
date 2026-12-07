@@ -2,7 +2,7 @@
 import torch
 import triton
 import triton.language as tl
-from torch.library import triton_op, wrap_triton
+from torch.library import custom_op, triton_op, wrap_triton
 
 
 @triton.jit
@@ -39,3 +39,19 @@ def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: boo
         tile, num_warps=4,
     )
     return result
+
+
+@custom_op("alphabet::hopper_grouped_pole_residual", mutates_args=(), device_types="cuda")
+def hopper_grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: bool,
+                                 keep_fp32: bool = False) -> torch.Tensor:
+    # The grouped Lindblad adjoint consumes a fixed mode-major physical layout.
+    # Launch with runtime strides at the native operator boundary.
+    return grouped_pole_residual(x, weight, mode_major, keep_fp32)
+
+
+@hopper_grouped_pole_residual.register_fake
+def _fake_hopper_grouped_pole_residual(x, weight, mode_major, keep_fp32=False):
+    groups, rows, width = x.shape
+    if mode_major:
+        return x.new_empty((groups, width, rows), dtype=torch.bfloat16).transpose(1, 2)
+    return x.new_empty(x.shape, dtype=torch.float32 if keep_fp32 else torch.bfloat16)

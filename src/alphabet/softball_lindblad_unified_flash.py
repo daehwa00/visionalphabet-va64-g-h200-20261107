@@ -123,6 +123,11 @@ def _launch(
         return
     device = drive.get_device()
     threads = _threads(height, width, drive.dtype, jump, direct, backward)
+    # Only the first 16 eight-lane groups perform the grouped 14-row adjoint.
+    # Four warps cover all live groups and preserve the four-warp pole reduction.
+    if (grouped and backward and not jump and promote and drive.dtype == torch.bfloat16
+            and (height, width) == (14, 14) and torch.cuda.get_device_capability(device) == (9, 0)):
+        threads = 128
     with torch.cuda.device(device):
         module, shared = _module(
             device,

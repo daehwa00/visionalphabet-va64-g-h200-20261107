@@ -3,8 +3,10 @@
 namespace {
 #if __CUDA_ARCH__ >= 900
 using ElementOffset = long long;
+#define WIDE_ELEMENT(value) static_cast<long long>(value)
 #else
 using ElementOffset = int;
+#define WIDE_ELEMENT(value) (value)
 #endif
 
 constexpr int directions = 4, lanes = 32, tile = 16;
@@ -131,7 +133,7 @@ template<int M,class T,class R> __device__ __forceinline__ void forward(
     }
     C<R> result=(a+b)+weight(w,M,G::vacuum,G::vacuum+1)+quadratic<M>(z,w)*inv;
     if(pixel<pixels) {
-        auto i=ElementOffset(pixel)*2*M+g.output_mode;
+        auto i=WIDE_ELEMENT(pixel)*2*M+g.output_mode;
         y[i]=result.re;
         y[i+M]=result.im;
     }
@@ -152,7 +154,7 @@ template<int M,class T,class R> __device__ __forceinline__ void backward(
         int valid=min(pixel,pixels-1);
         C<R> pre[4],z[4],dz[4]={};
         load_fields(x,w,g,valid,pixels,grouped,pre,z,exchange);
-        auto index=ElementOffset(valid)*2*M+g.output_mode;
+        auto index=WIDE_ELEMENT(valid)*2*M+g.output_mode;
         C<R> up=pixel<pixels?C<R>{dy[index],dy[index+M]}:C<R>{};
         sums[G::vacuum]+=up.re;
         sums[G::vacuum+1]+=up.im;
@@ -220,7 +222,7 @@ template<int M,class T,class R> __device__ __forceinline__ void backward(
             }
         }
     }
-    R* result=partial+((ElementOffset(blockIdx.x)*G::per_cta+g.slot)*G::count)*M+g.mode;
+    R* result=partial+((WIDE_ELEMENT(blockIdx.x)*G::per_cta+g.slot)*G::count)*M+g.mode;
     #pragma unroll
     for(int i=0;i<G::count;++i) result[i*M]=sums[i];
 }
@@ -230,7 +232,7 @@ template<class R> __device__ __forceinline__ void reduce(
     int lane=threadIdx.x%32, warp=threadIdx.x/32;
     int index=blockIdx.x*32+lane;
     R value=0;
-    for(int t=warp;t<tiles;t+=4) value+=partial[ElementOffset(t)*width+index];
+    for(int t=warp;t<tiles;t+=4) value+=partial[WIDE_ELEMENT(t)*width+index];
     shared[warp][lane]=value;
     __syncthreads();
     if(warp==0) dw[index]=((value+shared[1][lane])+shared[2][lane])+shared[3][lane];
