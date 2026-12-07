@@ -1,5 +1,5 @@
 # ruff: noqa: ANN001, ANN201, ANN202, ARG001, E501, FBT001, FBT002, RUF059, S603, S607, SLF001
-"""Split-plane complex BF16 handoffs for the Hopper scan preset."""
+"""Split-plane complex BF16 handoffs for the split scan preset."""
 import ctypes as ct
 import os
 import re
@@ -480,7 +480,7 @@ def pipeline(pole, r, i, aux, path, coarse, grad):
     return [out, *v[:4], *v[5:], *h]
 
 
-def _is_hopper(real):
+def _supports_split_device(real):
     return real.is_cuda and torch.cuda.get_device_capability(real.device) == (9, 0)
 
 
@@ -493,7 +493,7 @@ def enabled(real, path, epilogue, kind, swiglu):
         and epilogue in ("full16", "coarse_path") and kind == 0 and not swiglu
         and len(path) == 4 and path[0].shape == (real.shape[-1], 8, 8)
         and scans.general_scans_enabled(forward=True)
-        and _is_hopper(real)
+        and _supports_split_device(real)
     )
 
 

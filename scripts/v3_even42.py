@@ -8,7 +8,7 @@ from torch import nn
 import alphabet_model_builder as builder
 from alphabet.memory_backbone import MemoryReadProjection
 from alphabet.nambu_readout import EarlyBogoliubovNambuReadout, LateBogoliubovNambuReadout
-from alphabet.nosoftnorm import NoSoftNormReadout
+from alphabet.nosoftnorm import NoSoftNormReadout, UnitaryChannelReadout
 from alphabet.product_scan_pipeline import product_scan_anchored_packed
 from alphabet.same_resolution_depth import ComplexLinear, SameResolutionPoleScanBlock, semi_orthogonal_complex_linear_
 from alphabet.softball_lindblad_unified import install_unified_lindblad_
@@ -48,13 +48,26 @@ def _early_forward(block, source):
     return block.post_fusion.forward_residual_packed(source, memory)
 
 
-def build_v3_even42(classes=1000, *, full_nambu=False, experimental_fusion=False, pole_output="bf16", depth=(2,2,5,3), post_ratio=1.75):
-    """Enable the experimental 4090 kernels explicitly for the measured B128/B512 shapes."""
+def build_v3_even42(
+    classes=1000, *, unitary_channel=None, channels=(64, 72, 80, 128), early_poles=(32, 64),
+    post_ratio=1.75,
+    full_nambu=False, experimental_fusion=False, pole_output="bf16",
+):
+    """Build the unitary-channel Even42 model with independent Early anchors.
+
+    Pico uses a post-hidden ratio of 1.75. Nano uses 4.625 with the same
+    channel and pole dimensions. Set unitary_channel=False for the legacy
+    unconstrained channel parameterization.
+    """
+    if unitary_channel is None:
+        unitary_channel = not full_nambu
+    if unitary_channel and full_nambu:
+        raise ValueError("Choose either the full Nambu late readout or the unitary channel readout")
     if pole_output not in ("bf16", "fp32"):
         raise ValueError("pole_output must be bf16 or fp32")
     model = builder.build_dw_terminal_rmsnorm(
-        builder.model_config(output_dim=classes), channels=(64,72,80,128), poles=(32,64,64,64),
-        depth=depth, post_hidden_ratio=post_ratio, factorized_reader=True,
+        builder.model_config(output_dim=classes), channels=channels, poles=(*early_poles, 64, 64),
+        depth=(2,2,5,3), post_hidden_ratio=post_ratio, factorized_reader=True,
         non_redundant_four_directions=True,
     )
     b = model.backbone
@@ -77,6 +90,8 @@ def build_v3_even42(classes=1000, *, full_nambu=False, experimental_fusion=False
     model.delta_re = nn.Parameter(torch.zeros(modes,modes))
     model.delta_im = nn.Parameter(torch.zeros_like(model.delta_re))
     readout = LateBogoliubovNambuReadout if full_nambu else NoSoftNormReadout
+    if unitary_channel:
+        readout = UnitaryChannelReadout
     install_unified_lindblad_(model,block_type=_LindbladBlock, order="pre_adjoint",
         adjoint_precision="bf16",observable_type=partial(readout,direction_rng=torch.Generator().manual_seed(501)))
     install_terminal_coherent_g_fast_(model)
@@ -93,10 +108,15 @@ def build_v3_even42(classes=1000, *, full_nambu=False, experimental_fusion=False
         else:
             block.path_collapse = EarlyBogoliubovNambuReadout(block.pole_modes,generator)
             block._forward_packed = MethodType(_early_forward,block)
-    if experimental_fusion:
+    if experimental_fusion or unitary_channel:
         for layer in model.modules():
             if isinstance(layer, EarlyBogoliubovNambuReadout):
                 layer.fuse_scan = True
             if isinstance(layer, NoSoftNormReadout):
                 layer.experimental_pole_output = pole_output
+    if unitary_channel:
+        from alphabet.training_compiler import Even42StemMap
+
+        params = model.backbone.analysis.parametrizations.weight
+        params[0] = Even42StemMap(params[0].base)
     return model

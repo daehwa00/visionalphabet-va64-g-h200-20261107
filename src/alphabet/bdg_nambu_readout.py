@@ -224,10 +224,6 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
 
         source = paths.reshape(4, -1, 64)
         rounded = weight.bfloat16()
-        from .early_nambu_scan import device_limits
-        ctx.inline_pole_mix = device_limits(paths.device)[0] >= 9
-        if ctx.inline_pole_mix:
-            from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         ctx.save_for_backward(source, rounded)
         ctx.tile = tile or source.shape[1]
         ctx.path_shape = paths.shape
@@ -237,8 +233,6 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
     def backward(ctx, grad):
         from .grouped_pole_gemm import grouped_pole_residual
 
-        if ctx.inline_pole_mix:
-            from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         source, weight = ctx.saved_tensors
         dy = grad.reshape_as(source)
         block = ctx.tile
@@ -436,8 +430,8 @@ class BdGNambuReadout(UnifiedObservable):
             output = getattr(self, "experimental_pole_output", None)
             if (output is not None and paths.is_cuda and paths.dtype == torch.bfloat16
                     and self.adjoint_precision == "bf16"):
-                from .early_nambu_scan import device_limits
-                enabled = device_limits(paths.device)[0] >= 8
+                from .early_nambu_scan import supports_bf16_tiles
+                enabled = supports_bf16_tiles(paths.device)
             else:
                 enabled = False
             if enabled:

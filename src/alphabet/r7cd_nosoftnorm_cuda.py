@@ -57,6 +57,21 @@ def _fake_readout(source, weights, epsilon, grouped):
     return source.new_empty((*spatial_batch, 2 * _MODES), dtype=torch.float32)
 
 
+@custom_op("alphabet::r7cd_nosoftnorm_bf16_output", mutates_args=(), device_types="cuda")
+def readout_bf16(source: Tensor, weights: Tensor, epsilon: float, grouped: bool) -> Tensor:
+    out = _fake_bf16(source, weights, epsilon, grouped)
+    pixels = out.numel() // (2 * _MODES)
+    _launch("r7cd_nosoftnorm_forward_bf16_native", source, pixels, _MODES,
+            (source, weights, pixels, grouped, epsilon, out))
+    return out
+
+
+@readout_bf16.register_fake
+def _fake_bf16(source, weights, epsilon, grouped):
+    spatial_batch = source.shape[1:-2] if grouped else source.shape[:-2]
+    return source.new_empty((*spatial_batch, 2 * _MODES))
+
+
 @custom_op("alphabet::r7cd_nosoftnorm_backward", mutates_args=(), device_types="cuda")
 def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float,
               grouped: bool) -> tuple[Tensor, Tensor]:
@@ -64,7 +79,8 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float,
     pixels = dy.numel() // (2 * _MODES)
     tiles = (pixels + _TILE_PIXELS - 1) // _TILE_PIXELS
     partials = weights.new_empty((tiles, weights.numel()))
-    _launch(f"r7cd_nosoftnorm_backward_{_TYPES[source.dtype]}", source, tiles, _MODES,
+    suffix = "bf16_native" if dy.dtype == torch.bfloat16 else _TYPES[source.dtype]
+    _launch(f"r7cd_nosoftnorm_backward_{suffix}", source, tiles, _MODES,
             (source, weights, dy.contiguous(), pixels, grouped, epsilon, dx, partials))
     _launch("r7cd_nosoftnorm_reduce", source, weights.numel() // 32, 256,
             (partials, tiles, weights.numel(), dw))
@@ -87,11 +103,12 @@ def _differentiate(ctx, dy):
 
 
 readout.register_autograd(_differentiate, setup_context=_save)
+readout_bf16.register_autograd(_differentiate, setup_context=_save)
 
 
 def supports(source: Tensor, parameters: tuple[Tensor, ...]) -> bool:
     return (
         source.is_cuda and source.is_contiguous() and source.dtype in _TYPES
-        and 0 < source.numel() < 2**31
+        and 0 < source.numel() // (8 * _MODES) < 2**31
         and all(p.dtype == torch.float32 and p.device == source.device for p in parameters)
     )

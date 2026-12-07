@@ -29,6 +29,7 @@ from .cuda_nvrtc import (
     _load_cuda_driver,
     _nvrtc,
 )
+from .gpu_preset_names import SPECIALIZED_HORIZONTAL_SCAN
 from .product_scan_reference import (
     _causal_weights,
     bidirectional_product_scan_reference,
@@ -1598,7 +1599,7 @@ extern "C" __global__ __launch_bounds__({key.warps * 32}) void {_kernel_name(key
         factor = key.horizontal_unroll or (8 if key.horizontal_unroll8 else 0)
         unroll = f", {factor}" if factor else ""
         if key.horizontal_cached_backward and factor:
-            # Ampere/Ada spill on some unrolled strided layouts.
+            # Some unrolled strided layouts spill registers.
             transposed_scalar = (
                 (key.real_transposed and not key.real_interleaved)
                 or (key.imag_transposed and not key.imag_interleaved)
@@ -2308,7 +2309,7 @@ def _effective_kernel(key: Kernel, capability: tuple[int, int]) -> Kernel:
         (key.horizontal_unroll8 or key.horizontal_unroll) and capability >= (8, 9)
         and key.warps == 1 and (key.real_interleaved or key.imag_interleaved)
     ):
-        # One-warp interleaved unrolling can change pole-gradient rounding on Ada and Hopper.
+        # One-warp interleaved unrolling can change pole-gradient rounding across devices.
         return replace(key, horizontal_unroll8=False, horizontal_unroll=0)
     return key
 
@@ -3003,7 +3004,7 @@ FP32_PATH_MODES = ("off", "fp32")
 GRAD_STORE_MODES = ("off", "full_coverage_ro")
 VERTICAL_FORWARD_MODES = ("off", "batch4_2warp")
 VERTICAL_SHAPE_POLICY_MODES = ("off", "shape_specialized")
-HORIZONTAL_SCAN_MODES = ("off", "optimized_backward", "hopper_specialized")
+HORIZONTAL_SCAN_MODES = ("off", "optimized_backward", SPECIALIZED_HORIZONTAL_SCAN)
 
 
 def _scan_mode(env: str, allowed: tuple[str, ...]) -> str:
@@ -3896,7 +3897,7 @@ def _hscan(
     launch = inference_plan or _plan_launch(
         real, shape, backward=backward, vertical=False, coarse=False, hidden=0, precise=False,
         compact=compact,
-        aligned=(os.getenv("ALPHABET_HORIZONTAL_SCAN_MODE", "off") != "hopper_specialized"
+        aligned=(os.getenv("ALPHABET_HORIZONTAL_SCAN_MODE", "off") != SPECIALIZED_HORIZONTAL_SCAN
                  or _vec2_aligned(real_input, imag_input, states, adjoints)),
         **layout,
     )
@@ -4180,8 +4181,8 @@ def _plan_projection(
     fields = 11 * hidden + 2
     weights_bytes = (fields - 2 * base.backward) * _WARP_SIZE * 4
     cached = weights_bytes <= min(24 * 1024, limit)
-    # Register accumulation measured faster than the shared accumulator on
-    # both Ada and Hopper, even when sharing raised the active warp count.
+    # Register accumulation measured faster even when a shared accumulator
+    # allowed more active warps.
     best = None
     for warps in ((2, 4, 8) if base.backward else (4, 8)):
         smem = max(

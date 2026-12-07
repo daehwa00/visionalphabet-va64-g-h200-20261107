@@ -10,7 +10,6 @@ import torch
 from torch import Tensor
 from torch.library import custom_op
 
-from .scan_tuning import selected
 from .cuda_nvrtc import _CudaModule, _ensure_context
 from .softball_ref3x3_flash import _TYPES
 
@@ -35,10 +34,11 @@ def kernel_spec(
         threads = _threads(height, width, dtype, jump, direct, backward)
     item = 4 if dtype == torch.float32 else 2
     paths = 32 * area * item if direct else item
-    size = (16 * area + 64 * area + paths + 15) // 16 * 16
-    size += 16 * area + 64 * area + ((height - 1) // 2) * width * 64 if backward else 16 + 8 + 8
+    horizontal = max(1024, 64 * area) if backward else 64 * area
+    size = (16 * area + horizontal + paths + 15) // 16 * 16
+    size += 16 * area + 64 * area + max(8, ((height - 1) // 2) * width * 64) if backward else 16 + 8 + 8
     size = (size + 15) // 16 * 16
-    if (height, width, threads) == (14, 14, 512) and direct and not backward:
+    if threads == 512 and direct and not backward:
         size += 72 * area
 
     def flag(value: bool) -> str:
@@ -64,7 +64,7 @@ def kernel_spec(
 
 @cache
 def _module(
-    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False, wide=False
+    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False
 ):
     from .fused_stem_ops import _compile_source
 
@@ -73,23 +73,14 @@ def _module(
     )
     source = _source() + "\n" + definition + "\n"
     capability = torch.cuda.get_device_capability(device)
-    props = torch.cuda.get_device_properties(device)
-    tiled = grouped and selected("grouped", height, width, backward, device)
-    if (grouped and backward and not jump and dtype == torch.bfloat16 and promote
-            and shared + 12 * height * width <= props.shared_memory_per_block_optin):
-        if tiled or height * width > 64:
-            source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
-            shared += 12 * height * width
-    packed_bytes = 32 * height * width * (4 if dtype == torch.float32 else 2)
-    vector = grouped and selected("grouped_vector", height, width, backward, device)
-    if (grouped and (vector or selected("grouped_transfer", height, width, backward, device))
-            and shared + packed_bytes <= props.shared_memory_per_block_optin):
-        source = "#define UNIFIED_TRANSPOSE_TRANSFER\n" + source
-        if vector:
-            source = "#define UNIFIED_VECTOR_TRANSFER\n" + source
-        shared += packed_bytes
-    if wide or tiled:
-        source = "#define UNIFIED_WIDE_OFFSETS\n" + source
+    if (
+        capability >= (8, 0)
+        and shared + 12 * height * width + 256 <= torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+        and dtype == torch.bfloat16 and grouped and backward and promote
+        and not jump
+    ):
+        source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
+        shared += 12 * height * width
     module = _CudaModule(_compile_source(capability, source), device)
     module.load_function("unified_tile", shared)
     return module, shared
@@ -113,12 +104,11 @@ def _launch(
 ):
     batch, height, width, channels = drive.shape
     if (
-        height not in (7, 14)
-        or width not in (7, 14)
+        not (0 < height <= 16 and 0 < width <= 16)
         or channels != 128
         or drive.dtype not in _TYPES
     ):
-        raise ValueError("Expected a 7 or 14 pixel tile and 128 Cartesian drive channels")
+        raise ValueError("Expected at most sixteen rows and columns and 128 Cartesian drive channels")
     if any(
         tuple(p.shape) != (32, 9, 2) or p.dtype != torch.float32 or p.device != drive.device
         for p in (x, y)
@@ -132,11 +122,10 @@ def _launch(
     if batch == 0:
         return
     device = drive.get_device()
-    threads = _threads(height, width, drive.dtype, jump, direct, backward)
-    # Only the first 16 eight-lane groups perform the grouped 14-row adjoint.
-    # Four warps cover all live groups and preserve the four-warp pole reduction.
-    if grouped and backward and not jump and promote and drive.dtype == torch.bfloat16:
-        threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
+    if grouped:
+        threads = 128 if backward or 8 * max(height, width) <= 64 else 256
+    else:
+        threads = _threads(height, width, drive.dtype, jump, direct, backward)
     with torch.cuda.device(device):
         module, shared = _module(
             device,
@@ -150,7 +139,6 @@ def _launch(
             threads,
             norm_grad,
             grouped,
-            batch * height * width * 1024 >= 2**31,
         )
         _ensure_context(module.driver, device)
         buffers = (
@@ -175,9 +163,10 @@ _NONE4 = (*_NONE3, None)
 
 
 def _threads(height, width, dtype, jump, direct, backward):
-    if (height, width) != (14, 14):
+    area = height * width
+    if area <= 128:
         return 128
-    if dtype == torch.bfloat16 and direct and (not jump or backward):
+    if dtype == torch.bfloat16 and direct and not jump:
         return 512
     return 256
 

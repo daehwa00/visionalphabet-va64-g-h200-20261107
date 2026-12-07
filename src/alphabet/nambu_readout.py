@@ -65,7 +65,7 @@ def apply(layer, source, grouped=False):
         vacuum = layer.vacuum_re, layer.vacuum_im
         squeeze = coefficients(layer.bogoliubov_re, layer.bogoliubov_im)
         eps = layer.channel_rms_epsilon
-        channel = (layer.channel_delta_re, layer.channel_delta_im) if modes == 128 else ()
+        channel = (layer.channel_delta_re, layer.channel_delta_im) if hasattr(layer, "channel_delta_re") else ()
         if (source.is_cuda and source.is_contiguous() and source.dtype in nambu_cuda.TYPES
                 and vacuum[0].dtype == torch.float32 and modes in (32, 64, 128)
                 and 0 < source.numel() < 2**31):
@@ -130,9 +130,6 @@ class EarlyBogoliubovNambuReadout(nn.Module):
             fields, _ = product_scan_anchored_packed(px, py, drive, **options)
             return self(fields).to(drive.dtype).chunk(2, -1)
 
-        from .early_nambu_scan import device_limits
-        if device_limits(drive.device)[0] >= 9:
-            from .early_nambu_scan import hopper_scan as scan
         ar, ai, ore, oim = self.observable_parameters()
         # Coarse memory groups quadrants in a different order from full-grid scan fields.
         indices = [0, 2, 1, 3] if coarse else [0, 1, 2, 3]
@@ -142,8 +139,10 @@ class EarlyBogoliubovNambuReadout(nn.Module):
                            c[indices], sr[indices], si[indices]))
         weights = [ar[indices], ai[indices], ore[:, indices][:, :, indices],
                    oim[:, indices][:, :, indices], extra]
+        # The two trained linear anchors act on the original directional fields.
+        # The quadratic observable alone uses the squeezed fields.
         out, _ = scan([*px, *py, drive], weights, gain_kind(gain_normalization),
-                      self.channel_rms_epsilon, coarse, True, memory_policy == "retain")
+                      self.channel_rms_epsilon, coarse, True, memory_policy == "retain", False)
         return (out if coarse else out.to(drive.dtype)).chunk(2, -1)
 
     def forward(self, source):

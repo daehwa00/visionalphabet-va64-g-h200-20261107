@@ -70,11 +70,11 @@ struct Tile {
     static constexpr int Area = H * W;
     static constexpr int Saved = (H - 1) / 2;
     float4 q[Area];
-    Pair h[Area * 8];
+    Pair h[Backward && Area < 16 ? 128 : Area * 8];
     T paths[Direct ? 32 * Area : 1];
     float4 dq[Backward ? Area : 1];
     Pair dh[Backward ? Area * 8 : 1];
-    Pair checkpoint[Backward ? Saved * W * 8 : 1];
+    Pair checkpoint[Backward && Saved ? Saved * W * 8 : 1];
 };
 
 template <int Area, typename T>
@@ -147,7 +147,7 @@ __device__ void observable_backward(T* paths, Weights weights, int mode_base,
                                     Pair* staged, Pair* weight_partial, const Grad* dy,
                                     const float* quad, int base_pixel, int pixels) {
     constexpr bool fused = kNormalizedGrad<Grad>;
-    if constexpr (Area == 196 || fused) {
+    if constexpr (Area >= 128 || fused) {
         for (int i = threadIdx.x; i < Area * 4; i += Threads) {
             int p = i % Area, m = mode_base + i / Area;
             if constexpr (fused) {
@@ -168,7 +168,7 @@ __device__ void observable_backward(T* paths, Weights weights, int mode_base,
         __syncthreads();
     }
     auto upstream = [&](int p, int mode, int component) {
-        if constexpr (Area == 196 || fused) return staged[(mode + 4 * component) * Area + p];
+        if constexpr (Area >= 128 || fused) return staged[(mode + 4 * component) * Area + p];
         return pixel_value(component ? dquadratic : dlinear, p, mode_base + mode);
     };
     constexpr int warps_per_mode = Threads / 128;
@@ -239,8 +239,9 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     float* linear, float* quadratic, const T* dreadout, const float* dlinear,
     const float* dquadratic, T* draw, float* da, float* dw) {
     constexpr int Area = H * W, Saved = (H - 1) / 2;
-    constexpr bool KeepCheckpoint = H == 14 && W == 14 && Direct && Backward;
-    constexpr bool WideForward = H == 14 && W == 14 && Direct && !Backward && Threads == 512;
+    constexpr bool KeepCheckpoint = Direct && Backward && Threads >= 256 && Saved > 0
+        && 2 * Area >= 80 * (Threads / 128);
+    constexpr bool WideForward = Direct && !Backward && Threads == 512;
     constexpr bool CacheDrive = (KeepCheckpoint || WideForward) && !Jump;
     constexpr bool ParallelReplay = WideForward || (KeepCheckpoint && Threads == 512);
 #ifdef UNIFIED_CACHE_GROUPED_INPUTS
@@ -255,76 +256,22 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     Pair* drive_amp = WideForward ? alternate + Area * 8 : nullptr;
     const int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles, mode = 4 * pole;
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
-#ifdef UNIFIED_WIDE_OFFSETS
-    using Offset = long long;
-#else
-    using Offset = int;
-#endif
-    const Offset pixels = static_cast<Offset>(gridDim.x / kPoles) * Area;
+    const long long pixels = static_cast<long long>(gridDim.x / kPoles) * Area;
     auto readout_offset = [&](int p, int dir, int channel) {
-        const Offset pixel = static_cast<Offset>(image) * Area + p;
+        const long long pixel = static_cast<long long>(image) * Area + p;
         if constexpr (Grouped) return ((channel * 64 + pole) * pixels + pixel) * 4 + dir;
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
-    const Offset plane_stride = Grouped ? 128 * pixels : Modes;
-#ifdef UNIFIED_TRANSPOSE_TRANSFER
-    constexpr bool transpose = Grouped && !Direct;
-#else
-    constexpr bool transpose = false;
-#endif
-    // Stage component-major groups so adjacent lanes transfer adjacent directions and pixels.
-    T* transfer = reinterpret_cast<T*>(reinterpret_cast<char*>(&sm + 1)
-                                      + (CacheGrouped ? 12 * Area : 0));
-    auto transfer_index = [&](int p, int dir, int k) { return (k * Area + p) * 4 + dir; };
-    auto move_group = [&]() {
-        if constexpr (transpose) {
-#ifdef UNIFIED_VECTOR_TRANSFER
-            // Keep each 16-byte transaction within one image and component plane.
-            constexpr int bytes = Area * 4 * sizeof(T);
-            if constexpr (bytes % 16 == 0 && (!CacheGrouped || 12 * Area % 16 == 0)) {
-                constexpr int count = bytes / 16;
-                for (int v = threadIdx.x; v < 8 * count; v += Threads) {
-                    const int k = v / count;
-                    const Offset base = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride;
-                    int4* local = reinterpret_cast<int4*>(transfer) + v;
-                    if constexpr (Backward) {
-                        const int4* src = reinterpret_cast<const int4*>(dreadout + base) + v % count;
-#if __CUDA_ARCH__ >= 800
-                        unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(local));
-                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src));
-#else
-                        *local = *src;
-#endif
-                    } else {
-                        int4* dst = reinterpret_cast<int4*>(readout + base) + v % count;
-                        *dst = *local;
-                    }
-                }
-#if __CUDA_ARCH__ >= 800
-                if constexpr (Backward) asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-#endif
-                return;
-            }
-#endif
-            for (int i = threadIdx.x; i < 8 * Area * 4; i += Threads) {
-                int k = i / (4 * Area);
-                auto pos = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride + i % (4 * Area);
-                if constexpr (Backward) transfer[i] = dreadout[pos];
-                else readout[pos] = transfer[i];
-            }
-        }
-    };
-    if constexpr (transpose && Backward) move_group();
+    const long long plane_stride = Grouped ? 128 * pixels : Modes;
     const bool column_valid = group < W, row_valid = group < H;
     const int column = column_valid ? group : 0, row = row_valid ? group : 0;
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
     const Pair mx = Jump && lane % 4 == 3 ? load_pair(x, pole * Entries + 8) : Pair{};
     const Pair my = Jump && lane % 4 == 3 ? load_pair(y, pole * Entries + 8) : Pair{};
-    raw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
+    raw += static_cast<long long>(image) * Area * 128 + 2 * pole;
     for (int p = threadIdx.x; p < Area; p += Threads) {
         const T* ptr = raw + p * 128;
         float4 q = make_float4(float(ptr[0]), float(ptr[1]), float(ptr[64]), float(ptr[65]));
-
         float scale = rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(q.x, q.z),
                                                 diagonal<true>(q.y, q.w)), 1.f));
         sm.q[p] = make_float4(scale * q.x, scale * q.y, scale * q.z, scale * q.w);
@@ -345,7 +292,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
             sm.dq[p] = make_float4(0, 0, 0, 0);
         }
     }
-    auto slot = [&](int r, int c) { return (r * W + (W == 14 ? c ^ (r & 1) : c)) * 8 + lane; };
+    auto slot = [&](int r, int c) { return (r * W + (W % 4 == 2 ? c ^ (r & 1) : c)) * 8 + lane; };
     auto horizontal_line = [&](int h, int line, Pair* target, bool cached) {
         if (line < H) {
             Pair a = directional_pole(px, h), b = directional_pole(mx, h), state{};
@@ -385,11 +332,6 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         if constexpr (Direct) {
                             save_path<Area>(sm.paths, value, p, g, dir);
                         } else {
-                            if constexpr (transpose) {
-                                transfer[transfer_index(p, dir, g)] = convert<T>(value.r);
-                                transfer[transfer_index(p, dir, g+4)] = convert<T>(value.i);
-                                continue;
-                            }
                             auto offset = readout_offset(p, dir, g);
                             readout[offset] = convert<T>(value.r);
                             readout[offset + plane_stride] = convert<T>(value.i);
@@ -417,7 +359,6 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 __syncthreads();
             }
         }
-        if constexpr (transpose && !Backward) move_group();
         if constexpr (Direct) {
             const int base = image * Area * 256;
             if constexpr (Backward) {
@@ -449,8 +390,11 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 int v = KeepCheckpoint ? 1 - vstep : vstep;
                 const Pair a = directional_pole(py, v), b = directional_pole(my, v);
                 const int dir = pauli(h, v);
-                // Keep the vertical states in registers for the grouped 14-row adjoint.
-                constexpr bool RegisterReplay = Grouped && !Jump && H == 14;
+                // Cache one history pair per row when the tile spans multiple CTA
+                // passes. Keep the history and its two live pairs inside 32
+                // registers; larger tiles replay the shared checkpoints.
+                constexpr bool RegisterReplay = Grouped && !Jump && Threads <= 128
+                    && Area > Threads && 2 * H + 4 <= 32;
                 Pair history[RegisterReplay ? H : 1];
                 Pair state{};
                 bool reuse = KeepCheckpoint && h == 1 && vstep == 0;
@@ -473,10 +417,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         int k = lane == 4 ? 3 : lane;
                         Pair incoming;
                         if constexpr (Direct) incoming = path_value<Area>(sm.paths, p, k, dir);
-                        else if constexpr (transpose) {
-                            incoming = {float(transfer[transfer_index(p,dir,k)]),
-                                        float(transfer[transfer_index(p,dir,k+4)])};
-                        } else {
+                        else {
                             auto i = readout_offset(p, dir, k);
                             incoming = {float(dreadout[i]), float(dreadout[i + plane_stride])};
                         }
@@ -537,7 +478,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
             }
             __syncthreads();
         }
-        draw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
+        draw += static_cast<long long>(image) * Area * 128 + 2 * pole;
         for (int p = threadIdx.x; p < Area; p += Threads) {
             const T* ptr = raw + p * 128;
             float scale = CacheGrouped ? grouped_scale[p] : rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),
@@ -688,8 +629,9 @@ extern "C" __global__ __launch_bounds__(R) void NAME(                           
         tile, raw, x, y, {ar, ai, re, im}, out, l, q, dout, dl, dq, draw, da, dw);    \
 }
 
+// Give the non-grouped adjoint room to use registers before spilling.
 #define UNIFIED_KERNEL_THREADS(H, W, R, T, J, D, B, P, NAME)                         \
-extern "C" __global__ __launch_bounds__(R) void NAME(                               \
+extern "C" __global__ __launch_bounds__(R, 1) void NAME(                               \
     const T* raw, const float* x, const float* y, const float* ar, const float* ai,   \
     const float* re, const float* im, T* out, float* l, float* q, const T* dout,      \
     const float* dl, const float* dq, T* draw, float* da, float* dw) {               \

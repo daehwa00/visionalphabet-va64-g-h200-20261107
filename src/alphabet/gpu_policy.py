@@ -5,6 +5,10 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+from .gpu_preset_names import (
+    RESIDENT_FP8_ARM, SPECIALIZED_HORIZONTAL_SCAN, SPLIT_BF16_ARM, SPLIT_FP8_ARM,
+)
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, MutableMapping
 
@@ -24,7 +28,7 @@ REFERENCE_ENV = {
 }
 COMPILED_ENV = {
     **REFERENCE_ENV,
-    "ALPHABET_HORIZONTAL_SCAN_MODE": "hopper_specialized",
+    "ALPHABET_HORIZONTAL_SCAN_MODE": SPECIALIZED_HORIZONTAL_SCAN,
     "ALPHABET_STEM_STAGE0_MODE": "triton_m64_4warp",
     "ALPHABET_READER_MODE": "dense_nhwc",
     "ALPHABET_CUDNN_BENCHMARK": "1",
@@ -101,16 +105,16 @@ def benchmark_arm_env(name: str) -> dict[str, str]:
         return recommended_gpu_env(device_capability())
     if arm == "reference":
         return REFERENCE_ENV.copy()
-    if arm == "hopper_fp8_resident":
+    if arm == RESIDENT_FP8_ARM:
         return recommended_gpu_env((9, 0), allow_fp8=True)
-    if arm == "hopper_fp8_split":
+    if arm == SPLIT_FP8_ARM:
         return {
             **COMPILED_ENV,
             "ALPHABET_SCAN_SPLIT_BF16": "1",
             "ALPHABET_SCAN_SPLIT_FP8": "1",
             "ALPHABET_SCAN_RESIDENT_BACKWARD_WEIGHTS": "0",
         }
-    if arm == "hopper_bf16_split":
+    if arm == SPLIT_BF16_ARM:
         return {**COMPILED_ENV, "ALPHABET_SCAN_SPLIT_BF16": "1"}
     if arm == "bf16_compiled":
         return COMPILED_ENV.copy()

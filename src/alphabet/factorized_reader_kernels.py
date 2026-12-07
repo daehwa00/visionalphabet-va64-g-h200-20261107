@@ -14,7 +14,6 @@ import torch
 from torch import Tensor
 from torch.nn import functional
 
-from .scan_tuning import selected
 from .cuda_nvrtc import _check_cu, _check_nvrtc, _CudaModule, _ensure_context, _include_dirs, _nvrtc
 
 _CUDA_TYPES = {torch.float32: "float", torch.float16: "__half", torch.bfloat16: "__nv_bfloat16"}
@@ -1527,11 +1526,7 @@ def _regslide_candidate(
     projected: Tensor, real: Tensor, grad: Tensor | None, *, strict: bool, op: str,
 ) -> tuple[_VectorLaunch, _CudaModule] | None:
     mode = _reader_mode()
-    height, width = projected.shape[1:3]
-    modes, rank = real.shape[:2]
-    kind = f"reader_{op}/m{modes}r{rank}/{projected.dtype}"
-    use_measured = selected(kind, height, width, op != "forward", projected.device)
-    vec = 2 if use_measured else _REGSLIDE_VECTORS.get(mode, {}).get(op)
+    vec = _REGSLIDE_VECTORS.get(mode, {}).get(op)
     if vec is None or not _reader_auto(projected, real, grad, strict=strict, force_search=True):
         return None
     modes, rank, _, _ = real.shape

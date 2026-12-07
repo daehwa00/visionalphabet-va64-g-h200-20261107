@@ -4,7 +4,7 @@ import torch
 from alphabet.bdg_nambu_readout import _normal, _pack, _sum_direction_terms, bogoliubov_coefficients
 from torch import nn
 from .bdg_nambu_readout import BdGNambuReadout
-from .r7cd_nosoftnorm_cuda import readout, supports
+from .r7cd_nosoftnorm_cuda import readout, readout_bf16, supports
 
 
 def frobenius(real, imag):
@@ -63,38 +63,48 @@ class NoSoftNormReadout(DirectionMagnitudeReadout):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.norm_mode = "rms"
-        del self.channel_delta_re, self.channel_delta_im
-        self.channel_cayley_raw = nn.Parameter(torch.zeros(32,16,dtype=torch.float32))
-        index = torch.zeros((2,4,4),dtype=torch.long)
-        sign = torch.ones_like(index,dtype=torch.int8)
-        sign[0].fill_diagonal_(0)
-        index[1].diagonal().copy_(torch.arange(4))
-        for k,(i,j) in enumerate(((0,1),(0,2),(0,3),(1,2),(1,3),(2,3))):
-            index[0,i,j] = index[0,j,i] = 4+k
-            index[1,i,j] = index[1,j,i] = 10+k
-            sign[0,j,i] = -1
-        self.register_buffer("_channel_lie_index",index,persistent=False)
-        self.register_buffer("_channel_lie_sign",sign,persistent=False)
-        self.register_buffer("_channel_eye",torch.eye(8,dtype=torch.bool),persistent=False)
 
-    def cayley_residual(self, raw):
-        if raw.dtype != torch.float64:
-            raw = raw.float()
-        if raw.is_cuda and raw.dtype == torch.float32:
-            from .channel_cayley import residual
-            return residual(raw)
-        re,im = (raw[:,self._channel_lie_index] * self._channel_lie_sign).unbind(1)
-        lie = torch.cat((torch.cat((re,-im),-1),torch.cat((im,re),-1)),-2)
-        residual = torch.linalg.solve_ex(self._channel_eye + lie,-2.0 * lie).result
-        return residual[:,:4,:4], residual[:,4:,:4]
+    def channel_weights(self):
+        return self.channel_delta_re, self.channel_delta_im
 
     def from_pole_mixed(self, states, *, grouped=False):
         with torch.autocast(states.device.type, enabled=False):
-            channel = self.cayley_residual(self.channel_cayley_raw)
+            channel = self.channel_weights()
             observable = self.observable_parameters()
             squeeze = bogoliubov_coefficients(self.bogoliubov_re, self.bogoliubov_im,
                                               self.bogoliubov_beta_max)
             epsilon = self.channel_rms_epsilon
             if self.backend == "cuda" and supports(states, (*channel, *observable, *squeeze)):
-                return readout(states, _pack(channel, observable, (), squeeze, False), epsilon, grouped)
+                native = (grouped and isinstance(self, UnitaryChannelReadout)
+                          and states.dtype == torch.bfloat16
+                          and getattr(self, "experimental_pole_output", None) == "bf16")
+                op = readout_bf16 if native else readout
+                return op(states, _pack(channel, observable, (), squeeze, False), epsilon, grouped)
             return reference(states, channel, observable, squeeze, epsilon, grouped)
+
+class UnitaryChannelReadout(NoSoftNormReadout):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        del self.channel_delta_re, self.channel_delta_im
+        self.channel_cayley_raw = nn.Parameter(torch.zeros(32, 16))
+        row, col = torch.triu_indices(4, 4, offset=1)
+        basis = torch.zeros(16, 4, 4, 2)
+        idx = torch.arange(6)
+        basis[4 + idx, row, col, 0] = 1
+        basis[4 + idx, col, row, 0] = -1
+        basis[10 + idx, row, col, 1] = 1
+        basis[10 + idx, col, row, 1] = 1
+        diag = torch.arange(4)
+        basis[diag, diag, diag, 1] = 1
+        self.register_buffer("skew_basis", basis.flatten(1), persistent=False)
+
+    def channel_weights(self):
+        raw = self.channel_cayley_raw
+        if raw.is_cuda and raw.dtype == torch.float32:
+            from .channel_cayley import cayley
+            return cayley(raw)
+        a = torch.view_as_complex((raw @ self.skew_basis).reshape(-1, 4, 4, 2))
+        identity = torch.eye(4, dtype=a.dtype, device=a.device)
+        # The epilogue already adds the identity channel.
+        delta, _ = torch.linalg.solve_ex(identity + a, -2 * a, check_errors=False)
+        return delta.real, delta.imag

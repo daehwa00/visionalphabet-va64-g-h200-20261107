@@ -19,17 +19,21 @@ _PIXELS_PER_BLOCK = 16
 
 
 @cache
-def _module(device: int) -> _CudaModule:
+def _module(device: int, tile=None) -> _CudaModule:
     from .fused_stem_ops import _compile_source
 
     source = Path(__file__).with_name("anchored_fullrank_observable.cu").read_text()
+    if tile is not None:
+        height, width, modes = tile
+        source = (f"#define NAMBU_TILE_HEIGHT {height}\n#define NAMBU_TILE_WIDTH {width}\n"
+                  f"#define NAMBU_TILE_MODES {modes}\n" + source)
     compiled = _compile_source(torch.cuda.get_device_capability(device), source)
     return _CudaModule(compiled, device)
 
 
 @cache
-def _load(device: int, name: str, dynamic_opt_in: bool) -> _CudaModule:
-    module = _module(device)
+def _load(device: int, name: str, dynamic_opt_in: bool, tile=None) -> _CudaModule:
+    module = _module(device, tile)
     shared_limit = 0
     if dynamic_opt_in:
         # Leave room for the direct epilogue's static shared reduction buffer.
@@ -38,10 +42,22 @@ def _load(device: int, name: str, dynamic_opt_in: bool) -> _CudaModule:
     return module
 
 
-def _launch(name, reference, grid, threads, shared, args):
+@cache
+def resident_blocks(device, name, tile, threads, shared_bytes):
+    from .cuda_nvrtc import _check_cu
+
+    module = _load(device, name, shared_bytes > 49152, tile)
+    blocks = ct.c_int()
+    _check_cu(module.driver.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        ct.byref(blocks), module.functions[name], threads, ct.c_size_t(shared_bytes),
+    ), "cuOccupancyMaxActiveBlocksPerMultiprocessor")
+    return blocks.value
+
+
+def _launch(name, reference, grid, threads, shared, args, *, tile=None):
     device = reference.get_device()
     with torch.cuda.device(device):
-        module = _load(device, name, shared > 49152)
+        module = _load(device, name, shared > 49152, tile)
         _ensure_context(module.driver, device)
         arguments = [
             ct.c_void_p(a.data_ptr()) if isinstance(a, Tensor) else

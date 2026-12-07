@@ -1,70 +1,70 @@
-// One warp solves one complex 4x4 skew-Hermitian Cayley system.
-// Lanes 0..15 own row-major entries. The positive definite Hermitian part
-// of I+L makes each leading principal submatrix nonsingular.
-extern "C" __global__ void channel_cayley_forward(const float* raw, float* out_re, float* out_im, int matrices) {
-    const int matrix = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    if (matrix >= matrices || lane >= 16) return;
-    const int row = lane / 4, col = lane % 4;
+// Each warp represents one unitary matrix. Its first 16 lanes own the output.
+struct Complex {
+    float r, i;
+};
+
+__device__ Complex add(Complex a, Complex b) { return {a.r + b.r, a.i + b.i}; }
+__device__ Complex sub(Complex a, Complex b) { return {a.r - b.r, a.i - b.i}; }
+__device__ Complex mul(Complex a, Complex b) {
+    return {a.r * b.r - a.i * b.i, a.r * b.i + a.i * b.r};
+}
+__device__ Complex conjugate(Complex a) { return {a.r, -a.i}; }
+__device__ Complex at_lane(Complex a, int index) {
+    return {__shfl_sync(0xffffffff, a.r, index), __shfl_sync(0xffffffff, a.i, index)};
+}
+
+extern "C" __global__ void channel_forward(const float* raw, float* re, float* im) {
+    const int lane = threadIdx.x, index = lane % 16;
+    const int row = index / 4, col = index % 4;
+    const long long base = 16ll * blockIdx.x;
     const int lo = min(row, col), hi = max(row, col);
     const int pair = lo * (7 - lo) / 2 + hi - lo - 1;
-    const long long start = static_cast<long long>(matrix) * 16;
-    auto get = [](float x, int pos) { return __shfl_sync(0xffff, x, pos); };
-    {
-        const float real = row == col ? 0.f : (row < col ? 1.f : -1.f) * raw[start + 4 + pair];
-        const float imag = raw[start + (row == col ? row : 10 + pair)];
-        float ar = float(row == col) + real, ai = imag;
-        float rr = -2.f * real, ri = -2.f * imag;
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            float pr = get(ar, 5*k), pi = get(ai, 5*k);
-            float inv = 1.f / (pr*pr + pi*pi);
-            float fr = get(ar, 4*row+k), fi = get(ai, 4*row+k);
-            if (row == k) {
-                float x=(ar*pr+ai*pi)*inv, y=(ai*pr-ar*pi)*inv;
-                float u=(rr*pr+ri*pi)*inv, v=(ri*pr-rr*pi)*inv;
-                ar=x; ai=y; rr=u; ri=v;
-            }
-            float x=get(ar,4*k+col), y=get(ai,4*k+col);
-            float u=get(rr,4*k+col), v=get(ri,4*k+col);
-            if (row != k) {
-                ar-=fr*x-fi*y; ai-=fr*y+fi*x;
-                rr-=fr*u-fi*v; ri-=fr*v+fi*u;
-            }
-        }
-        out_re[start+lane]=rr; out_im[start+lane]=ri;
+    Complex a = row == col ? Complex{1, raw[base + row]}
+                           : Complex{(row < col ? 1.f : -1.f) * raw[base + 4 + pair],
+                                     raw[base + 10 + pair]};
+    Complex inverse = {float(row == col), 0};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const Complex diagonal = at_lane(a, 5 * j);
+        const float norm = diagonal.r * diagonal.r + diagonal.i * diagonal.i;
+        const Complex reciprocal = {diagonal.r / norm, -diagonal.i / norm};
+        const Complex pivot = mul(at_lane(a, 4 * j + col), reciprocal);
+        const Complex rhs = mul(at_lane(inverse, 4 * j + col), reciprocal);
+        const Complex factor = at_lane(a, row * 4 + j);
+        a = row == j ? pivot : sub(a, mul(factor, pivot));
+        inverse = row == j ? rhs : sub(inverse, mul(factor, rhs));
+    }
+    if (lane < 16) {
+        // The grouped readout adds the identity, so store U - I.
+        re[base + index] = 2 * (inverse.r - float(row == col));
+        im[base + index] = 2 * inverse.i;
     }
 }
 
-extern "C" __global__ void channel_cayley_backward(const float* real, const float* imag,
-    const float* gre, const float* gim, float* grad, int matrices) {
-    const int matrix = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    const int lane = threadIdx.x % 32;
-    if (matrix >= matrices || lane >= 16) return;
-    const int row=lane/4, col=lane%4;
-    const long long start=static_cast<long long>(matrix)*16;
-    const float ar=real[start+4*col+row]+(row==col ? 2.f : 0.f);
-    const float ai=-imag[start+4*col+row];
-    const float gr=gre[start+lane], gi=gim[start+lane];
-    auto at=[](float v,int index){return __shfl_sync(0xffff,v,index);};
-    float tr=0,ti=0,rr=0,ri=0;
+extern "C" __global__ void channel_backward(
+    const float* re, const float* im, const float* gr, const float* gi, float* out,
+    long long gr0, long long gr1, long long gr2, long long gi0, long long gi1, long long gi2
+) {
+    const int lane = threadIdx.x, index = lane % 16;
+    const int row = index / 4, col = index % 4;
+    const long long base = 16ll * blockIdx.x;
+    const Complex inverse = {float(row == col) + .5f * re[base + index], .5f * im[base + index]};
+    const Complex adjoint = conjugate(at_lane(inverse, col * 4 + row));
+    const Complex grad = {gr[blockIdx.x * gr0 + row * gr1 + col * gr2],
+                          gi[blockIdx.x * gi0 + row * gi1 + col * gi2]};
+    Complex left{}, result{};
     #pragma unroll
-    for(int k=0;k<4;++k) {
-        float x=at(ar,4*row+k),y=at(ai,4*row+k);
-        float u=at(gr,4*k+col),v=at(gi,4*k+col);
-        tr+=x*u-y*v; ti+=x*v+y*u;
-    }
+    for (int j = 0; j < 4; ++j)
+        left = add(left, mul(at_lane(adjoint, row * 4 + j), at_lane(grad, j * 4 + col)));
     #pragma unroll
-    for(int k=0;k<4;++k) {
-        float x=at(tr,4*row+k),y=at(ti,4*row+k);
-        float u=at(ar,4*k+col),v=at(ai,4*k+col);
-        rr+=x*u-y*v; ri+=x*v+y*u;
-    }
-    float sr=at(rr,4*col+row),si=at(ri,4*col+row);
-    if(row==col) grad[start+row]=-0.5f*ri;
-    if(row<col) {
-        int pair=row*(7-row)/2+col-row-1;
-        grad[start+4+pair]=-0.5f*(rr-sr);
-        grad[start+10+pair]=-0.5f*(ri+si);
+    for (int j = 0; j < 4; ++j)
+        result = add(result, mul(at_lane(left, row * 4 + j), at_lane(adjoint, j * 4 + col)));
+    const Complex transposed = at_lane(result, col * 4 + row);
+    if (lane < 16 && row == col)
+        out[base + row] = -2 * result.i;
+    if (lane < 16 && row < col) {
+        const int pair = row * (7 - row) / 2 + col - row - 1;
+        out[base + 4 + pair] = -2 * (result.r - transposed.r);
+        out[base + 10 + pair] = -2 * (result.i + transposed.i);
     }
 }

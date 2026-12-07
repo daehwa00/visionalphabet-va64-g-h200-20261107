@@ -504,18 +504,57 @@ def _fixed_orthogonal_exp_fake(matrix: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(matrix, memory_format=torch.contiguous_format)
 
 
+def _save_stem_exp(ctx, inputs, output):
+    ctx.save_for_backward(*inputs)
+
+
+def _stem_exp_adjoint(ctx, gradient):
+    matrix, = ctx.saved_tensors
+    adjoint = matrix.mT.contiguous()
+    top = torch.cat((adjoint, gradient), dim=1)
+    bottom = torch.cat((torch.zeros_like(matrix), adjoint), dim=1)
+    block = torch.cat((top, bottom), dim=0)
+    n = matrix.shape[0]
+    return _fixed_orthogonal_exp(block)[:n, n:]
+
+
+_fixed_orthogonal_exp.register_autograd(_stem_exp_adjoint, setup_context=_save_stem_exp)
+
+
+class Even42StemMap(nn.Module):
+    """Use the same block-exponential adjoint in both training engines."""
+
+    def __init__(self, base: torch.Tensor):
+        super().__init__()
+        self.shape = base.shape
+        self.register_buffer("base", base)
+
+    def forward(self, coordinates: torch.Tensor) -> torch.Tensor:
+        lower = coordinates.tril()
+        skew = lower - lower.mH
+        return self.base @ _fixed_orthogonal_exp(skew)
+
+
 class _Even42MatrixExpLowering(CustomGraphPass):
+    def __init__(self, stem_width: int):
+        self.stem_width = stem_width
+
     def __call__(self, graph: torch.fx.Graph) -> None:
         # Keep AOTAutograd's block exponential adjoint, including its input layout.
         # Replacing the parametrization before tracing changes BF16 gradients.
         for node in graph.nodes:
             if node.op == "call_function" and node.target == torch.ops.aten.linalg_matrix_exp.default:
                 value = node.args[0].meta["val"]
-                if value.dtype == torch.float32 and value.shape in ((64, 64), (128, 128)):
+                # AOTAutograd represents the adjoint as a 2-by-2 block exponential.
+                if (
+                    value.dtype == torch.float32 and value.ndim == 2
+                    and value.shape[0] == value.shape[1]
+                    and value.shape[0] in (self.stem_width, 2 * self.stem_width)
+                ):
                     node.target = torch.ops.alphabet.fixed_orthogonal_exp.default
 
     def uuid(self) -> bytes:
-        return get_hash_for_files((__file__,))
+        return get_hash_for_files((__file__,), extra=str(self.stem_width))
 
 
 class Even42TrainingCudaGraph(FullTrainingCudaGraph):
@@ -528,29 +567,21 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
         make_step: Callable[[nn.Module], Callable[[tuple[torch.Tensor, ...]], Any]], *,
-        ddp_static_graph: bool = False,
+        ddp_static_graph: bool = False, max_autotune: bool = False,
     ) -> None:
         from torch._inductor.compile_fx import compile_fx
 
-        from time import perf_counter
+        lowering = _Even42MatrixExpLowering(self._check_model(model))
 
-        patches = {"post_grad_custom_post_pass": _Even42MatrixExpLowering()}
-        mode = os.environ.get("ALPHABET_GRAPH_COMPILE_MODE", "default")
-        if mode == "max-autotune-no-cudagraphs":
-            patches.update(torch._inductor.list_mode_options(mode))
-        self.compiler_seconds = 0.0
+        options = (
+            torch._inductor.list_mode_options("max-autotune-no-cudagraphs")
+            if max_autotune else {}
+        )
 
         def backend(graph: torch.fx.GraphModule, inputs: list[torch.Tensor]):
-            start = perf_counter()
-            path = os.getenv("ALPHABET_FX_LOCATION_LOG")
-            if path:
-                import json
-                with open(path, "w") as stream:
-                    json.dump({n.name: [str(i) for i in n.meta.get("nn_module_stack", {}).values()][-3:]
-                               for n in graph.graph.nodes if n.meta.get("nn_module_stack")}, stream)
-            result = compile_fx(graph, inputs, config_patches=patches)
-            self.compiler_seconds += perf_counter() - start
-            return result
+            return compile_fx(graph, inputs, config_patches={
+                **options, "post_grad_custom_post_pass": lowering,
+            })
 
         compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
         self.capture_warmups = 11 if ddp_static_graph else 2
@@ -566,19 +597,25 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
         super().__init__(model, optimizer, batch, step)
 
     @staticmethod
-    def _check_model(model: nn.Module) -> None:
+    def _check_model(model: nn.Module) -> int:
+        from .capture_safe_orthogonal import CaptureSafeMatrixExpOrthogonal
+
         native = [
             m for m in model.modules()
-            if getattr(getattr(m, "orthogonal_map", None), "name", None) == "matrix_exp"
+            if isinstance(m, (Even42StemMap, CaptureSafeMatrixExpOrthogonal))
+            or getattr(getattr(m, "orthogonal_map", None), "name", None) == "matrix_exp"
         ]
         base = getattr(native[0], "base", None) if len(native) == 1 else None
         if (
             not isinstance(base, torch.Tensor)
-            or native[0].shape != (64, 64)
-            or base.shape != (64, 64)
+            or base.ndim != 2
+            or base.shape[0] != base.shape[1]
+            or base.shape[0] == 0
+            or native[0].shape != base.shape
             or base.dtype != torch.float32
         ):
-            raise ValueError("Expected the Even42 FP32 64-channel orthogonal stem")
+            raise ValueError("Expected a square FP32 Even42 orthogonal stem")
+        return int(base.shape[0])
 
 
 def compile_full_training_step(

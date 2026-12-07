@@ -778,7 +778,7 @@ def vertical(
     return out
 
 
-_is_hopper = split_bf16._is_hopper
+_supports_split_device = split_bf16._supports_split_device
 
 
 def enabled(real, path, epilogue, kind, swiglu):
@@ -795,7 +795,7 @@ def enabled(real, path, epilogue, kind, swiglu):
         and len(path) == 4
         and path[0].shape == (real.shape[-1], 8, 8)
         and scans.general_scans_enabled(forward=True)
-        and _is_hopper(real)
+        and _supports_split_device(real)
     )
 
 

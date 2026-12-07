@@ -13,7 +13,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional
 from torch.nn.modules import module as nn_module
-from typing_extensions import override  # noqa: UP035 - Python 3.10 on H200
+from typing_extensions import override  # noqa: UP035 - Python 3.10 compatibility
 
 from .complex_layers import (
     WidelyLinear,

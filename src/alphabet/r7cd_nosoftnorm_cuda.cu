@@ -2,13 +2,8 @@
 
 namespace {
 
-#if __CUDA_ARCH__ >= 900
 using ElementOffset = long long;
 #define WIDE_ELEMENT(value) static_cast<long long>(value)
-#else
-using ElementOffset = int;
-#define WIDE_ELEMENT(value) (value)
-#endif
 
 constexpr int channels = 4;
 constexpr int poles = 32;
@@ -141,9 +136,9 @@ __device__ __forceinline__ float inverse_rms(const Complex (&z)[directions], flo
     return power > 0.0f ? rsqrtf(power + epsilon) : 0.0f;
 }
 
-template<class T>
+template<class T, class Out>
 __device__ __forceinline__ void forward(const T* x, const float* weights, int pixels, int grouped,
-                                        float epsilon, float* y, Exchange& input) {
+                                        float epsilon, Out* y, Exchange& input) {
     int p = threadIdx.x % poles, g = threadIdx.x / poles;
     int pixel = blockIdx.x;
     const float* w = weights + threadIdx.x;
@@ -161,12 +156,12 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
         anchor = add(anchor, mul(conj(weight(w, holomorphic+d, holomorphic+4+d)), z[d]));
     Complex value = add(anchor, scale(quadratic(z, w), inverse_rms(z, epsilon)));
     auto index = WIDE_ELEMENT(pixel) * (2 * modes) + p * channels + g;
-    y[index] = value.re;
-    y[index + modes] = value.im;
+    y[index] = store_scalar<Out>(value.re);
+    y[index + modes] = store_scalar<Out>(value.im);
 }
 
-template<class T>
-__device__ __forceinline__ void backward(const T* x, const float* weights, const float* dy,
+template<class T, class Grad>
+__device__ __forceinline__ void backward(const T* x, const float* weights, const Grad* dy,
                                          int pixels, int grouped, float epsilon, T* dx,
                                          float* partial, Exchange& input, Exchange& grad) {
     constexpr int coordinates = base_coordinates + squeeze_coordinates;
@@ -188,7 +183,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
         }
 
         auto index = WIDE_ELEMENT(pixel) * (2 * modes) + p * channels + g;
-        Complex upstream = {dy[index], dy[index + modes]};
+        Complex upstream = {float(dy[index]), float(dy[index + modes])};
         float inv = inverse_rms(z, epsilon);
         Complex dq = scale(upstream, inv);
         float coupling = 0.0f;
@@ -266,14 +261,14 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
 
 }  // namespace
 
-#define ENTRYPOINTS(T, suffix)                                        \
+#define ENTRYPOINTS(T, Out, suffix)                                        \
 extern "C" __global__ void r7cd_nosoftnorm_forward_##suffix(                               \
-    const T* x, const float* w, int pixels, int grouped, float epsilon, float* y) {       \
+    const T* x, const float* w, int pixels, int grouped, float epsilon, Out* y) {       \
     __shared__ Exchange input;                                                         \
     forward<T>(x, w, pixels, grouped, epsilon, y, input);                     \
 }                                                                                      \
 extern "C" __global__ void r7cd_nosoftnorm_backward_##suffix(                              \
-    const T* x, const float* w, const float* dy, int pixels, int grouped, float epsilon, \
+    const T* x, const float* w, const Out* dy, int pixels, int grouped, float epsilon, \
     T* dx, float* partial) {                                                            \
     __shared__ Exchange input, grad;                                                   \
     backward<T>(x, w, dy, pixels, grouped, epsilon, dx, partial, input, grad); \
@@ -281,10 +276,11 @@ extern "C" __global__ void r7cd_nosoftnorm_backward_##suffix(                   
 
 
 
-ENTRYPOINTS(float, fp32)
+ENTRYPOINTS(float, float, fp32)
 
 
-ENTRYPOINTS(__nv_bfloat16, bf16)
+ENTRYPOINTS(__nv_bfloat16, float, bf16)
+ENTRYPOINTS(__nv_bfloat16, __nv_bfloat16, bf16_native)
 
 // Each warp owns 32 consecutive coordinates and a fixed subset of the
 // first-stage tiles. This order is independent of CTA scheduling.

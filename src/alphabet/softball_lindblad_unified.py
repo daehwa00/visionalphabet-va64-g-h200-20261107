@@ -351,7 +351,8 @@ def _forward_packed(block, source):
     jump = hasattr(block.pole_scan, "jump_raw_h")
     promote = torch.is_autocast_enabled("cuda")
     collapse = block.path_collapse
-    supported = drive.is_cuda and all(n in (7, 14) for n in drive.shape[1:3])
+    # The adjoint assigns up to sixteen eight-lane groups to independent scan lines.
+    supported = drive.is_cuda and all(0 < side <= 16 for side in drive.shape[1:3])
     if not supported or collapse.backend == "reference":
         states = reference_readout(drive, *axes, jump=jump, promote=promote)
         collapsed = torch.cat(collapse(states), -1)
