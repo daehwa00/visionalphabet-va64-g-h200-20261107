@@ -27,7 +27,7 @@ def supported(drive, poles, *, coarse):
     valid_shapes = ((56, 64), (28, 128), (14, 128)) if coarse else ((56, 64), (28, 128))
     return (
         ((batch in (128, 512) and is_rtx4090(drive.device))
-         or (batch in (128, 256, 512, 1024, 2048) and is_hopper(drive.device) and not coarse))
+         or (batch in (128, 256, 512, 1024, 2048) and is_hopper(drive.device) and coarse))
         and height == width and (height, channels) in valid_shapes
         and all(p.dtype == torch.float32 and p.device == drive.device for p in poles)
     )
