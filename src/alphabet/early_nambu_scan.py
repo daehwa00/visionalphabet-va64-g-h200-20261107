@@ -15,11 +15,6 @@ def is_rtx4090(device):
     return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"
 
 
-@torch.compiler.assume_constant_result
-def is_hopper(device):
-    return torch.cuda.get_device_capability(device) == (9, 0)
-
-
 def supported(drive, poles, *, coarse):
     if not drive.is_cuda or drive.dtype != torch.bfloat16 or not drive.is_contiguous():
         return False
