@@ -58,6 +58,7 @@ def _swiglu_vec2d_kernel(
     wide: tl.constexpr = False,
     fused_math: tl.constexpr = False,
     row_padding: tl.constexpr = 0,
+    grad_row: tl.constexpr = -1, grad_col: tl.constexpr = 1,
 ) -> None:
     row_tile = tl.program_id(0)
     col_tile = tl.program_id(1)
@@ -76,7 +77,8 @@ def _swiglu_vec2d_kernel(
     if not fused_math:
         activated = activated.to(dtype).to(tl.float32)
     if backward:
-        grad = tl.load(gradient + dense, active, 0).to(tl.float32)
+        grad_offset = dense if grad_row < 0 else row[:, None] * grad_row + col[None, :] * grad_col
+        grad = tl.load(gradient + grad_offset, active, 0).to(tl.float32)
         gate_grad = grad * value
         if not fused_math:
             gate_grad = gate_grad.to(dtype).to(tl.float32)
@@ -94,6 +96,23 @@ def _swiglu_vec2d_kernel(
 @torch.compiler.assume_constant_result
 def _l2_bytes(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).L2_cache_size
+
+
+def _affine_grad_rows(grad: Tensor) -> tuple[int, int] | None:
+    """Return element strides when all leading dimensions flatten without copying."""
+    if grad.is_contiguous():
+        return grad.shape[-1], 1
+    row_stride = None
+    count = 1
+    for axis in range(grad.ndim - 2, -1, -1):
+        if grad.shape[axis] <= 1:
+            continue
+        if row_stride is None:
+            row_stride = grad.stride(axis)
+        elif grad.stride(axis) != count * row_stride:
+            return None
+        count *= grad.shape[axis]
+    return (0 if row_stride is None else row_stride), grad.stride(-1)
 
 
 def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: bool, logical_hidden=None) -> None:
@@ -115,11 +134,21 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
             block_rows = 16
         else:
             block_rows, num_warps = 4, 2
+    grad_row, grad_col = -1, 1
+    wide_grad = False
+    if backward and not grad.is_contiguous():
+        strides = _affine_grad_rows(grad)
+        if strides is None:
+            grad = grad.contiguous()
+        else:
+            grad_row, grad_col = strides
+            wide_grad = (rows - 1) * grad_row + (hidden - 1) * grad_col >= 2**31
     wrap_triton(_swiglu_vec2d_kernel)[
         (triton.cdiv(rows, block_rows), triton.cdiv(hidden, block_cols))
     ](
         joint, grad, output, rows, hidden, block_rows, block_cols, backward,
-        wide=wide_offsets(joint.numel()), row_padding=joint.shape[-1]-2*hidden,
+        wide=wide_offsets(joint.numel()) or wide_grad, row_padding=joint.shape[-1]-2*hidden,
+        grad_row=grad_row, grad_col=grad_col,
         fused_math=logical_hidden is None and wide_offsets(joint.numel()),
         enable_fp_fusion=False, num_warps=num_warps,
     )
@@ -158,7 +187,7 @@ def _padded_swiglu(joint: Tensor, hidden: int) -> Tensor:
 @triton_op("alphabet::padded_row_swiglu_backward", mutates_args=())
 def _padded_swiglu_b(joint: Tensor, grad: Tensor, hidden: int) -> Tensor:
     out = torch.empty_like(joint)
-    _launch_swiglu(joint,grad.contiguous(),out,backward=True,logical_hidden=hidden)
+    _launch_swiglu(joint,grad,out,backward=True,logical_hidden=hidden)
     return out
 
 
@@ -212,7 +241,7 @@ def _wide_swiglu(joint: Tensor) -> Tensor:
 
 def _wide_swiglu_grad(ctx, grad: Tensor) -> Tensor:
     (joint,) = ctx.saved_tensors
-    if grad.is_contiguous() and not torch.is_grad_enabled():
+    if not torch.is_grad_enabled() and _affine_grad_rows(grad) is not None:
         return _off_swiglu_backward(joint, grad)
     value, gate = joint.chunk(2, dim=-1)
     return torch.cat((grad * torch.nn.functional.silu(gate),
@@ -242,7 +271,7 @@ def _off_swiglu_backward(joint: Tensor, grad: Tensor) -> Tensor:
 
 
 def _differentiate_swiglu_vec2d(ctx, grad: Tensor) -> Tensor:
-    if grad.is_contiguous() and not torch.is_grad_enabled():
+    if not torch.is_grad_enabled() and _affine_grad_rows(grad) is not None:
         return _off_swiglu_backward(ctx.saved_tensors[0], grad)
     return _differentiate_swiglu(ctx, grad)
 
