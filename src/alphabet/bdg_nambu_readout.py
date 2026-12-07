@@ -438,7 +438,7 @@ class BdGNambuReadout(UnifiedObservable):
                     and self.adjoint_precision == "bf16"):
                 from .early_nambu_scan import is_hopper, is_rtx4090
                 enabled = (grouped.shape[1] in (25088, 100352, 401408) and is_rtx4090(paths.device)) or (
-                    is_hopper(paths.device) and paths.shape[1] in (512, 1024, 2048)
+                    is_hopper(paths.device) and paths.shape[1] in (512, 1024, 2048, 3072, 4096)
                 )
             else:
                 enabled = False

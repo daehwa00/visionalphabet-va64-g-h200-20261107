@@ -48,13 +48,13 @@ def _early_forward(block, source):
     return block.post_fusion.forward_residual_packed(source, memory)
 
 
-def build_v3_even42(classes=1000, *, full_nambu=False, experimental_fusion=False, pole_output="bf16"):
+def build_v3_even42(classes=1000, *, full_nambu=False, experimental_fusion=False, pole_output="bf16", depth=(2,2,5,3), post_ratio=1.75):
     """Enable the experimental 4090 kernels explicitly for the measured B128/B512 shapes."""
     if pole_output not in ("bf16", "fp32"):
         raise ValueError("pole_output must be bf16 or fp32")
     model = builder.build_dw_terminal_rmsnorm(
         builder.model_config(output_dim=classes), channels=(64,72,80,128), poles=(32,64,64,64),
-        depth=(2,2,5,3), post_hidden_ratio=1.75, factorized_reader=True,
+        depth=depth, post_hidden_ratio=post_ratio, factorized_reader=True,
         non_redundant_four_directions=True,
     )
     b = model.backbone

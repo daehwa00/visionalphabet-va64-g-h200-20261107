@@ -63,10 +63,31 @@ class NoSoftNormReadout(DirectionMagnitudeReadout):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.norm_mode = "rms"
+        del self.channel_delta_re, self.channel_delta_im
+        self.channel_cayley_raw = nn.Parameter(torch.zeros(32,16,dtype=torch.float32))
+        index = torch.zeros((2,4,4),dtype=torch.long)
+        sign = torch.ones_like(index,dtype=torch.int8)
+        sign[0].fill_diagonal_(0)
+        index[1].diagonal().copy_(torch.arange(4))
+        for k,(i,j) in enumerate(((0,1),(0,2),(0,3),(1,2),(1,3),(2,3))):
+            index[0,i,j] = index[0,j,i] = 4+k
+            index[1,i,j] = index[1,j,i] = 10+k
+            sign[0,j,i] = -1
+        self.register_buffer("_channel_lie_index",index,persistent=False)
+        self.register_buffer("_channel_lie_sign",sign,persistent=False)
+        self.register_buffer("_channel_eye",torch.eye(8,dtype=torch.bool),persistent=False)
+
+    def cayley_residual(self, raw):
+        if raw.dtype != torch.float64:
+            raw = raw.float()
+        re,im = (raw[:,self._channel_lie_index] * self._channel_lie_sign).unbind(1)
+        lie = torch.cat((torch.cat((re,-im),-1),torch.cat((im,re),-1)),-2)
+        residual = torch.linalg.solve_ex(self._channel_eye + lie,-2.0 * lie).result
+        return residual[:,:4,:4], residual[:,4:,:4]
 
     def from_pole_mixed(self, states, *, grouped=False):
         with torch.autocast(states.device.type, enabled=False):
-            channel = self.channel_delta_re, self.channel_delta_im
+            channel = self.cayley_residual(self.channel_cayley_raw)
             observable = self.observable_parameters()
             squeeze = bogoliubov_coefficients(self.bogoliubov_re, self.bogoliubov_im,
                                               self.bogoliubov_beta_max)

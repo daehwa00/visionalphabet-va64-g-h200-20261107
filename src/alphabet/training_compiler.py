@@ -381,16 +381,14 @@ def count_cudagraph_replays() -> Iterator[list[int]]:
 class FullTrainingCudaGraph(FixedGraph):
     """One fixed batch, loss, backward, clip and fused AdamW update per replay.
 
-    The step callable owns the objective and any device-side EMA. It must use
-    the provided batch and keep Python state out of the update. Pass external
-    EMA state as mutable_state so capture warmup can restore it. The slot owns
-    the gradients. Rebuild after any state binding or optimizer setting change.
+    The step callable owns the objective and must use the provided batch.
+    Capture warmup restores model and optimizer tensors. The slot owns the
+    gradients. Rebuild after any state binding or optimizer setting change.
     """
 
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
-        step: Callable[[tuple[torch.Tensor, ...]], Any], *,
-        mutable_state: tuple[torch.Tensor, ...] = (),
+        step: Callable[[tuple[torch.Tensor, ...]], Any],
     ) -> None:
         super().__init__(batch[0])
         parameters = tuple(model.parameters())
@@ -415,11 +413,11 @@ class FullTrainingCudaGraph(FixedGraph):
         saved_gradients = tuple(p.grad for p in parameters)
         initialized = set(optimizer.state)
         state = [t for s in optimizer.state.values() for t in s.values()]
-        if any(t.device != self.stream.device for t in chain(parameters, state, mutable_state)):
+        if any(t.device != self.stream.device for t in chain(parameters, state)):
             raise ValueError("Model parameters and optimizer state must be on the capture device")
         saved = [
             (t, t.detach().clone())
-            for t in dict.fromkeys(chain(parameters, model.buffers(), state, mutable_state))
+            for t in dict.fromkeys(chain(parameters, model.buffers(), state))
         ]
         try:
             with torch.random.fork_rng(devices=[batch[0].device]):
@@ -439,7 +437,6 @@ class FullTrainingCudaGraph(FixedGraph):
                         p.grad = grad
         self.model_binding = generation(model, versions=False)
         self.optimizer_binding = self._optimizer_binding()
-        self.external_binding = tuple((t, t.data_ptr()) for t in mutable_state)
         self.grads = tuple(p.grad for p in parameters)
         self.mutated = tuple(t for t, _ in saved) + tuple(
             tensor for param in optimizer.state.keys() - initialized
@@ -478,7 +475,6 @@ class FullTrainingCudaGraph(FixedGraph):
             generation(self.model, versions=False) != self.model_binding
             or not _supports_graph_adamw(self.optimizer)
             or self._optimizer_binding() != self.optimizer_binding
-            or any(t.data_ptr() != ptr for t, ptr in self.external_binding)
             or any(p.grad is not grad for p, grad in zip(
                 self.model.parameters(), self.grads, strict=True,
             ))
@@ -526,14 +522,12 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
     """Capture a compiled Even42 forward, backward and caller-provided update.
 
     make_step receives the compiled model and returns a callable over the fixed
-    batch. The callable owns backward, capturable fused AdamW and any EMA.
-    Pass EMA tensors in mutable_state so capture restores their initial values.
+    batch. The callable owns backward and the capturable fused AdamW update.
     """
 
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
         make_step: Callable[[nn.Module], Callable[[tuple[torch.Tensor, ...]], Any]], *,
-        mutable_state: tuple[torch.Tensor, ...] = (),
         ddp_static_graph: bool = False,
     ) -> None:
         from torch._inductor.compile_fx import compile_fx
@@ -554,7 +548,7 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
                 self._captured_step = make_step(compiled)
             return self._captured_step(active_batch)
 
-        super().__init__(model, optimizer, batch, step, mutable_state=mutable_state)
+        super().__init__(model, optimizer, batch, step)
 
     @staticmethod
     def _check_model(model: nn.Module) -> None:
@@ -574,13 +568,12 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
 
 def compile_full_training_step(
     model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
-    step: Callable[[tuple[torch.Tensor, ...]], Any], *,
-    mutable_state: tuple[torch.Tensor, ...] = (),
+    step: Callable[[tuple[torch.Tensor, ...]], Any],
 ) -> FullTrainingCudaGraph | None:
     """Capture a caller-supplied fixed step when explicitly selected."""
     if "training_cudagraph" not in training_compiler_features() or not batch[0].is_cuda:
         return None
-    return FullTrainingCudaGraph(model, optimizer, batch, step, mutable_state=mutable_state)
+    return FullTrainingCudaGraph(model, optimizer, batch, step)
 
 
 class CompiledTrainingGraph(FixedGraph):
