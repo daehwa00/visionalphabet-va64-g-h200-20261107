@@ -590,12 +590,19 @@ class ComplexScanStage(nn.Module):
         memory_planar = False
         memory: Tensor | tuple[Tensor, Tensor]
         if getattr(collapse, "fuse_scan", False) and not emit_descriptor:
-            real, imag = collapse.scan(
-                pole_x, pole_y, drive, coarse=True,
-                gain_normalization=self.product_gain_normalization,
-                memory_policy=self.scan_memory_policy,
-            )
-            memory = torch.cat((real, imag), -1)
+            if hasattr(collapse, "scan_packed"):
+                memory = collapse.scan_packed(
+                    pole_x, pole_y, drive, coarse=True,
+                    gain_normalization=self.product_gain_normalization,
+                    memory_policy=self.scan_memory_policy,
+                )
+            else:
+                fields = collapse.scan(
+                    pole_x, pole_y, drive, coarse=True,
+                    gain_normalization=self.product_gain_normalization,
+                    memory_policy=self.scan_memory_policy,
+                )
+                memory = torch.cat(fields, -1)
             descriptor = pole_x[0].new_empty((0,))
         elif getattr(self, "_fuse_coarse_path", False) and not emit_descriptor:
             memory_planar = transition.memory_projection is not None

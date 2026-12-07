@@ -115,6 +115,10 @@ class EarlyBogoliubovNambuReadout(nn.Module):
         return self.anchor_re, self.anchor_im, *self.reconstructed()
 
     def scan(self, px, py, drive, *, coarse=False, gain_normalization, memory_policy):
+        return self.scan_packed(px, py, drive, coarse=coarse, gain_normalization=gain_normalization,
+                                memory_policy=memory_policy).chunk(2, -1)
+
+    def scan_packed(self, px, py, drive, *, coarse=False, gain_normalization, memory_policy):
         from .early_nambu_scan import scan, supported
         from .product_scan_contracts import gain_kind
         from .product_scan_pipeline import product_scan_anchored_packed, run_product_scan_pipeline_packed
@@ -126,9 +130,9 @@ class EarlyBogoliubovNambuReadout(nn.Module):
                 fields, _ = run_product_scan_pipeline_packed(
                     px, py, drive, epilogue="coarse", emit_descriptor=False, **options
                 )
-                return self(fields).chunk(2, -1)
+                return self(fields)
             fields, _ = product_scan_anchored_packed(px, py, drive, **options)
-            return self(fields).to(drive.dtype).chunk(2, -1)
+            return self(fields).to(drive.dtype)
 
         ar, ai, ore, oim = self.observable_parameters()
         # Coarse memory groups quadrants in a different order from full-grid scan fields.
@@ -143,7 +147,7 @@ class EarlyBogoliubovNambuReadout(nn.Module):
         # The quadratic observable alone uses the squeezed fields.
         out, _ = scan([*px, *py, drive], weights, gain_kind(gain_normalization),
                       self.channel_rms_epsilon, coarse, True, memory_policy == "retain", False)
-        return (out if coarse else out.to(drive.dtype)).chunk(2, -1)
+        return out if coarse else out.to(drive.dtype)
 
     def forward(self, source):
         return apply(self, source.contiguous())

@@ -32,11 +32,17 @@ def _early_forward(block, source):
     scan = block.pole_scan
     px, py = scan.pole_coefficients((*drive.shape[:-1], block.pole_modes))
     if getattr(block.path_collapse, "fuse_scan", False):
-        fields = block.path_collapse.scan(
-            px, py, drive, gain_normalization=scan.product_gain_normalization,
-            memory_policy=scan.scan_memory_policy,
-        )
-        memory = torch.cat(fields, -1)
+        if hasattr(block.path_collapse, "scan_packed"):
+            memory = block.path_collapse.scan_packed(
+                px, py, drive, gain_normalization=scan.product_gain_normalization,
+                memory_policy=scan.scan_memory_policy,
+            )
+        else:
+            fields = block.path_collapse.scan(
+                px, py, drive, gain_normalization=scan.product_gain_normalization,
+                memory_policy=scan.scan_memory_policy,
+            )
+            memory = torch.cat(fields, -1)
     else:
         fields, _ = product_scan_anchored_packed(
             px, py, drive, gain_normalization=scan.product_gain_normalization,
