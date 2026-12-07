@@ -179,8 +179,33 @@ def _padded_grad(ctx,grad):
 _padded_swiglu.register_autograd(_padded_grad,setup_context=_padded_setup)
 
 
+@triton.jit
+def _wide_swiglu_forward_kernel(joint, out, packs, hidden: tl.constexpr,
+                                lanes: tl.constexpr, block: tl.constexpr):
+    pack = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
+    row = pack // (hidden // lanes)
+    col = pack % (hidden // lanes)
+    component = tl.arange(0, lanes)
+    offset = (row * (2 * hidden) + col * lanes)[:, None] + component[None, :]
+    active = pack[:, None] < packs
+    v = tl.load(joint + offset, active, 0).to(tl.float32)
+    g = tl.load(joint + offset + hidden, active, 0).to(tl.float32)
+    y = v * (g * tl.sigmoid(g))
+    tl.store(out + pack[:, None] * lanes + component[None, :], y, active)
+
+
 @triton_op("alphabet::wide_row_swiglu", mutates_args=())
 def _wide_swiglu(joint: Tensor) -> Tensor:
+    hidden = joint.shape[-1] // 2
+    lanes = 16 // joint.element_size()
+    if (joint.is_cuda and joint.is_contiguous() and joint.shape[-1] == 2 * hidden
+            and hidden > 0 and hidden % lanes == 0 and joint.storage_offset() % lanes == 0):
+        result = joint.new_empty((*joint.shape[:-1], hidden))
+        packs = result.numel() // lanes
+        if packs:
+            wrap_triton(_wide_swiglu_forward_kernel)[(triton.cdiv(packs,128),)](
+                joint, result, packs, hidden, lanes, 128, num_warps=4, enable_fp_fusion=False)
+        return result
     value, gate = joint.chunk(2, dim=-1)
     return value * torch.nn.functional.silu(gate)
 
