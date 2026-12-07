@@ -73,8 +73,8 @@ def _module(
     source = _source() + "\n" + definition + "\n"
     capability = torch.cuda.get_device_capability(device)
     if (
-        (capability == (9, 0) or (capability == (8, 9)
-         and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"))
+        capability == (8, 9)
+        and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"
         and dtype == torch.bfloat16 and grouped and backward and promote
         and not jump and (height, width) == (14, 14)
     ):
