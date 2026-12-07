@@ -267,6 +267,26 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
     const Offset plane_stride = Grouped ? 128 * pixels : Modes;
+#ifdef UNIFIED_TRANSPOSE_TRANSFER
+    constexpr bool transpose = Grouped && !Direct;
+#else
+    constexpr bool transpose = false;
+#endif
+    // Stage component-major groups so adjacent lanes transfer adjacent directions and pixels.
+    T* transfer = reinterpret_cast<T*>(reinterpret_cast<char*>(&sm + 1)
+                                      + (CacheGrouped ? 12 * Area : 0));
+    auto transfer_index = [&](int p, int dir, int k) { return (k * Area + p) * 4 + dir; };
+    auto move_group = [&]() {
+        if constexpr (transpose) {
+            for (int i = threadIdx.x; i < 8 * Area * 4; i += Threads) {
+                int k = i / (4 * Area);
+                auto pos = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride + i % (4 * Area);
+                if constexpr (Backward) transfer[i] = dreadout[pos];
+                else readout[pos] = transfer[i];
+            }
+        }
+    };
+    if constexpr (transpose && Backward) move_group();
     const bool column_valid = group < W, row_valid = group < H;
     const int column = column_valid ? group : 0, row = row_valid ? group : 0;
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
@@ -337,6 +357,11 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         if constexpr (Direct) {
                             save_path<Area>(sm.paths, value, p, g, dir);
                         } else {
+                            if constexpr (transpose) {
+                                transfer[transfer_index(p, dir, g)] = convert<T>(value.r);
+                                transfer[transfer_index(p, dir, g+4)] = convert<T>(value.i);
+                                continue;
+                            }
                             auto offset = readout_offset(p, dir, g);
                             readout[offset] = convert<T>(value.r);
                             readout[offset + plane_stride] = convert<T>(value.i);
@@ -364,6 +389,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 __syncthreads();
             }
         }
+        if constexpr (transpose && !Backward) move_group();
         if constexpr (Direct) {
             const int base = image * Area * 256;
             if constexpr (Backward) {
@@ -419,7 +445,10 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         int k = lane == 4 ? 3 : lane;
                         Pair incoming;
                         if constexpr (Direct) incoming = path_value<Area>(sm.paths, p, k, dir);
-                        else {
+                        else if constexpr (transpose) {
+                            incoming = {float(transfer[transfer_index(p,dir,k)]),
+                                        float(transfer[transfer_index(p,dir,k+4)])};
+                        } else {
                             auto i = readout_offset(p, dir, k);
                             incoming = {float(dreadout[i]), float(dreadout[i + plane_stride])};
                         }

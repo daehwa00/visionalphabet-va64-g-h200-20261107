@@ -532,10 +532,25 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
     ) -> None:
         from torch._inductor.compile_fx import compile_fx
 
+        from time import perf_counter
+
+        patches = {"post_grad_custom_post_pass": _Even42MatrixExpLowering()}
+        mode = os.environ.get("ALPHABET_GRAPH_COMPILE_MODE", "default")
+        if mode == "max-autotune-no-cudagraphs":
+            patches.update(torch._inductor.list_mode_options(mode))
+        self.compiler_seconds = 0.0
+
         def backend(graph: torch.fx.GraphModule, inputs: list[torch.Tensor]):
-            return compile_fx(graph, inputs, config_patches={
-                "post_grad_custom_post_pass": _Even42MatrixExpLowering(),
-            })
+            start = perf_counter()
+            path = os.getenv("ALPHABET_FX_LOCATION_LOG")
+            if path:
+                import json
+                with open(path, "w") as stream:
+                    json.dump({n.name: [str(i) for i in n.meta.get("nn_module_stack", {}).values()][-3:]
+                               for n in graph.graph.nodes if n.meta.get("nn_module_stack")}, stream)
+            result = compile_fx(graph, inputs, config_patches=patches)
+            self.compiler_seconds += perf_counter() - start
+            return result
 
         compiled = torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
         self.capture_warmups = 11 if ddp_static_graph else 2

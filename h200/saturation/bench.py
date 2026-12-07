@@ -261,7 +261,10 @@ def measure(args, emit):
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
         source = chain((first,), batches)
+        compile_start = time.perf_counter()
         step = training_step(model, optimizer, mode, first, real, profiling or profile_after)
+        torch.cuda.synchronize()
+        compile_capture_seconds = time.perf_counter() - compile_start
         if mode == GRAPH:
             graph = step
 
@@ -352,7 +355,8 @@ def measure(args, emit):
         metrics = torch.stack([torch.stack(o) for o in (*warm, *timed)]).cpu()
         images_per_s = batch_size * steps / elapsed
         picture = dict(status="ok", mode=mode, batch_size=batch_size, warmup_steps=WARMUP,
-                       timed_steps=steps, ms_per_step=1000 * elapsed / steps,
+                       timed_steps=steps, compile_capture_seconds=compile_capture_seconds,
+                       compiler_forward_seconds=getattr(graph, "compiler_seconds", None), ms_per_step=1000 * elapsed / steps,
                        images_per_s=images_per_s, elapsed_s=elapsed, peak_alloc_gib=peak_alloc,
                        host_fetch_seconds=fetch_seconds.copy(), peak_reserved_gib=peak_reserved, setup_peak_alloc_gib=setup_gib,
                        setup_peak_reserved_gib=setup_reserved_gib, warmup_and_setup_s=warmup_and_setup_s,

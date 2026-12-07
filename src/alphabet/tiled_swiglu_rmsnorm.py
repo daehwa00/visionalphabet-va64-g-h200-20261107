@@ -24,6 +24,10 @@ from .packed_activation_dispatch import (
 from .training_compiler import inductor_norms_enabled
 
 
+def wide_swiglu_enabled():
+    return os.environ.get("ALPHABET_WIDE_SWIGLU", "0") == "1"
+
+
 def _vector_swiglu_mode() -> str:
     mode = os.environ.get("ALPHABET_SWIGLU_KERNEL", "off")
     if mode not in ("off", "vec8_tanh"):
@@ -54,11 +58,15 @@ def tiled_swiglu_rmsnorm_enabled(device: torch.device, feature: str) -> bool:
 def _swiglu_vec2d_kernel(
     joint, gradient, output, rows, hidden: tl.constexpr,
     block_rows: tl.constexpr, block_cols: tl.constexpr, backward: tl.constexpr,
+    wide: tl.constexpr = False,
+    fused_math: tl.constexpr = False,
 ) -> None:
     row_tile = tl.program_id(0)
     col_tile = tl.program_id(1)
     row = row_tile * block_rows + tl.arange(0, block_rows)
     col = col_tile * block_cols + tl.arange(0, block_cols)
+    if wide:
+        row = row.to(tl.int64)
     packed = row[:, None] * (2 * hidden) + col[None, :]
     dense = row[:, None] * hidden + col[None, :]
     active = (row[:, None] < rows) & (col[None, :] < hidden)
@@ -66,10 +74,14 @@ def _swiglu_vec2d_kernel(
     value = tl.load(joint + packed, active, 0).to(tl.float32)
     gate = tl.load(joint + packed + hidden, active, 0).to(tl.float32)
     sigmoid = 1.0 / (1.0 + tl.exp(-gate))
-    activated = (gate * sigmoid).to(dtype).to(tl.float32)
+    activated = gate * sigmoid
+    if not fused_math:
+        activated = activated.to(dtype).to(tl.float32)
     if backward:
         grad = tl.load(gradient + dense, active, 0).to(tl.float32)
-        gate_grad = (grad * value).to(dtype).to(tl.float32)
+        gate_grad = grad * value
+        if not fused_math:
+            gate_grad = gate_grad.to(dtype).to(tl.float32)
         tl.store(output + packed, grad * activated, active)
         derivative = sigmoid * (1 + gate * (1 - sigmoid))
         tl.store(output + packed + hidden, gate_grad * derivative, active)
@@ -95,6 +107,8 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
         (triton.cdiv(rows, block_rows), triton.cdiv(hidden, block_cols))
     ](
         joint, grad, output, rows, hidden, block_rows, block_cols, backward,
+        wide=joint.numel() >= 2**31,
+        fused_math=joint.numel() >= 2**31 and os.getenv("ALPHABET_SWIGLU_FUSED_MATH") == "1",
         enable_fp_fusion=False, num_warps=num_warps,
     )
 

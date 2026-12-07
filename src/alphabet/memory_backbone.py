@@ -23,6 +23,7 @@ from .tiled_swiglu_rmsnorm import (
     _CompiledChannelRMSNorm,
     channel_rmsnorm,
     packed_swiglu_vec2d,
+    wide_swiglu_enabled,
     rmsnorm_eligible,
     tiled_swiglu_rmsnorm_enabled,
 )
@@ -284,11 +285,14 @@ class SwiGLU(nn.Module):
             joint.is_cuda
             and joint.dtype in (torch.bfloat16, torch.float16)
             and joint.is_contiguous()
-            and 0 < joint.numel() < 2**31
+            and joint.numel() > 0
         ):
-            if tiled_swiglu_rmsnorm_enabled(joint.device, "swiglu_vec2d"):
+            if (
+                (joint.numel() < 2**31 or wide_swiglu_enabled())
+                and tiled_swiglu_rmsnorm_enabled(joint.device, "swiglu_vec2d")
+            ):
                 return x + self.output(packed_swiglu_vec2d(joint))
-            if self.hidden % 16 == 0 and packed_activation_dispatch_enabled(joint.device, "swiglu"):
+            if joint.numel() < 2**31 and self.hidden % 16 == 0 and packed_activation_dispatch_enabled(joint.device, "swiglu"):
                 return x + self.output(packed_swiglu(joint))
         value, gate = joint.chunk(2, dim=-1)
         return x + self.output(value * functional.silu(gate))
