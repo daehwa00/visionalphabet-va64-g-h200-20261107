@@ -54,7 +54,8 @@ def asm(ptx,symbol):
         s=child.stderr
         frame=re.search(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",s)
         regs=re.search(r"Used (\d+) registers",s)
-        return dict(symbol=symbol,registers=int(regs[1]) if regs else None,
+        smem=re.search(r"(\d+) bytes smem",s)
+        return dict(symbol=symbol,static_smem=int(smem[1]) if smem else 0,registers=int(regs[1]) if regs else None,
             stack_store_load=list(map(int,frame.groups())) if frame else None,
             error=s[-450:] if child.returncode else None)
 
@@ -62,7 +63,7 @@ def env_flags(choices):
     os.environ["ALPHABET_QUALIFIED_KERNELS"]=json.dumps({"device":scan_tuning.device_geometry(0),"grouped/7/7/1":True,**choices})
     scan_tuning._choices.cache_clear()
 
-def grouped(back):
+def grouped(back, variant="grouped_transfer"):
     from alphabet import softball_lindblad_unified_flash as u
     h=14; torch.manual_seed(1410)
     def run(b,dtype):
@@ -72,7 +73,7 @@ def grouped(back):
         op=(lambda:u._grouped_backward(x,*axis,up,False,True)) if back else (lambda:u.flash_grouped_readout(x,*axis,False,True))
         data={}
         for tag in ("base","trial"):
-            env_flags({f"grouped_transfer/{h}/{h}/{int(back)}":tag=="trial"});u._module.cache_clear()
+            env_flags({f"{variant}/{h}/{h}/{int(back)}":tag=="trial"});u._module.cache_clear()
             observer=[]
             original=fused_stem_ops._compile_source
             def compile(cap,src):

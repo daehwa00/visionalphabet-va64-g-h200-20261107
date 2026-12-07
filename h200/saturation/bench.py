@@ -236,6 +236,11 @@ def measure(args, emit):
             finally:
                 reference_graph.graph.reset()
             return
+        control_path=ROOT / f"wave2-control-{os.getenv('VALIDATION_ARCH')}-{batch_size}.pt"
+        record_control=os.getenv("WAVE3_RECORD_CONTROL")=="1"
+        compare_control=os.getenv("WAVE3_COMPARE_CONTROL")=="1" and control_path.is_file()
+        if (record_control or compare_control) and reference_path.with_suffix(".batch").is_file():
+            first=tuple(t.cuda() for t in torch.load(reference_path.with_suffix(".batch")))
         external_reference = None
         if os.getenv("COMPARE_BASELINE_REFERENCE") == "1":
             first = tuple(t.cuda() for t in torch.load(reference_path.with_suffix(".batch")))
@@ -248,13 +253,15 @@ def measure(args, emit):
             torch.cuda.synchronize()
             torch.cuda.cudart().cudaProfilerStop()
             return
-        reference = None
+        mode_reference=ROOT/f"wave3-compiled-default-{os.getenv('VALIDATION_ARCH')}-{batch_size}.pt"
+        reference=torch.load(mode_reference) if os.getenv("WAVE3_READ_MODE_REF")=="1" and mode_reference.exists() else None
         if os.getenv("H200_SAME_BATCH_PARITY")=="1":
             baseline = build("cuda")
             baseline_optimizer, _ = optimizer_contract(baseline)
             baseline_step = training_step(baseline,baseline_optimizer,DEFAULT,first,True,False)
             baseline_loss, _ = baseline_step(first)
             reference = (baseline_loss.item(), torch.cat([p.grad.detach().flatten() for p in baseline.parameters()]).cpu())
+            if os.getenv("WAVE3_SAVE_MODE_REF")=="1":torch.save(reference,mode_reference)
             del baseline, baseline_optimizer, baseline_step, baseline_loss
             import gc
             gc.collect()
@@ -282,6 +289,16 @@ def measure(args, emit):
             warm.append(tuple(v.clone() for v in one_step()))
             if i == 0 and not profiling:
                 probe = gradient_probe(model, mode, batch_size, args.scratch)
+                if record_control or compare_control:
+                    actual=torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+                    loss0=warm[0][0].item()
+                    if record_control:torch.save((loss0,actual),control_path)
+                    if compare_control:
+                        base_loss,control=torch.load(control_path)
+                        diff=actual-control
+                        emit("prior_parity",dict(loss_delta=loss0-base_loss,max_abs_grad_delta=diff.abs().max().item(),
+                            relative_grad_l2=(diff.norm()/control.norm()).item(),exact_gradient=torch.equal(actual,control)))
+                    del actual
                 if external_reference is not None:
                     grad = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
                     base_loss, base_grad = external_reference

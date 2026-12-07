@@ -278,6 +278,34 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     auto transfer_index = [&](int p, int dir, int k) { return (k * Area + p) * 4 + dir; };
     auto move_group = [&]() {
         if constexpr (transpose) {
+#ifdef UNIFIED_VECTOR_TRANSFER
+            // Keep each 16-byte transaction within one image and component plane.
+            constexpr int bytes = Area * 4 * sizeof(T);
+            if constexpr (bytes % 16 == 0 && (!CacheGrouped || 12 * Area % 16 == 0)) {
+                constexpr int count = bytes / 16;
+                for (int v = threadIdx.x; v < 8 * count; v += Threads) {
+                    const int k = v / count;
+                    const Offset base = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride;
+                    int4* local = reinterpret_cast<int4*>(transfer) + v;
+                    if constexpr (Backward) {
+                        const int4* src = reinterpret_cast<const int4*>(dreadout + base) + v % count;
+#if __CUDA_ARCH__ >= 800
+                        unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(local));
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src));
+#else
+                        *local = *src;
+#endif
+                    } else {
+                        int4* dst = reinterpret_cast<int4*>(readout + base) + v % count;
+                        *dst = *local;
+                    }
+                }
+#if __CUDA_ARCH__ >= 800
+                if constexpr (Backward) asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+#endif
+                return;
+            }
+#endif
             for (int i = threadIdx.x; i < 8 * Area * 4; i += Threads) {
                 int k = i / (4 * Area);
                 auto pos = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride + i % (4 * Area);

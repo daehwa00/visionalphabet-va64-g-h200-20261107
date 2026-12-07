@@ -3,6 +3,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.library import custom_op, triton_op, wrap_triton
+from .scan_tuning import selected
 
 
 @triton.jit
@@ -33,7 +34,8 @@ def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: boo
         result = x.new_empty((groups, width, rows), dtype=torch.bfloat16).transpose(1, 2)
     else:
         result = x.new_empty(x.shape, dtype=torch.float32 if keep_fp32 else torch.bfloat16)
-    tile = 64
+    key = f"pole_rows/{x.dtype}/{result.dtype}/{int(x.stride(1)==1)}"
+    tile = 128 if selected(key, rows, width, mode_major, x.device) else 64
     wrap_triton(_pole_residual_kernel)[(triton.cdiv(rows, tile), groups)](
         x, weight, result, rows, *x.stride(), *weight.stride(), *result.stride(),
         tile, num_warps=4,

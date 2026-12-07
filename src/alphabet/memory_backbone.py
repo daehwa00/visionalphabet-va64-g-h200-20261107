@@ -23,6 +23,7 @@ from .tiled_swiglu_rmsnorm import (
     _CompiledChannelRMSNorm,
     channel_rmsnorm,
     packed_swiglu_vec2d,
+    padded_projection,
     wide_swiglu_enabled,
     rmsnorm_eligible,
     tiled_swiglu_rmsnorm_enabled,
@@ -280,7 +281,14 @@ class SwiGLU(nn.Module):
         return result
 
     def forward(self, x: Tensor) -> Tensor:
-        joint = self.value_gate(self.norm(x))
+        normalized = self.norm(x)
+        from .scan_tuning import selected
+        rows = x.numel() // x.shape[-1]
+        if (x.is_cuda and 2 * self.hidden % 8 and
+                (x.dtype == torch.bfloat16 or torch.is_autocast_enabled("cuda")) and
+                selected("padded_swiglu",rows,self.hidden,False,x.device)):
+            return x + self.output(padded_projection(normalized,self.value_gate.weight,self.hidden))
+        joint = self.value_gate(normalized)
         if (
             joint.is_cuda
             and joint.dtype in (torch.bfloat16, torch.float16)

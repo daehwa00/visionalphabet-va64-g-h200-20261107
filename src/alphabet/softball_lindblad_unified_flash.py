@@ -80,10 +80,13 @@ def _module(
         if tiled or height * width > 64:
             source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
             shared += 12 * height * width
-    packed_bytes = 32 * height * width * torch.empty((), device="meta", dtype=dtype).element_size()
-    if (grouped and selected("grouped_transfer", height, width, backward, device)
+    packed_bytes = 32 * height * width * (4 if dtype == torch.float32 else 2)
+    vector = grouped and selected("grouped_vector", height, width, backward, device)
+    if (grouped and (vector or selected("grouped_transfer", height, width, backward, device))
             and shared + packed_bytes <= props.shared_memory_per_block_optin):
         source = "#define UNIFIED_TRANSPOSE_TRANSFER\n" + source
+        if vector:
+            source = "#define UNIFIED_VECTOR_TRANSFER\n" + source
         shared += packed_bytes
     if wide or tiled:
         source = "#define UNIFIED_WIDE_OFFSETS\n" + source

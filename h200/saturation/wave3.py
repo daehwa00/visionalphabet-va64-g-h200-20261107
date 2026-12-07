@@ -17,8 +17,35 @@ PRIOR="4e4300472c7727afd1c91cf497d5d03069d24029"
 PINNED="269beb74615cbdfd2eadcb38f6fb3e01aaca9681"
 
 def emit(result):
-    raw=json.dumps(result,allow_nan=False,separators=(",",":")).encode()
-    print("WAVE3 "+base64.b64encode(zlib.compress(raw,9)).decode(),flush=True)
+    def encode(v):
+        raw=json.dumps(v,allow_nan=False,separators=(",",":")).encode()
+        return base64.b64encode(zlib.compress(raw,9)).decode()
+    packet=encode(result)
+    if len(packet)>56000:
+        import copy
+        reduced=copy.deepcopy(result)
+        for case in reduced["cases"]:
+            if not case.get("final"):
+                for row in case["rows"]:
+                    if isinstance(row["data"],dict):row["data"].pop("all_names",None)
+        packet=encode(reduced)
+        if len(packet)>56000:
+            for case in reduced["cases"]:
+                if case["action"] not in ("reference","sweep") and not case.get("final"):
+                    case.pop("origins",None)
+            packet=encode(reduced)
+        if len(packet)>59000:
+            for case in reduced["cases"]:
+                for value in case.get("origins",{}).values():
+                    value["calls"]=value.get("calls",[])[:1]
+                    if value.get("lowered"):value["lowered"]=dict(list(value["lowered"].items())[:3])
+            packet=encode(reduced)
+        if len(packet)>59000:
+            for case in reduced["cases"]:
+                for row in case["rows"]:
+                    if isinstance(row["data"],dict):row["data"].pop("all_names",None)
+            packet=encode(reduced)
+    print("WAVE3 "+packet,flush=True)
 
 def good_asm(v):
     return v.get("stack_store_load")==[0,0,0] and bool(v.get("registers"))
@@ -58,6 +85,7 @@ def select(data):
     return dict(kernels=cfg,wide=wide,math=math_mode,early=early,mode={"pico":"default","nano":"default"})
 
 def origins(cachedir,fx_path):
+    from wave3_locations import lookup
     fx=json.loads(fx_path.read_text()) if fx_path.exists() else {}
     stems=["_unsafe_view_add_cat_fill_mul_sigmoid_silu_split_sub_view","_unsafe_view_mul_silu_split","_unsafe_view_mm"]
     found={}
@@ -74,7 +102,7 @@ def origins(cachedir,fx_path):
             body=source[match.end():match.end()+6500]
             calls=[line.strip()[:450] for line in source.splitlines() if name+".run(" in line][:4]
             found[name]={"metadata":metadata[:650],"modules":{k:fx[k] for k in names[:8]},
-                         "numel":re.findall(r"(?m)^\s*(?:xnumel|ynumel)\s*=\s*\d+",body)[:3],"calls":calls}
+                         "lowered":lookup(metadata,fx_path),"numel":re.findall(r"(?m)^\s*(?:xnumel|ynumel)\s*=\s*\d+",body)[:3],"calls":calls}
     return found
 
 def run_case(result,arch,b,action,mode,selected,cold=False):
@@ -83,8 +111,19 @@ def run_case(result,arch,b,action,mode,selected,cold=False):
     env.update(ALPHABET_QUALIFIED_KERNELS=json.dumps(cfg["kernels"] if selected else {"device":cfg["kernels"]["device"],"grouped/7/7/1":True}),
         ALPHABET_WIDE_SWIGLU=str(int(selected and cfg["wide"])),ALPHABET_SWIGLU_FUSED_MATH=str(cfg["math"]),
         ALPHABET_GRAPH_COMPILE_MODE=mode)
+    env["WAVE3_RECORD_CONTROL"]=str(int(action=="sweep" and not selected))
+    env["WAVE3_COMPARE_CONTROL"]=str(int(action in ("parity","tune")))
+    env["WAVE3_SAVE_MODE_REF"]=str(int(action=="parity"))
+    env["WAVE3_READ_MODE_REF"]=str(int(action=="tune"))
+    for direction in ("fwd","bwd"):
+        opt=cfg.get("act_"+direction, cfg["math"] if cfg["wide"] else None)
+        env["ALPHABET_SWIGLU_"+direction.upper()]=str(int(selected and opt is not None))
+        env["ALPHABET_SWIGLU_"+direction.upper()+"_MATH"]=str(opt or 0)
+        env["ALPHABET_SWIGLU_"+direction.upper()+"_COLS"]=str(cfg.get("cols_"+direction,512))
     if action=="reference":
         env["PYTHONPATH"]=str(ROOT/"reference_checkout"/"src")+":"+env["PYTHONPATH"]
+    elif not selected or cfg.get("use_prior"):
+        env["PYTHONPATH"]=str(ROOT/"wave2_checkout"/"src")+":"+env["PYTHONPATH"]
     cache=ROOT/"cache"/("inductor-"+arch+"-"+mode+("-cold" if cold else "-final"))
     fx=ROOT/(arch+"-"+mode+"-"+action+"-nodes.json");env["ALPHABET_FX_LOCATION_LOG"]=str(fx)
     env["TORCHINDUCTOR_CACHE_DIR"]=str(cache)
@@ -92,20 +131,27 @@ def run_case(result,arch,b,action,mode,selected,cold=False):
     start=time.monotonic()
     try:
         proc=subprocess.run([sys.executable,str(HERE/"train_windows.py"),"--case",arch,str(b),"32",action],
-                         env=env,capture_output=True,text=True,timeout=820)
+                         env=env,capture_output=True,text=True,timeout=1500 if action=="tune" else 820)
         problem=proc.stderr[-1500:] if proc.returncode else None
     except Exception as exc:problem=str(exc)
     rows=[]
     for line in path.read_text().splitlines():
         if line.strip():
-            row=compact(json.loads(line))
+            entry=json.loads(line)
+            full=entry["data"].get("top_kernels") if entry["event"] in ("profile","baseline_profile") else None
+            row=compact(entry)
+            if full:
+                stems=("_unsafe_view_add_cat_fill_mul_sigmoid_silu_split_sub_view","_unsafe_view_mul_silu_split","_unsafe_view_mm")
+                row["data"]["focus_ms"]={k:sum(v["ms_per_step"] for v in full if v["name"].startswith("triton_poi_fused_"+k+"_")) for k in stems}
+                row["data"]["complete_kernel_count"]=len(full)
+                row["data"]["all_names"]=[[v["name"][:320],round(v["ms_per_step"],8),v["calls"]] for v in full]
             if row["event"]=="real":
                 row["data"].pop("warmup_gradient_hashes",None)
                 row["data"].pop("gradient_probe",None)
             rows.append(row)
     case=dict(arch=arch,b=b,mode=mode,action=action,elapsed=time.monotonic()-start,selected=selected,rows=rows)
     if problem:case["error"]=problem
-    if b==2048 and action!="reference":
+    if b==2048:
         try:case["origins"]=origins(cache,fx)
         except Exception:case["trace_error"]=traceback.format_exc()[-700:]
     result["cases"].append(case);emit(result)
@@ -135,11 +181,8 @@ def main():
             run_case(result,arch,2048,"parity","max-autotune-no-cudagraphs",True,True)
     else:
         result["selected"]=json.loads((HERE/"wave3_selected.json").read_text())
-        for arch in ("nano","pico"):
-            run_case(result,arch,2048,"reference","default",False)
-            run_case(result,arch,2048,"parity",result["selected"]["mode"][arch],True)
-        for arch,b in (("pico",3072),("nano",3072),("pico",4096)):
-            run_case(result,arch,b,"window",result["selected"]["mode"][arch],True)
+        from wave3_final import main as final_schedule
+        final_schedule(result,run_case,emit,ROOT,HERE,acceptable,good_asm,PRIOR)
     emit(result)
 
 if __name__=="__main__":main()

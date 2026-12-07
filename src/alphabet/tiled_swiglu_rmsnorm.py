@@ -22,6 +22,7 @@ from .packed_activation_dispatch import (
     model_opt_mode,
 )
 from .training_compiler import inductor_norms_enabled
+from .scan_tuning import selected
 
 
 def wide_swiglu_enabled():
@@ -60,6 +61,7 @@ def _swiglu_vec2d_kernel(
     block_rows: tl.constexpr, block_cols: tl.constexpr, backward: tl.constexpr,
     wide: tl.constexpr = False,
     fused_math: tl.constexpr = False,
+    row_padding: tl.constexpr = 0,
 ) -> None:
     row_tile = tl.program_id(0)
     col_tile = tl.program_id(1)
@@ -67,7 +69,7 @@ def _swiglu_vec2d_kernel(
     col = col_tile * block_cols + tl.arange(0, block_cols)
     if wide:
         row = row.to(tl.int64)
-    packed = row[:, None] * (2 * hidden) + col[None, :]
+    packed = row[:, None] * (2 * hidden + row_padding) + col[None, :]
     dense = row[:, None] * hidden + col[None, :]
     active = (row[:, None] < rows) & (col[None, :] < hidden)
     dtype: tl.constexpr = joint.dtype.element_ty
@@ -85,16 +87,23 @@ def _swiglu_vec2d_kernel(
         tl.store(output + packed, grad * activated, active)
         derivative = sigmoid * (1 + gate * (1 - sigmoid))
         tl.store(output + packed + hidden, gate_grad * derivative, active)
+        if row_padding:
+            gap = tl.arange(0, 8)
+            tail = row[:, None] * (2 * hidden + row_padding) + 2 * hidden + gap[None, :]
+            tl.store(output + tail, 0, (row[:, None] < rows) & (gap[None, :] < row_padding) & (col_tile == 0))
     else:
         tl.store(output + dense, value * activated, active)
 
 
-def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: bool) -> None:
-    hidden = joint.shape[-1] // 2
-    rows = joint.numel() // (2 * hidden)
+def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: bool, logical_hidden=None) -> None:
+    hidden = joint.shape[-1] // 2 if logical_hidden is None else logical_hidden
+    rows = joint.numel() // joint.shape[-1]
     block_cols = min(512, triton.next_power_of_2(hidden))
     block_rows = 8
     num_warps = 4
+    if joint.numel() >= 2**31:
+        col_limit = int(os.getenv("ALPHABET_SWIGLU_BWD_COLS" if backward else "ALPHABET_SWIGLU_FWD_COLS", "512"))
+        block_cols = min(block_cols, col_limit)
     if not backward and joint.dtype == torch.bfloat16 and hidden == 126:
         if rows == 128 * 28 * 28:
             block_rows = 16
@@ -107,13 +116,18 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
         (triton.cdiv(rows, block_rows), triton.cdiv(hidden, block_cols))
     ](
         joint, grad, output, rows, hidden, block_rows, block_cols, backward,
-        wide=joint.numel() >= 2**31,
-        fused_math=joint.numel() >= 2**31 and os.getenv("ALPHABET_SWIGLU_FUSED_MATH") == "1",
+        wide=joint.numel() >= 2**31, row_padding=joint.shape[-1]-2*hidden,
+        fused_math=joint.numel() >= 2**31 and os.getenv(
+            "ALPHABET_SWIGLU_BWD_MATH" if backward else "ALPHABET_SWIGLU_FWD_MATH",
+            os.getenv("ALPHABET_SWIGLU_FUSED_MATH", "0"),
+        ) == "1",
         enable_fp_fusion=False, num_warps=num_warps,
     )
 
 
 def packed_swiglu_vec2d(joint: Tensor) -> Tensor:
+    if joint.numel() >= 2**31 and wide_swiglu_enabled():
+        return _wide_swiglu(joint)
     mode = _vector_swiglu_mode()
     if mode == "off":
         return _off_swiglu(joint)
@@ -125,6 +139,65 @@ def _off_swiglu(joint: Tensor) -> Tensor:
     output = joint.new_empty((*joint.shape[:-1], joint.shape[-1] // 2))
     _launch_swiglu(joint, joint, output, backward=False)
     return output
+
+
+def padded_projection(x: Tensor, weight: Tensor, hidden: int) -> Tensor:
+    # Pad only the tail of the projected gate half. All trained weight rows retain their identity.
+    pad = (-2 * hidden) % 8
+    joint = torch.nn.functional.linear(x, torch.nn.functional.pad(weight, (0, 0, 0, pad)))
+    return _padded_swiglu(joint, hidden)
+
+
+@triton_op("alphabet::padded_row_swiglu", mutates_args=())
+def _padded_swiglu(joint: Tensor, hidden: int) -> Tensor:
+    out = joint.new_empty((*joint.shape[:-1],hidden))
+    _launch_swiglu(joint,joint,out,backward=False,logical_hidden=hidden)
+    return out
+
+
+@triton_op("alphabet::padded_row_swiglu_backward", mutates_args=())
+def _padded_swiglu_b(joint: Tensor, grad: Tensor, hidden: int) -> Tensor:
+    out = torch.empty_like(joint)
+    _launch_swiglu(joint,grad.contiguous(),out,backward=True,logical_hidden=hidden)
+    return out
+
+
+def _padded_setup(ctx,inputs,output):
+    joint,ctx.hidden=inputs
+    ctx.save_for_backward(joint)
+
+
+def _padded_grad(ctx,grad):
+    (joint,)=ctx.saved_tensors
+    if torch.is_grad_enabled():
+        v,g=joint[...,:2*ctx.hidden].chunk(2,-1)
+        dx=torch.cat((grad*torch.nn.functional.silu(g),torch.ops.aten.silu_backward(grad*v,g)),-1)
+        return torch.nn.functional.pad(dx,(0,joint.shape[-1]-dx.shape[-1])),None
+    return _padded_swiglu_b(joint,grad,ctx.hidden),None
+
+
+_padded_swiglu.register_autograd(_padded_grad,setup_context=_padded_setup)
+
+
+@triton_op("alphabet::wide_row_swiglu", mutates_args=())
+def _wide_swiglu(joint: Tensor) -> Tensor:
+    if os.getenv("ALPHABET_SWIGLU_FWD", "1") == "1":
+        return _off_swiglu(joint)
+    value, gate = joint.chunk(2, dim=-1)
+    return value * torch.nn.functional.silu(gate)
+
+
+def _wide_swiglu_grad(ctx, grad: Tensor) -> Tensor:
+    (joint,) = ctx.saved_tensors
+    if (os.getenv("ALPHABET_SWIGLU_BWD", "1") == "1" and grad.is_contiguous()
+            and not torch.is_grad_enabled()):
+        return _off_swiglu_backward(joint, grad)
+    value, gate = joint.chunk(2, dim=-1)
+    return torch.cat((grad * torch.nn.functional.silu(gate),
+                      torch.ops.aten.silu_backward(grad * value, gate)), dim=-1)
+
+
+_wide_swiglu.register_autograd(_wide_swiglu_grad, setup_context=_save_joint)
 
 
 @triton_op("alphabet::vector8_swiglu_forward", mutates_args=())
@@ -289,7 +362,9 @@ def _launch_rms_bwd(x, weight, inverse, grad, need_dx, need_dw) -> tuple[Tensor,
     block_rows = _rmsnorm_backward_rows(width)
     sms = (_vec_sms(x.device.index) if x.is_cuda
            else torch.cuda.get_device_properties(x.device).multi_processor_count)
-    ctas = min(2 * sms, triton.cdiv(rows, block_rows))
+    dense = x.is_contiguous() and grad.is_contiguous() and need_dx and need_dw
+    use_more = dense and x.dtype == torch.bfloat16 and selected("rms_rows", rows, width, True, x.device)
+    ctas = min((8 if use_more else 2) * sms, triton.cdiv(rows, block_rows))
     partial = x.new_empty((ctas, width) if need_dw else (0,), dtype=torch.float32)
     wrap_triton(_rmsnorm_backward_kernel)[(ctas,)](
         x, weight, inverse, grad, dx, partial, rows, width, _row_pitch(x), _row_pitch(grad),

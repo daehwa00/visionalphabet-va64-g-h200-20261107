@@ -14,6 +14,9 @@ def run_case():
     import torch
     from bench import measure, ROOT, DEFAULT, GRAPH
     from real_final_driver import configure
+    if loc := os.getenv("ALPHABET_FX_LOCATION_LOG"):
+        from wave3_locations import instrument
+        instrument(loc)
     arch, b, workers, action = sys.argv[2:]
     b, workers = int(b), int(workers)
     configure(arch)
@@ -25,7 +28,7 @@ def run_case():
             f.write(json.dumps(dict(event=event, arch=arch,b=b,w=workers,action=action,data=row))+"\n")
     os.environ.update(VALIDATION_ARCH=arch,H200_ARM=f"{arch}-{b}-{workers}-{action}",
         SAVE_BASELINE_REFERENCE=str(int(action=="reference")),
-        COMPARE_BASELINE_REFERENCE=str(int(action=="parity" and (ROOT/f"reference-{arch}-{b}.pt").exists())),
+        COMPARE_BASELINE_REFERENCE=str(int(action in ("parity","tune") and (ROOT/f"reference-{arch}-{b}.pt").exists())),
         H200_SAME_BATCH_PARITY=str(int(action=="parity")),H200_PROFILE_AFTER=str(int(action=="parity")))
     try:
         measure(SimpleNamespace(kind="real", mode=DEFAULT if action=="reference" else GRAPH,

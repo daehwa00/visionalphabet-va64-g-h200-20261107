@@ -1,0 +1,65 @@
+{
+  "kernels": {
+    "device": [
+      9,
+      0,
+      132,
+      232448
+    ],
+    "grouped/7/7/1": true
+  },
+  "wide": true,
+  "math": 0,
+  "early": {
+    "early/56/0": false,
+    "early/56/1": false,
+    "early/28/0": false,
+    "early/28/1": false
+  },
+  "mode": {
+    "pico": "default",
+    "nano": "default"
+  },
+  "act_fwd": null,
+  "act_bwd": 1,
+  "norm_shapes": [
+    [
+      100352,
+      128
+    ],
+    [
+      401408,
+      80
+    ],
+    [
+      1605632,
+      72
+    ],
+    [
+      6422528,
+      64
+    ]
+  ],
+  "ragged_shapes": [
+    [
+      401408,
+      370
+    ],
+    [
+      1605632,
+      126
+    ]
+  ],
+  "wide_shapes": [
+    [
+      6422528,
+      296
+    ]
+  ],
+  "wide_ratio": {
+    "forward": 1,
+    "backward": 0.7727255773455223
+  },
+  "grouped_ratio": {},
+  "retry_nano_tuned": true
+}
