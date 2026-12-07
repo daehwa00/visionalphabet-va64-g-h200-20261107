@@ -55,9 +55,15 @@ def main():
     control=ROOT/"unified-control"
     if not control.exists():subprocess.run(["git","worktree","add","--detach",str(control),PRIOR],check=True)
     result={"cases":[]}
+    from surgical_probe import run_isolated
+    try:result["surgical"]=run_isolated(ROOT)
+    except Exception:result["isolated_error"]=traceback.format_exc()[-1800:]
+    emit(result)
     for arch,b,ref in (("pico",2048,True),("pico",2048,False),("nano",2048,True),("nano",2048,False),("nano",3072,False),("pico",4096,False)):
         output=ROOT/f"final-{arch}-{b}-{int(ref)}.jsonl";output.write_text("")
         env=dict(os.environ,FINAL_JOURNAL=str(output),TORCHINDUCTOR_CACHE_DIR=str(ROOT/("archived-inductor" if ref else "final-inductor")/arch))
+        # Keep original control, selected and isolation compiler outputs attributable.
+        env["TRITON_CACHE_DIR"]=str(ROOT/("control-triton" if ref else "production-triton")/arch)
         if ref:env["PYTHONPATH"]=":".join(map(str,(HERE.parent/"pico", control/"src",control/"scripts")))+":"+env["PYTHONPATH"]
         if not ref:
             env.update(TRITON_KERNEL_DUMP="1", TRITON_DUMP_DIR=str(ROOT/"unified-dump"))
@@ -72,6 +78,7 @@ def main():
     try:
         from final_asm import collect
         result["assembly"]=collect(ROOT)
+        result["archived_control_assembly"]=collect(ROOT,control=True)
     except Exception:result["assembly_error"]=traceback.format_exc()[-1800:]
     emit(result)
 if __name__=="__main__":

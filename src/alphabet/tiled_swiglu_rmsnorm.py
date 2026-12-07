@@ -102,6 +102,10 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
     block_cols = min(512, triton.next_power_of_2(hidden))
     block_rows = 8
     num_warps = 4
+    if backward:
+        # Value, gate and upstream planes are live together in the adjoint.
+        # Bound the per-lane tile footprint while keeping coalesced columns.
+        block_rows = min(block_rows, (16 * 32 * num_warps) // block_cols)
     # A nearly full row tile can use wider row grouping while both input
     # planes fit in L2. Streaming inputs use smaller two-warp CTAs.
     vector_elements = 16 // joint.element_size()

@@ -256,13 +256,18 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     Pair* drive_amp = WideForward ? alternate + Area * 8 : nullptr;
     const int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles, mode = 4 * pole;
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
-    const long long pixels = static_cast<long long>(gridDim.x / kPoles) * Area;
+#ifdef UNIFIED_NARROW_OFFSETS
+    using Offset = int;
+#else
+    using Offset = long long;
+#endif
+    const Offset pixels = static_cast<Offset>(gridDim.x / kPoles) * Area;
     auto readout_offset = [&](int p, int dir, int channel) {
-        const long long pixel = static_cast<long long>(image) * Area + p;
+        const Offset pixel = static_cast<Offset>(image) * Area + p;
         if constexpr (Grouped) return ((channel * 64 + pole) * pixels + pixel) * 4 + dir;
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
-    const long long plane_stride = Grouped ? 128 * pixels : Modes;
+    const Offset plane_stride = Grouped ? 128 * pixels : Modes;
 #ifdef UNIFIED_VECTOR_STORE
     constexpr bool transpose = Grouped && !Backward && !Direct;
 #else
@@ -275,7 +280,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
     const Pair mx = Jump && lane % 4 == 3 ? load_pair(x, pole * Entries + 8) : Pair{};
     const Pair my = Jump && lane % 4 == 3 ? load_pair(y, pole * Entries + 8) : Pair{};
-    raw += static_cast<long long>(image) * Area * 128 + 2 * pole;
+    raw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
     for (int p = threadIdx.x; p < Area; p += Threads) {
         const T* ptr = raw + p * 128;
         float4 q = make_float4(float(ptr[0]), float(ptr[1]), float(ptr[64]), float(ptr[65]));
@@ -500,7 +505,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
             }
             __syncthreads();
         }
-        draw += static_cast<long long>(image) * Area * 128 + 2 * pole;
+        draw += static_cast<Offset>(image) * Area * 128 + 2 * pole;
         for (int p = threadIdx.x; p < Area; p += Threads) {
             const T* ptr = raw + p * 128;
             float scale = CacheGrouped ? grouped_scale[p] : rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),

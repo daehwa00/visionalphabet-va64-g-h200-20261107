@@ -64,7 +64,7 @@ def kernel_spec(
 
 @cache
 def _module(
-    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False
+    device, height, width, dtype, jump, direct, backward, promote, threads, grad=None, grouped=False, narrow=False, cache_inputs=True
 ):
     from .fused_stem_ops import _compile_source
 
@@ -72,11 +72,13 @@ def _module(
         height, width, dtype, jump, direct, backward, promote, threads, grad, grouped
     )
     source = _source() + "\n" + definition + "\n"
+    if narrow:
+        source = "#define UNIFIED_NARROW_OFFSETS\n" + source
     capability = torch.cuda.get_device_capability(device)
     if (
         capability >= (8, 0)
         and shared + 12 * height * width + 256 <= torch.cuda.get_device_properties(device).shared_memory_per_block_optin
-        and dtype == torch.bfloat16 and grouped and backward and promote
+        and cache_inputs and dtype == torch.bfloat16 and grouped and backward and promote
         and not jump
     ):
         source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
@@ -133,6 +135,9 @@ def _launch(
         threads = 128 if backward or 8 * max(height, width) <= 64 else 256
     else:
         threads = _threads(height, width, drive.dtype, jump, direct, backward)
+    # 1024 readout components per pixel bound both input and output offsets.
+    multi_pass_adjoint = grouped and backward and height * width > threads
+    narrow = multi_pass_adjoint and batch * height * width * 1024 < 2**31
     with torch.cuda.device(device):
         module, shared = _module(
             device,
@@ -146,6 +151,9 @@ def _launch(
             threads,
             norm_grad,
             grouped,
+            narrow,
+            # Wide addresses and cached amplitudes compete with the live scan history.
+            not multi_pass_adjoint or narrow,
         )
         _ensure_context(module.driver, device)
         buffers = (

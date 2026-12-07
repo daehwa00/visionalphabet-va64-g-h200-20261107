@@ -37,12 +37,13 @@ def assemble(ptx,symbol,source):
                 registers=int(regs[1]) if regs else None,
                 stack_store_load=list(map(int,m.groups())) if m else None,ptxas=p.stderr[-650:],rc=p.returncode)
 
-def collect(root):
+def collect(root,control=False):
     rows=[];seen=set()
-    for info in sorted((root/"asm-native").glob("*/*.json")):
+    for info in (() if control else sorted((root/"asm-native").glob("*/*.json"))):
         symbol=json.loads(info.read_text())['symbol']
         rows.append(assemble(info.parent/"input.ptx",symbol,"loaded NVRTC module"))
-    for top in (Path(os.environ["TRITON_CACHE_DIR"]),root/"final-inductor",root/"unified-dump"):
+    directories = (root/"control-triton", root/"archived-inductor") if control else (root/"production-triton", root/"final-inductor", root/"unified-dump")
+    for top in directories:
         for p in top.rglob("*.ptx"):
             if not any(v in p.name for v in TRITON):continue
             data=p.read_bytes()
