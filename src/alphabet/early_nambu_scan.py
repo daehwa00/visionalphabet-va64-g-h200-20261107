@@ -7,6 +7,7 @@ from torch import Tensor
 from torch.library import custom_op, triton_op
 
 from .anchored_fullrank_observable_fast import _launch, _reduce, _scan_inputs
+from .scan_tuning import selected
 from .product_scan_contracts import DEFAULT_EPSILON
 
 
@@ -25,7 +26,7 @@ def supported(drive, poles, *, coarse):
     return (batch > 0 and major >= 8 and 0 < height <= 64 and width > 0
             and channels == 2 * modes and modes in (32, 64)
             and 4 * modes <= thread_limit
-            and max(32 * height, 16 * 62) * modes + 256 <= shared_limit
+            and max(48 * height, 16 * 62) * modes + 256 <= shared_limit
             and (not coarse or not (height % 2 or width % 2))
             and all(p.dtype == torch.float32 and p.device == drive.device for p in poles))
 
@@ -34,7 +35,10 @@ def _geometry(states, coarse, backward):
     _, batch, height, width, modes = states.shape
     columns = width // 2 if coarse else width
     # Four row workers share the raw directional states. Backward also stores the rounded adjoints.
-    shared = 4 * height * modes * 8
+    shared = 4 * height * modes * (8 + 2 * states.element_size() if backward else 8)
+    if backward and _trial(states, coarse, True):
+        shared = max(4 * height * modes * 8, 4 * 8 * modes * 8)
+        return (batch * columns, 1), 4 * modes, shared
     if backward:
         shared = max(shared, 4 * 62 * modes * 4)
     return (batch * columns, 1), 4 * modes, shared
@@ -56,9 +60,15 @@ def _operands(states, pole, tables, weights, kind, epsilon):
     )
 
 
+def _trial(states, coarse, backward):
+    _, _, height, width, _ = states.shape
+    return states.dtype == torch.bfloat16 and selected("coarse" if coarse else "local", height, width, backward)
+
+
 def _name(coarse, rms, direction, states):
     dtype = "fp32" if states.dtype == torch.float32 else "bf16"
-    return f"wide_{'coarse_' if coarse else ''}nambu_{direction}_{dtype}"
+    prefix = "replay" if _trial(states, coarse, direction=="backward") else "wide"
+    return f"{prefix}_{'coarse_' if coarse else ''}nambu_{direction}_{dtype}"
 
 
 @custom_op("alphabet::early_nambu_vertical", mutates_args=(), device_types="cuda")
@@ -102,14 +112,11 @@ def _back(
     rms: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     dx, dp, dw = _fake_back(states, pole, tables, weights, dy, kind, epsilon, coarse, rms)
-    _, batch, height, width, modes = states.shape
-    columns = width // 2 if coarse else width
-    adjoints = states.new_empty((batch, columns, 4, height, 2, modes))
     _launch(
         _name(coarse, rms, "backward", states),
         states,
         *_geometry(states, coarse, True),
-        (*_operands(states, pole, tables, weights, kind, epsilon), dy.contiguous(), dx, dp, dw, adjoints),
+        (*_operands(states, pole, tables, weights, kind, epsilon), dy.contiguous(), dx, dp, dw),
     )
     return dx, dp, dw
 

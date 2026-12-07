@@ -9,6 +9,7 @@ import torch
 from torch import Tensor
 from torch.library import custom_op
 
+from .scan_tuning import selected
 from alphabet.cuda_nvrtc import _CudaModule, _ensure_context
 
 _TYPES = {torch.float32: "fp32", torch.bfloat16: "bf16"}
@@ -64,7 +65,10 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float,
     pixels = dy.numel() // (2 * _MODES)
     tiles = (pixels + _TILE_PIXELS - 1) // _TILE_PIXELS
     partials = weights.new_empty((tiles, weights.numel()))
-    _launch(f"r7cd_nosoftnorm_backward_{_TYPES[source.dtype]}", source, tiles, _MODES,
+    height, width = dy.shape[-3:-1] if dy.ndim >= 3 else (1, pixels)
+    use_shared = source.dtype == torch.bfloat16 and selected("late", height, width, True)
+    name = "shared_rms_backward" if use_shared else f"r7cd_nosoftnorm_backward_{_TYPES[source.dtype]}"
+    _launch(name, source, tiles, _MODES,
             (source, weights, dy.contiguous(), pixels, grouped, epsilon, dx, partials))
     _launch("r7cd_nosoftnorm_reduce", source, weights.numel() // 32, 256,
             (partials, tiles, weights.numel(), dw))

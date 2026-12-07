@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 from torch.library import custom_op
 
+from .scan_tuning import selected
 from .cuda_nvrtc import _CudaModule, _ensure_context
 from .softball_ref3x3_flash import _TYPES
 
@@ -73,11 +74,13 @@ def _module(
     source = _source() + "\n" + definition + "\n"
     capability = torch.cuda.get_device_capability(device)
     props = torch.cuda.get_device_properties(device)
+    tiled = grouped and selected("grouped", height, width, backward)
     if grouped and backward and not jump and shared + 12 * height * width <= props.shared_memory_per_block_optin:
-        source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
-        shared += 12 * height * width
-    if grouped and not backward and threads == 512:
-        shared += 64 * height * width
+        if tiled or height * width > 64:
+            source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
+            shared += 12 * height * width
+    if tiled and dtype == torch.bfloat16 and (not backward or height * width > 64):
+        source = "#define UNIFIED_STRIP_CHECKPOINT\n" + source
     module = _CudaModule(_compile_source(capability, source), device)
     module.load_function("unified_tile", shared)
     return module, shared
@@ -127,9 +130,6 @@ def _launch(
         props = torch.cuda.get_device_properties(device)
         if backward:
             threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
-        elif (max(height, width) <= 16 and props.max_threads_per_multi_processor >= 512
-              and 144 * height * width + 48 <= props.shared_memory_per_block_optin):
-            threads = 512
     with torch.cuda.device(device):
         module, shared = _module(
             device,

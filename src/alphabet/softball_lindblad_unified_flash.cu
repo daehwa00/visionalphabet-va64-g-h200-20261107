@@ -242,7 +242,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     constexpr bool KeepCheckpoint = H == 14 && W == 14 && Direct && Backward;
     constexpr bool WideForward = H == 14 && W == 14 && Direct && !Backward && Threads == 512;
     constexpr bool CacheDrive = (KeepCheckpoint || WideForward) && !Jump;
-    constexpr bool ParallelReplay = (Grouped && !Backward && Threads == 512) || WideForward || (KeepCheckpoint && Threads == 512);
+    constexpr bool ParallelReplay = WideForward || (KeepCheckpoint && Threads == 512);
 #ifdef UNIFIED_CACHE_GROUPED_INPUTS
     constexpr bool CacheGrouped = Grouped && Backward && !Jump;
 #else
@@ -271,6 +271,14 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     for (int p = threadIdx.x; p < Area; p += Threads) {
         const T* ptr = raw + p * 128;
         float4 q = make_float4(float(ptr[0]), float(ptr[1]), float(ptr[64]), float(ptr[65]));
+#ifdef UNIFIED_STRIP_CHECKPOINT
+        if constexpr (Grouped && sizeof(T)==2) {
+            const auto lo = *reinterpret_cast<const __nv_bfloat162*>(ptr);
+            const auto hi = *reinterpret_cast<const __nv_bfloat162*>(ptr+64);
+            const float2 l = __bfloat1622float2(lo), h = __bfloat1622float2(hi);
+            q=make_float4(l.x,l.y,h.x,h.y);
+        }
+#endif
         float scale = rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(q.x, q.z),
                                                 diagonal<true>(q.y, q.w)), 1.f));
         sm.q[p] = make_float4(scale * q.x, scale * q.y, scale * q.z, scale * q.w);
@@ -390,7 +398,11 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                 const Pair a = directional_pole(py, v), b = directional_pole(my, v);
                 const int dir = pauli(h, v);
                 // Keep the vertical states in registers for the grouped 14-row adjoint.
+                #ifdef UNIFIED_STRIP_CHECKPOINT
+                constexpr bool RegisterReplay = false;
+#else
                 constexpr bool RegisterReplay = Grouped && !Jump && H == 14;
+#endif
                 Pair history[RegisterReplay ? H : 1];
                 Pair state{};
                 bool reuse = KeepCheckpoint && h == 1 && vstep == 0;

@@ -83,8 +83,8 @@ def main():
         # Always print a compact cumulative packet so an allocation deadline preserves completed cases.
         print("RAW_PACKET "+base64.b64encode(zlib.compress(json.dumps(packet).encode(),9)).decode(),flush=True)
         print("WINDOW_PACKET "+base64.b64encode(zlib.compress(json.dumps(rows).encode(),9)).decode(),flush=True)
-        return max((r["data"]["images_per_s"] for r in rows if r["arch"]==arch and r["b"]==b
-                    and r["w"]==workers and r["event"]=="real"),default=0)
+        return max((r["data"]["images_per_s"] for r in rows if r["event"]=="real" and r["arch"]==arch
+                    and r["b"]==b and r["w"]==workers),default=0)
     best={}
     for arch in ("pico","nano"):
         run(arch,2048,24,"reference")

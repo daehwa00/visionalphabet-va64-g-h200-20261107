@@ -165,14 +165,22 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
     y[index + modes] = value.im;
 }
 
-template<class T>
+template<class T, bool SharedMatrix=false>
 __device__ __forceinline__ void backward(const T* x, const float* weights, const float* dy,
                                          int pixels, int grouped, float epsilon, T* dx,
-                                         float* partial, Exchange& input, Exchange& grad) {
+                                         float* partial, Exchange& input, Exchange& grad, float* matrix_sums=nullptr) {
     constexpr int coordinates = base_coordinates + squeeze_coordinates;
     int p = threadIdx.x % poles, g = threadIdx.x / poles;
     const float* w = weights + threadIdx.x;
-    float sums[coordinates] = {};
+    float sums[SharedMatrix ? coordinates-32 : coordinates] = {};
+    if constexpr (SharedMatrix)
+        for(int k=0;k<32;++k) matrix_sums[k*modes+threadIdx.x]=0.f;
+    auto acc=[&](int k) -> float& {
+        if constexpr (SharedMatrix) {
+            if(k>=normal && k<normal+32) return matrix_sums[(k-normal)*modes+threadIdx.x];
+            return sums[k<normal ? k : k-32];
+        } else return sums[k];
+    };
     int first = blockIdx.x * tile_pixels;
     int last = min(pixels, first + tile_pixels);
     for (int pixel = first; pixel < last; ++pixel) {
@@ -195,8 +203,8 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
         #pragma unroll
         for (int i = 0; i < directions; ++i) {
             Complex da = mul(z[i], conj(upstream));
-            sums[holomorphic+i] += da.re;
-            sums[holomorphic+4+i] += da.im;
+            acc(holomorphic+i) += da.re;
+            acc(holomorphic+4+i) += da.im;
             dz[i] = mul(weight(w, holomorphic+i, holomorphic+4+i), upstream);
         }
         #pragma unroll
@@ -205,8 +213,8 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
             for (int j = 0; j < directions; ++j) {
                 int k = i * directions + j;
                 Complex delta = mul(mul(z[i], conj(z[j])), dq);
-                sums[normal+k] += delta.re;
-                sums[normal+16+k] += delta.im;
+                acc(normal+k) += delta.re;
+                acc(normal+16+k) += delta.im;
                 Complex c = mul(weight(w, normal+k, normal+16+k), conj(dq));
                 Complex product = mul(c, z[j]);
                 coupling += dot(z[i], product);
@@ -221,9 +229,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
         for (int d = 0; d < directions; ++d) {
             Complex state = unsqueezed[d];
             Complex delta = add(dz[d], scale(z[d], d_power));
-            sums[base_coordinates + d] += dot(delta, state);
-            sums[base_coordinates + directions + d] += dot(delta, {state.re, -state.im});
-            sums[base_coordinates + 2 * directions + d] += dot(delta, {state.im, state.re});
+            acc(base_coordinates + d) += dot(delta, state);
+            acc(base_coordinates + directions + d) += dot(delta, {state.re, -state.im});
+            acc(base_coordinates + 2 * directions + d) += dot(delta, {state.im, state.re});
             // The real two-by-two transform is symmetric.
             dz[d] = squeeze(delta, w, d);
             grad.store(d, g, p, dz[d]);
@@ -243,8 +251,8 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                 dw = add(dw, mul(input.load(d, other, p), conj(dz[d])));
                 correction[d] = add(correction[d], mul(grad.load(d, other, p), c));
             }
-            sums[other] += dw.re;
-            sums[channels + other] += dw.im;
+            acc(other) += dw.re;
+            acc(channels + other) += dw.im;
         }
         int plane = grouped ? poles : modes;
         #pragma unroll
@@ -261,7 +269,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
     float* out = partial + (threadIdx.x / 32 * gridDim.x + blockIdx.x) * 32 + threadIdx.x % 32;
     #pragma unroll
     for (int i = 0; i < coordinates; ++i)
-        out[WIDE_ELEMENT(i) * gridDim.x * modes] = sums[i];
+        out[WIDE_ELEMENT(i) * gridDim.x * modes] = acc(i);
 }
 
 }  // namespace
@@ -303,4 +311,11 @@ extern "C" __global__ void r7cd_nosoftnorm_reduce(const float* partial, int tile
             value += subtotals[row][lane];
         dw[index] = value;
     }
+}
+
+extern "C" __global__ void shared_rms_backward(const __nv_bfloat16* x, const float* w,
+     const float* dy, int pixels, int grouped, float eps, __nv_bfloat16* dx, float* partial) {
+    __shared__ Exchange input, grad;
+    __shared__ float matrix_sums[32*modes];
+    backward<__nv_bfloat16,true>(x,w,dy,pixels,grouped,eps,dx,partial,input,grad,matrix_sums);
 }
