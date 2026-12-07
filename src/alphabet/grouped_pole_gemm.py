@@ -4,6 +4,8 @@ import triton
 import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
+from .kernel_layout import pole_row_tile
+
 
 @torch.compiler.assume_constant_result
 def _launch_limits(device):

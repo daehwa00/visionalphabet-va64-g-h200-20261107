@@ -58,7 +58,7 @@ def main():
     for arch,b,ref in (("pico",2048,True),("pico",2048,False),("nano",2048,True),("nano",2048,False),("nano",3072,False),("pico",4096,False)):
         output=ROOT/f"final-{arch}-{b}-{int(ref)}.jsonl";output.write_text("")
         env=dict(os.environ,FINAL_JOURNAL=str(output),TORCHINDUCTOR_CACHE_DIR=str(ROOT/("archived-inductor" if ref else "final-inductor")/arch))
-        if ref:env["PYTHONPATH"]=":".join(map(str,(control/"src",control/"scripts")))+":"+env["PYTHONPATH"]
+        if ref:env["PYTHONPATH"]=":".join(map(str,(HERE.parent/"pico", control/"src",control/"scripts")))+":"+env["PYTHONPATH"]
         if not ref:
             env.update(TRITON_KERNEL_DUMP="1", TRITON_DUMP_DIR=str(ROOT/"unified-dump"))
         rec=dict(arch=arch,b=b,reference=ref);start=time.monotonic()

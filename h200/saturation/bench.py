@@ -224,9 +224,11 @@ def measure(args, emit):
         if (record_control or compare_control) and reference_path.with_suffix(".batch").is_file():
             first=tuple(t.cuda() for t in torch.load(reference_path.with_suffix(".batch")))
         external_reference = None
-        if os.getenv("COMPARE_BASELINE_REFERENCE") == "1":
+        if os.getenv("COMPARE_BASELINE_REFERENCE") == "1" and reference_path.is_file() and reference_path.with_suffix(".batch").is_file():
             first = tuple(t.cuda() for t in torch.load(reference_path.with_suffix(".batch")))
             external_reference = torch.load(reference_path)
+        elif os.getenv("COMPARE_BASELINE_REFERENCE") == "1":
+            emit("reference_unavailable", dict(reason="Archived reference failed; continue independent selected-mode and timing measurements"))
         if os.getenv("H200_NCU_CHILD")=="1":
             step=training_step(model,optimizer,mode,first,True,False)
             torch.cuda.synchronize()
