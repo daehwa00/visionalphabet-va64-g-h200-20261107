@@ -50,5 +50,5 @@ fi
 
 c++ -O3 -std=c++17 -fPIC -shared ../pico/imagenet_uint8_bicubic.cpp -o ../pico/imagenet_uint8_bicubic.so
 mkdir -p "$root/baseline"
-git archive 4daf0bc3532431e436719dc5f0a4ba9dd9f47ee4 src scripts | tar -x -C "$root/baseline"
+git -C "$(git rev-parse --show-toplevel)" archive 4daf0bc3532431e436719dc5f0a4ba9dd9f47ee4 src scripts | tar -x -C "$root/baseline"
 exec python3 -u paired.py

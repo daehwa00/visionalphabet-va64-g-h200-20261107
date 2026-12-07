@@ -215,10 +215,16 @@ def measure(args, emit):
             return step(batch)
 
         warm = []
+        grad_hashes = []
         for i in range(WARMUP):
             warm.append(tuple(v.clone() for v in one_step()))
             if i == 0 and not profiling:
                 probe = gradient_probe(model, mode, batch_size, args.scratch)
+            if i < 4 and not real and not profiling and batch_size in (512, 1024):
+                grads = torch.cat([p.grad.detach().flatten().float() for p in model.parameters()])
+                if not torch.isfinite(grads).all().item():
+                    raise FloatingPointError(f"Nonfinite gradient on warmup step {i}")
+                grad_hashes.append(hashlib.sha256(grads.cpu().numpy().tobytes()).hexdigest())
         torch.cuda.synchronize()
         warmup_and_setup_s = time.perf_counter() - setup_start
         setup_gib = torch.cuda.max_memory_allocated() / GIB
@@ -254,7 +260,7 @@ def measure(args, emit):
                        setup_peak_reserved_gib=setup_reserved_gib, warmup_and_setup_s=warmup_and_setup_s,
                        step0_loss=finite_number(float(metrics[0, 0])),
                        step0_grad_norm=finite_number(float(metrics[0, 1])),
-                       warmup_losses=metrics[:4, 0].tolist(), step3_loss=finite_number(float(metrics[3, 0])),
+                       warmup_gradient_hashes=grad_hashes, warmup_losses=metrics[:4, 0].tolist(), step3_loss=finite_number(float(metrics[3, 0])),
                        all_finite=bool(torch.isfinite(metrics).all()) and finite_after_window(model, optimizer),
                        dynamo_graph_breaks=sum(counters["graph_break"].values()),
                        dynamo_unique_graphs=counters["stats"]["unique_graphs"],
