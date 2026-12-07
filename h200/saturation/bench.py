@@ -207,34 +207,16 @@ def measure(args, emit):
         reference_path = ROOT / f"reference-{os.getenv('VALIDATION_ARCH')}-{batch_size}.pt"
         if os.getenv("SAVE_BASELINE_REFERENCE") == "1":
             torch.save(tuple(t.cpu() for t in first), reference_path.with_suffix(".batch"))
-            ref_step = training_step(model, optimizer, DEFAULT, first, real, False)
-            loss, _ = ref_step(first)
-            grads = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
-            torch.save((loss.item(), grads), reference_path)
-            emit("baseline_reference", dict(loss=loss.item(), gradients=grads.numel()))
-            del ref_step, loss, grads, optimizer, model
-            import gc
-            gc.collect()
-            torch.cuda.empty_cache()
-            model = build("cuda")
-            optimizer, _ = optimizer_contract(model)
-            reference_graph = training_step(model, optimizer, GRAPH, first, real, False)
+            # Archive the actual #976 graph update at the same fixed parameters and first image batch.
+            ref_step = training_step(model, optimizer, GRAPH, first, real, False)
             try:
-                graph_loss, _ = reference_graph(first)
-                torch.cuda.synchronize()
-                default_loss, default_grads = torch.load(reference_path)
-                graph_grads = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
-                delta = graph_grads - default_grads
-                emit("baseline_repeat", dict(loss_delta=graph_loss.item()-default_loss,
-                    max_abs_grad_delta=delta.abs().max().item(),
-                    relative_grad_l2=(delta.norm()/default_grads.norm()).item(),
-                    exact_gradient=torch.equal(graph_grads,default_grads)))
-                del graph_grads, default_grads, delta
-                path = ROOT / f"base-profile-{os.getenv('VALIDATION_ARCH')}-{batch_size}.json"
-                prof = profile_steps(lambda: reference_graph(next(batches)), PROFILE_STEPS, path)
-                emit("baseline_profile", prof)
+                loss, _ = ref_step(first)
+                grads = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+                torch.save((loss.item(), grads), reference_path)
+                emit("baseline_reference", dict(loss=loss.item(), gradients=grads.numel(),
+                     capture_count=ref_step.capture_count, graph_breaks=sum(counters["graph_break"].values())))
             finally:
-                reference_graph.graph.reset()
+                ref_step.graph.reset()
             return
         control_path=ROOT / f"wave2-control-{os.getenv('VALIDATION_ARCH')}-{batch_size}.pt"
         record_control=os.getenv("WAVE3_RECORD_CONTROL")=="1"
@@ -386,6 +368,19 @@ def measure(args, emit):
                        inductor_cudagraph_skips=counters["inductor"]["cudagraph_skips"],
                        capture_count=graph.capture_count if graph else None,
                        projected_hours=project(images_per_s), **probe)
+        if batch_size==2048:
+            from alphabet.channel_cayley import cayley
+            modules=[m for m in model.modules() if hasattr(m,"channel_cayley_raw")]
+            with torch.no_grad():
+                raw=torch.cat([m.channel_cayley_raw for m in modules])
+                # Include a nonzero deterministic stress probe alongside actual post-window weights.
+                sample=torch.randn((256,16),device=raw.device,generator=torch.Generator(device=raw.device).manual_seed(713))*.2
+                def gram(q):
+                    re,im=cayley(q)
+                    eye=torch.eye(4,device=re.device,dtype=torch.complex128)
+                    w=torch.complex(re.double(),im.double())+eye
+                    return torch.linalg.matrix_norm(w.mH@w-eye).max().item()
+                emit("gram",dict(trained_frobenius=gram(raw),stress_frobenius=gram(sample),groups=raw.shape[0]))
         if real:
             samples = [value for when, value in util.samples if start <= when <= finish]
             picture.update(workers=workers, prefetch_factor=int(os.environ.get("LOADER_DEPTH", "4")),

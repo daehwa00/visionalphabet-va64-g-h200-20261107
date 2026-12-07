@@ -81,6 +81,13 @@ def _module(
     ):
         source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
         shared += 12 * height * width
+    if grouped and not backward and not direct and not jump and promote and dtype == torch.bfloat16:
+        area = height * width
+        packed_bytes = 32 * area * 2
+        limit = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+        if capability >= (8, 0) and area * 8 % 16 == 0 and shared + packed_bytes + 256 <= limit:
+            source = "#define UNIFIED_VECTOR_STORE\n" + source
+            shared += packed_bytes
     module = _CudaModule(_compile_source(capability, source), device)
     module.load_function("unified_tile", shared)
     return module, shared

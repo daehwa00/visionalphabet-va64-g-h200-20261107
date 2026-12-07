@@ -263,6 +263,13 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
     const long long plane_stride = Grouped ? 128 * pixels : Modes;
+#ifdef UNIFIED_VECTOR_STORE
+    constexpr bool transpose = Grouped && !Backward && !Direct;
+#else
+    constexpr bool transpose = false;
+#endif
+    T* transfer = reinterpret_cast<T*>(&sm + 1);
+    auto transfer_index = [&](int p, int dir, int k) { return (k * Area + p) * 4 + dir; };
     const bool column_valid = group < W, row_valid = group < H;
     const int column = column_valid ? group : 0, row = row_valid ? group : 0;
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
@@ -332,6 +339,11 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         if constexpr (Direct) {
                             save_path<Area>(sm.paths, value, p, g, dir);
                         } else {
+                            if constexpr (transpose) {
+                                transfer[transfer_index(p, dir, g)] = convert<T>(value.r);
+                                transfer[transfer_index(p, dir, g+4)] = convert<T>(value.i);
+                                continue;
+                            }
                             auto offset = readout_offset(p, dir, g);
                             readout[offset] = convert<T>(value.r);
                             readout[offset + plane_stride] = convert<T>(value.i);
@@ -357,6 +369,16 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                     for (int v = first; v < end; ++v)
                         vertical(h, v, col < W ? col : 0, col < W, sm.h);
                 __syncthreads();
+            }
+        }
+        if constexpr (transpose) {
+            constexpr int count = Area * 4 * sizeof(T) / 16;
+            static_assert(Area * 4 * sizeof(T) % 16 == 0);
+            const int4* staged = reinterpret_cast<const int4*>(transfer);
+            for (int v = threadIdx.x; v < 8 * count; v += Threads) {
+                const int k = v / count;
+                const long long base = readout_offset(0, 0, k % 4) + (k / 4) * plane_stride;
+                reinterpret_cast<int4*>(readout + base)[v % count] = staged[v];
             }
         }
         if constexpr (Direct) {

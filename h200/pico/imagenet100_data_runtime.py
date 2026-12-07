@@ -193,16 +193,25 @@ def dataset_digest(root: Path) -> tuple[str, int, int]:
     return digest.hexdigest(), train_count, validation_count
 
 
+DEFAULT_RRC_SCALE_MIN = 0.08
+
+
 def transforms_for_imagenet100(
-    *, randaugment_magnitude=9, randaugment_num_ops=2, random_erasing_prob=0.25
+    *,
+    randaugment_magnitude=9,
+    randaugment_num_ops=2,
+    random_erasing_prob=0.25,
+    rrc_scale_min: float = DEFAULT_RRC_SCALE_MIN,
 ) -> tuple[transforms.Compose, transforms.Compose]:
+    if not 0.0 < rrc_scale_min <= 1.0:
+        raise ValueError("RRC scale minimum must be in (0, 1]")
     mean = (0.485, 0.456, 0.406)
     standard_deviation = (0.229, 0.224, 0.225)
     train = transforms.Compose(
         [
             transforms.RandomResizedCrop(
                 224,
-                scale=(0.08, 1.0),
+                scale=(rrc_scale_min, 1.0),
                 interpolation=InterpolationMode.BICUBIC,
             ),
             transforms.RandomHorizontalFlip(),
@@ -247,12 +256,14 @@ def loaders(
     train_persistent_workers: bool = True,
     randaugment_magnitude: int = 9,
     randaugment_num_ops: int = 2,
+    rrc_scale_min: float = DEFAULT_RRC_SCALE_MIN,
     color_jitter: float = 0.0,
     random_erasing_prob: float = 0.25,
     compact_manifest: bool = False,
     gpu_randaugment: bool = False,
     tensor_crop: bool = False,
     clean_loader_workers: bool = False,
+    chunk_training_batches: bool = False,
 ) -> tuple[DataLoader[Any], DataLoader[Any]]:
     if tensor_crop and (not fast_gpu_augment or (randaugment_num_ops and not gpu_randaugment)):
         raise ValueError(
@@ -263,6 +274,7 @@ def loaders(
     train_transform, evaluation_transform = transforms_for_imagenet100(
         randaugment_magnitude=randaugment_magnitude,
         randaugment_num_ops=randaugment_num_ops,
+        rrc_scale_min=rrc_scale_min,
         random_erasing_prob=random_erasing_prob,
     )
     if compact_manifest:
@@ -321,6 +333,17 @@ def loaders(
         if clean_loader_workers:
             common["multiprocessing_context"] = clean_worker_context()
         common["prefetch_factor"] = prefetch_factor
+    task_images = batch_size
+    if chunk_training_batches and active_workers:
+        if not fast_gpu_augment:
+            raise ValueError("Chunked training requires the uint8 training transform")
+        import shutil
+        crop_h, crop_w = train_transform.transforms[0].size
+        per_image = 3 * crop_h * crop_w
+        depth = prefetch_factor or 2
+        free_bytes = shutil.disk_usage("/dev/shm").free
+        limit = max(1, int(0.65 * free_bytes) // (per_image * active_workers * depth))
+        task_images = next(i for i in range(min(batch_size, limit), 0, -1) if batch_size % i == 0)
     train_loader = DataLoader(
         train_dataset,
         shuffle=True,
@@ -328,8 +351,9 @@ def loaders(
         drop_last=True,
         persistent_workers=persistent_workers,
         **train_options,
-        **common,
+        **{**common, "batch_size": task_images},
     )
+    train_loader.training_batch_size = batch_size
     train_loader.random_erasing_prob = random_erasing_prob
     train_loader.gpu_randaugment = gpu_randaugment and randaugment_num_ops > 0
     train_loader.color_jitter = color_jitter
@@ -397,7 +421,21 @@ def device_batches(
     if device_index not in _PREFETCH_STREAMS:
         _PREFETCH_STREAMS[device_index] = torch.cuda.Stream(device=device_index)
     prefetch_stream = _PREFETCH_STREAMS[device_index]
-    iterator = iter(loader)
+    def host_batches():
+        chunks = getattr(loader, "training_batch_size", loader.batch_size) // loader.batch_size
+        source = iter(loader)
+        if chunks <= 1:
+            yield from source
+            return
+        from itertools import islice
+        while len(parts := list(islice(source, chunks))) == chunks:
+            # Merge pinned microbatches on the prefetch stream before batch-wide augmentation.
+            with torch.cuda.stream(prefetch_stream):
+                yield_batch = tuple(torch.cat([v.to(device, non_blocking=True) for v in values])
+                                    for values in zip(*parts))
+            yield yield_batch
+
+    iterator = iter(host_batches())
     fast = getattr(loader, "collate_fn", None) is collate_uint8
     gpu_randaugment = getattr(loader, "gpu_randaugment", False)
     with torch.cuda.stream(prefetch_stream):

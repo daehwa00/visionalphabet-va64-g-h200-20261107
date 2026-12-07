@@ -5,6 +5,12 @@ import triton.language as tl
 from torch.library import triton_op, wrap_triton
 
 
+@torch.compiler.assume_constant_result
+def _launch_limits(device):
+    props = torch.cuda.get_device_properties(device)
+    return props.multi_processor_count, props.L2_cache_size
+
+
 @triton.jit
 def _pole_residual_kernel(x, weight, out, rows: tl.constexpr, xs0: tl.constexpr,
                           xs1: tl.constexpr, xs2: tl.constexpr, ws0: tl.constexpr,
@@ -33,7 +39,10 @@ def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: boo
         result = x.new_empty((groups, width, rows), dtype=torch.bfloat16).transpose(1, 2)
     else:
         result = x.new_empty(x.shape, dtype=torch.float32 if keep_fp32 else torch.bfloat16)
-    tile = 64
+    sms, l2_bytes = _launch_limits(x.device)
+    # The adjoint changes input precision and writes mode-major output. Cache residency
+    # decides whether a larger tile amortizes the extra input traffic.
+    tile = pole_row_tile(groups, rows, width, mode_major, x.dtype == torch.bfloat16, sms, l2_bytes)
     wrap_triton(_pole_residual_kernel)[(triton.cdiv(rows, tile), groups)](
         x, weight, result, rows, *x.stride(), *weight.stride(), *result.stride(),
         tile, num_warps=4,

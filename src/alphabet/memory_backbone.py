@@ -15,6 +15,7 @@ from torch.nn import functional
 from .complex_layers import ComplexLinear
 from .factorized_complex_scan_reader import FactorizedComplexConv2dReader
 from .factorized_reader_kernels import real_gram_kernel_energy, real_packed_spatial
+from .kernel_layout import pad_projection
 from .gated_post_fusion import GatedComplexPostFusion
 from .packed_activation_dispatch import packed_activation_dispatch_enabled, packed_swiglu
 from .phase_gated_transition import PathOnlyCollapse
@@ -23,6 +24,8 @@ from .tiled_swiglu_rmsnorm import (
     _CompiledChannelRMSNorm,
     channel_rmsnorm,
     packed_swiglu_vec2d,
+    padded_projection,
+    _l2_bytes,
     rmsnorm_eligible,
     tiled_swiglu_rmsnorm_enabled,
 )
@@ -279,16 +282,23 @@ class SwiGLU(nn.Module):
         return result
 
     def forward(self, x: Tensor) -> Tensor:
-        joint = self.value_gate(self.norm(x))
+        normalized = self.norm(x)
+        if (x.is_cuda and self.hidden > 0 and (2 * self.hidden) % 8
+                and (x.dtype == torch.bfloat16 or (torch.is_autocast_enabled("cuda")
+                     and torch.get_autocast_dtype("cuda") == torch.bfloat16))
+                and tiled_swiglu_rmsnorm_enabled(x.device, "swiglu_vec2d")
+                and pad_projection(x.numel() // x.shape[-1], self.hidden, _l2_bytes(x.device))):
+            return x + self.output(padded_projection(normalized, self.value_gate.weight, self.hidden))
+        joint = self.value_gate(normalized)
         if (
             joint.is_cuda
             and joint.dtype in (torch.bfloat16, torch.float16)
             and joint.is_contiguous()
-            and 0 < joint.numel() < 2**31
+            and joint.numel() > 0
         ):
             if tiled_swiglu_rmsnorm_enabled(joint.device, "swiglu_vec2d"):
                 return x + self.output(packed_swiglu_vec2d(joint))
-            if self.hidden % 16 == 0 and packed_activation_dispatch_enabled(joint.device, "swiglu"):
+            if joint.numel() < 2**31 and self.hidden % 16 == 0 and packed_activation_dispatch_enabled(joint.device, "swiglu"):
                 return x + self.output(packed_swiglu(joint))
         value, gate = joint.chunk(2, dim=-1)
         return x + self.output(value * functional.silu(gate))

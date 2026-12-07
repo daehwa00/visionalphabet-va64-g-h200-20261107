@@ -20,14 +20,18 @@ GROUPS = {
 
 def build(device):
     torch.manual_seed(SEED)
-    model = build_v3_even42(1000, full_nambu=False, experimental_fusion=True,depth=tuple(map(int,os.getenv("H2_DEPTH","2,2,5,3").split(","))),post_ratio=float(os.getenv("H2_RATIO","1.75")))
+    import inspect
+    kw = dict(full_nambu=False, experimental_fusion=True, post_ratio=float(os.getenv("H2_RATIO", "1.75")))
+    if "depth" in inspect.signature(build_v3_even42).parameters:
+        kw["depth"] = (2, 2, 5, 3)
+    model = build_v3_even42(1000, **kw)
     return model.to(device=device, memory_format=torch.channels_last)
 
 
 def optimizer_contract(model):
     params = {name: p for name, p in model.named_parameters() if p.requires_grad}
     early = [m for m in model.modules() if type(m) is EarlyBogoliubovNambuReadout]
-    late = [m for m in model.modules() if type(m) is NoSoftNormReadout]
+    late = [m for m in model.modules() if isinstance(m, NoSoftNormReadout)]
     extra = model.backbone.extra_same_resolution_blocks
     depths = [1 + (len(extra[k]) if k in extra else 0) for k in ("56", "28", "14", "7")]
     assert len(early) == 5 and len(late) == sum(depths[2:])
