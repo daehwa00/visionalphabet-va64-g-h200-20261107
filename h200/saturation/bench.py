@@ -203,6 +203,26 @@ def measure(args, emit):
     try:
         setup_start = time.perf_counter()
         first = next(batches)
+        if os.getenv("H200_NCU_CHILD")=="1":
+            step=training_step(model,optimizer,mode,first,True,False)
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStart()
+            step(first)
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
+            return
+        reference = None
+        if os.getenv("H200_SAME_BATCH_PARITY")=="1":
+            baseline = build("cuda")
+            baseline_optimizer, _ = optimizer_contract(baseline)
+            baseline_step = training_step(baseline,baseline_optimizer,DEFAULT,first,True,False)
+            baseline_loss, _ = baseline_step(first)
+            reference = (baseline_loss.item(), torch.cat([p.grad.detach().flatten() for p in baseline.parameters()]).cpu())
+            del baseline, baseline_optimizer, baseline_step, baseline_loss
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
         source = chain((first,), batches)
         step = training_step(model, optimizer, mode, first, real, profiling or profile_after)
         if mode == GRAPH:
@@ -219,6 +239,17 @@ def measure(args, emit):
             warm.append(tuple(v.clone() for v in one_step()))
             if i == 0 and not profiling:
                 probe = gradient_probe(model, mode, batch_size, args.scratch)
+                if reference is not None:
+                    active = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+                    delta = active - reference[1]
+                    emit("parity",dict(batch_size=batch_size, mode=mode,
+                        loss_delta=float(warm[0][0])-reference[0],
+                        exact_gradient=torch.equal(active,reference[1]),
+                        max_abs_grad_delta=float(delta.abs().max()),
+                        relative_grad_norm_pct=float(100*delta.norm()/reference[1].norm()),
+                        finite=bool(torch.isfinite(active).all()) and bool(torch.isfinite(reference[1]).all())))
+                    del active,delta,reference
+                    reference=None
             if i < 4 and not real and not profiling and batch_size in (512, 1024):
                 grads = torch.cat([p.grad.detach().flatten().float() for p in model.parameters()])
                 if not torch.isfinite(grads).all().item():

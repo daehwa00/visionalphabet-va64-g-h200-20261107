@@ -49,4 +49,4 @@ if ! command -v nvcc >/dev/null || ! command -v ptxas >/dev/null; then
 fi
 
 c++ -O3 -std=c++17 -fPIC -shared ../pico/imagenet_uint8_bicubic.cpp -o ../pico/imagenet_uint8_bicubic.so
-exec python3 -u audit.py
+exec python3 -u "${H200_AUDIT_ENTRY:-audit.py}"
