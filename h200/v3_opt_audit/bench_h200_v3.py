@@ -28,9 +28,9 @@ SYNTHETIC_CASES = {
     2048: (DEFAULT, GRAPH),
 }
 DATASET_IMAGES = 1_281_167
-WARMUP = 10
+WARMUP = 5
 SYNTHETIC_STEPS = 30
-REAL_STEPS = 40
+REAL_STEPS = 20
 PROFILE_STEPS = 5
 
 
@@ -176,13 +176,13 @@ def gradient_probe(model, mode, batch_size, scratch):
     coverage = len(grads)
     if coverage != len(parameters):
         raise RuntimeError(f"Step 0 has {coverage}/{len(parameters)} gradient tensors")
-    if batch_size != 512 or mode not in (DEFAULT, GRAPH):
+    if batch_size not in (512, 1024) or mode not in (DEFAULT, GRAPH):
         return dict(step0_grad_tensors=coverage)
     # clip_grad_norm_ applies the same coefficient to both arms. Keep actual full
     # gradients on the H200 solely through the parity comparison.
     flat = torch.cat([grad.detach().flatten().float() for grad in grads]).cpu().numpy()
-    np.save(scratch / f"{mode}.npy", flat, allow_pickle=False)
-    return dict(step0_grad_tensors=coverage, step0_grad_sha256=hashlib.sha256(flat.tobytes()).hexdigest())
+    np.save(scratch / f"{batch_size}-{mode}.npy", flat, allow_pickle=False)
+    return dict(step0_grad_tensors=coverage, gradient_sizes=[p.numel() for p in grads], step0_grad_sha256=hashlib.sha256(flat.tobytes()).hexdigest())
 
 
 def measure(args, emit):
@@ -216,7 +216,7 @@ def measure(args, emit):
 
         warm = []
         for i in range(WARMUP):
-            warm.append(one_step())
+            warm.append(tuple(v.clone() for v in one_step()))
             if i == 0 and not profiling:
                 probe = gradient_probe(model, mode, batch_size, args.scratch)
         torch.cuda.synchronize()
@@ -254,7 +254,7 @@ def measure(args, emit):
                        setup_peak_reserved_gib=setup_reserved_gib, warmup_and_setup_s=warmup_and_setup_s,
                        step0_loss=finite_number(float(metrics[0, 0])),
                        step0_grad_norm=finite_number(float(metrics[0, 1])),
-                       step3_loss=finite_number(float(metrics[3, 0])),
+                       warmup_losses=metrics[:4, 0].tolist(), step3_loss=finite_number(float(metrics[3, 0])),
                        all_finite=bool(torch.isfinite(metrics).all()) and finite_after_window(model, optimizer),
                        dynamo_graph_breaks=sum(counters["graph_break"].values()),
                        dynamo_unique_graphs=counters["stats"]["unique_graphs"],

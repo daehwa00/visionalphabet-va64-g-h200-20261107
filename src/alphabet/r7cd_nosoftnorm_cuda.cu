@@ -2,6 +2,12 @@
 
 namespace {
 
+#if __CUDA_ARCH__ >= 900
+using ElementOffset = long long;
+#else
+using ElementOffset = int;
+#endif
+
 constexpr int channels = 4;
 constexpr int poles = 32;
 constexpr int modes = channels * poles;
@@ -78,7 +84,7 @@ struct Exchange {
     }
 };
 
-__device__ __forceinline__ int field_offset(int pixel, int pixels, int d, int g, int p,
+__device__ __forceinline__ ElementOffset field_offset(ElementOffset pixel, ElementOffset pixels, int d, int g, int p,
                                             bool grouped) {
     return grouped ? ((g * pixels + pixel) * directions + d) * (2 * poles) + p
                    : (pixel * directions + d) * (2 * modes) + p * channels + g;
@@ -90,7 +96,7 @@ __device__ __forceinline__ void load_field(const T* x, int pixel, int pixels, in
     int plane = grouped ? poles : modes;
     #pragma unroll
     for (int d = 0; d < directions; ++d) {
-        int offset = field_offset(pixel, pixels, d, g, p, grouped);
+        auto offset = field_offset(pixel, pixels, d, g, p, grouped);
         z[d] = {static_cast<float>(x[offset]), static_cast<float>(x[offset + plane])};
         shared.store(d, g, p, z[d]);
     }
@@ -152,7 +158,7 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
     for (int d = 0; d < directions; ++d)
         anchor = add(anchor, mul(conj(weight(w, holomorphic+d, holomorphic+4+d)), z[d]));
     Complex value = add(anchor, scale(quadratic(z, w), inverse_rms(z, epsilon)));
-    int index = pixel * (2 * modes) + p * channels + g;
+    auto index = ElementOffset(pixel) * (2 * modes) + p * channels + g;
     y[index] = value.re;
     y[index + modes] = value.im;
 }
@@ -179,7 +185,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
             z[d] = squeeze(z[d], w, d);
         }
 
-        int index = pixel * (2 * modes) + p * channels + g;
+        auto index = ElementOffset(pixel) * (2 * modes) + p * channels + g;
         Complex upstream = {dy[index], dy[index + modes]};
         float inv = inverse_rms(z, epsilon);
         Complex dq = scale(upstream, inv);
@@ -241,7 +247,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
         int plane = grouped ? poles : modes;
         #pragma unroll
         for (int d = 0; d < directions; ++d) {
-            int offset = field_offset(pixel, pixels, d, g, p, grouped);
+            auto offset = field_offset(pixel, pixels, d, g, p, grouped);
             Complex result = add(dz[d], correction[d]);
             dx[offset] = store_scalar<T>(result.re);
             dx[offset + plane] = store_scalar<T>(result.im);
@@ -253,7 +259,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
     float* out = partial + (threadIdx.x / 32 * gridDim.x + blockIdx.x) * 32 + threadIdx.x % 32;
     #pragma unroll
     for (int i = 0; i < coordinates; ++i)
-        out[i * gridDim.x * modes] = sums[i];
+        out[ElementOffset(i) * gridDim.x * modes] = sums[i];
 }
 
 }  // namespace
@@ -286,7 +292,7 @@ extern "C" __global__ void r7cd_nosoftnorm_reduce(const float* partial, int tile
     int index = blockIdx.x * 32 + lane;
     float value = 0;
     for (int tile = warp; tile < tiles; tile += 8)
-        value += partial[(blockIdx.x * tiles + tile) * 32 + lane];
+        value += partial[(ElementOffset(blockIdx.x) * tiles + tile) * 32 + lane];
     subtotals[warp][lane] = value;
     __syncthreads();
     if (warp == 0) {

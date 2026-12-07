@@ -15,14 +15,20 @@ def is_rtx4090(device):
     return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"
 
 
+@torch.compiler.assume_constant_result
+def is_hopper(device):
+    return torch.cuda.get_device_capability(device) == (9, 0)
+
+
 def supported(drive, poles, *, coarse):
     if not drive.is_cuda or drive.dtype != torch.bfloat16 or not drive.is_contiguous():
         return False
     batch, height, width, channels = drive.shape
     valid_shapes = ((56, 64), (28, 128), (14, 128)) if coarse else ((56, 64), (28, 128))
     return (
-        batch in (128, 512) and height == width and (height, channels) in valid_shapes
-        and is_rtx4090(drive.device)
+        ((batch in (128, 512) and is_rtx4090(drive.device))
+         or (batch in (128, 256, 512, 1024, 2048) and is_hopper(drive.device)))
+        and height == width and (height, channels) in valid_shapes
         and all(p.dtype == torch.float32 and p.device == drive.device for p in poles)
     )
 

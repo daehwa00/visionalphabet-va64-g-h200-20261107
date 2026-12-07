@@ -315,7 +315,8 @@ def _compile_source(capability: tuple[int, int], source: str) -> ct.Array:
         program,
     )
     flags = [
-        f"--gpu-architecture=compute_{capability[0]}{capability[1]}".encode(),
+        (b"--gpu-architecture=compute_90a" if capability == (9, 0) else
+         f"--gpu-architecture=compute_{capability[0]}{capability[1]}".encode()),
         b"--std=c++17",
         *(f"--include-path={path}".encode() for path in _include_dirs()),
     ]

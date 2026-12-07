@@ -429,9 +429,11 @@ class BdGNambuReadout(UnifiedObservable):
             tile = self._mixer_tile(grouped.shape[1], paths.device)
             output = getattr(self, "experimental_pole_output", None)
             if (output is not None and paths.is_cuda and paths.dtype == torch.bfloat16
-                    and self.adjoint_precision == "bf16" and grouped.shape[1] in (25088, 100352, 401408)):
-                from .early_nambu_scan import is_rtx4090
-                enabled = is_rtx4090(paths.device)
+                    and self.adjoint_precision == "bf16"):
+                from .early_nambu_scan import is_hopper, is_rtx4090
+                enabled = (grouped.shape[1] in (25088, 100352, 401408) and is_rtx4090(paths.device)) or (
+                    is_hopper(paths.device) and paths.shape[1] in (512, 1024, 2048)
+                )
             else:
                 enabled = False
             if enabled:

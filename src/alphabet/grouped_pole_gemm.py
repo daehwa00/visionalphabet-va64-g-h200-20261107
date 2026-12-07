@@ -12,6 +12,9 @@ def _pole_residual_kernel(x, weight, out, rows: tl.constexpr, xs0: tl.constexpr,
                           os1: tl.constexpr, os2: tl.constexpr, tile: tl.constexpr):
     row = tl.program_id(0) * tile + tl.arange(0, tile)
     group = tl.program_id(1)
+    if max(xs0 * 3, os0 * 3, rows * xs1, rows * os1, 64 * xs2, 64 * os2) >= 2**31 // 3:
+        row = row.to(tl.int64)
+        group = group.to(tl.int64)
     mode = tl.arange(0, 64)
     field = tl.load(x + group * xs0 + row[:, None] * xs1 + mode[None, :] * xs2,
                     row[:, None] < rows, 0)

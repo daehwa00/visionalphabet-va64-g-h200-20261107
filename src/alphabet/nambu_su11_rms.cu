@@ -1,6 +1,12 @@
 #include <cuda_bf16.h>
 
 namespace {
+#if __CUDA_ARCH__ >= 900
+using ElementOffset = long long;
+#else
+using ElementOffset = int;
+#endif
+
 constexpr int directions = 4, lanes = 32, tile = 16;
 
 template<class R> struct C { R re, im; };
@@ -28,7 +34,7 @@ template<int M> struct Grid {
     __device__ __forceinline__ Grid() :
         mode(threadIdx.x % M), slot(threadIdx.x / M), pole(mode % lanes),
         channel(mode / lanes), output_mode(late ? pole*4+channel : mode) {}
-    __device__ __forceinline__ int offset(int pixel,int pixels,int d,bool grouped) const {
+    __device__ __forceinline__ ElementOffset offset(ElementOffset pixel,ElementOffset pixels,int d,bool grouped) const {
         return late && grouped ? ((channel*pixels+pixel)*4+d)*64+pole
                                : (pixel*4+d)*2*M+output_mode;
     }
@@ -62,7 +68,7 @@ template<int M,class R,class T> __device__ __forceinline__ void load_fields(
     C<R> (&pre)[4],C<R> (&post)[4],C<R> (*exchange)[128]) {
     #pragma unroll
     for(int d=0;d<4;++d) {
-        int i=g.offset(pixel,pixels,d,grouped);
+        auto i=g.offset(pixel,pixels,d,grouped);
         pre[d]={static_cast<R>(x[i]),static_cast<R>(x[i+(grouped?32:M)])};
         if constexpr(Grid<M>::late) exchange[d][g.mode]=pre[d];
     }
@@ -125,7 +131,7 @@ template<int M,class T,class R> __device__ __forceinline__ void forward(
     }
     C<R> result=(a+b)+weight(w,M,G::vacuum,G::vacuum+1)+quadratic<M>(z,w)*inv;
     if(pixel<pixels) {
-        int i=pixel*2*M+g.output_mode;
+        auto i=ElementOffset(pixel)*2*M+g.output_mode;
         y[i]=result.re;
         y[i+M]=result.im;
     }
@@ -146,7 +152,7 @@ template<int M,class T,class R> __device__ __forceinline__ void backward(
         int valid=min(pixel,pixels-1);
         C<R> pre[4],z[4],dz[4]={};
         load_fields(x,w,g,valid,pixels,grouped,pre,z,exchange);
-        int index=valid*2*M+g.output_mode;
+        auto index=ElementOffset(valid)*2*M+g.output_mode;
         C<R> up=pixel<pixels?C<R>{dy[index],dy[index+M]}:C<R>{};
         sums[G::vacuum]+=up.re;
         sums[G::vacuum+1]+=up.im;
@@ -208,13 +214,13 @@ template<int M,class T,class R> __device__ __forceinline__ void backward(
         if(pixel<pixels) {
             #pragma unroll
             for(int d=0;d<4;++d) {
-                int i=g.offset(pixel,pixels,d,grouped);
+                auto i=g.offset(pixel,pixels,d,grouped);
                 dx[i]=narrow<T>(dz[d].re);
                 dx[i+(grouped?32:M)]=narrow<T>(dz[d].im);
             }
         }
     }
-    R* result=partial+((blockIdx.x*G::per_cta+g.slot)*G::count)*M+g.mode;
+    R* result=partial+((ElementOffset(blockIdx.x)*G::per_cta+g.slot)*G::count)*M+g.mode;
     #pragma unroll
     for(int i=0;i<G::count;++i) result[i*M]=sums[i];
 }
@@ -224,7 +230,7 @@ template<class R> __device__ __forceinline__ void reduce(
     int lane=threadIdx.x%32, warp=threadIdx.x/32;
     int index=blockIdx.x*32+lane;
     R value=0;
-    for(int t=warp;t<tiles;t+=4) value+=partial[t*width+index];
+    for(int t=warp;t<tiles;t+=4) value+=partial[ElementOffset(t)*width+index];
     shared[warp][lane]=value;
     __syncthreads();
     if(warp==0) dw[index]=((value+shared[1][lane])+shared[2][lane])+shared[3][lane];
