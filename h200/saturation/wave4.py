@@ -69,7 +69,11 @@ def code_map(root):
     patterns=("empty_like_mm_view","poi_fused_mm_view","early_nambu_vertical_backward_v2_slice","clone_expand_mul_transpose","poi_fused_view_","poi_fused__to_copy_","unsafe_view_mul_silu_split","cat_mean_mul_pow_rsqrt")
     result={}
     for f in root.rglob('*.py'):
-        for j,line in enumerate(lines:=f.read_text(errors='replace').splitlines()):
+        lines=f.read_text(errors='replace').splitlines()
+        for j,line in enumerate(lines):
+            if 'aten.cat.' in line and '.run(' not in line:
+                dest=result.setdefault('aten.cat',[])
+                if len(dest)<2:dest.append({'call':line.strip()[:400], 'inputs':lines[max(0,j-2):j]})
             if '.run(' not in line:continue
             for pat in patterns:
                 if pat not in line:continue
@@ -77,7 +81,13 @@ def code_map(root):
                 if len(dst)>=2:continue
                 prior=[s.strip()[:250] for s in lines[max(0,j-8):j] if 'Source Nodes' in s or 'empty_strided' in s or 'extern_kernels.' in s]
                 next_ops=[s.strip()[:240] for s in lines[j+1:j+15] if 'extern_kernels.' in s]
-                snippet={'call':line.strip()[:300],'inputs':prior[-3:],'next':next_ops[:1]}
+                symbol=line.strip().split('.run(')[0]
+                definitions=[idx for idx,entry in enumerate(lines) if entry.startswith(symbol+' = async_compile.')]
+                mapping=[]
+                if definitions:
+                    q=definitions[0]
+                    mapping=[s.strip()[:280] for s in lines[max(q-24,0):q] if s.lstrip().startswith('#')][-8:]
+                snippet={'call':line.strip()[:300],'inputs':prior[-3:],'next':next_ops[:1],'mapping':mapping}
                 if snippet not in dst:dst.append(snippet)
     return result
 
