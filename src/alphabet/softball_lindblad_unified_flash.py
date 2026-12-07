@@ -72,14 +72,12 @@ def _module(
     )
     source = _source() + "\n" + definition + "\n"
     capability = torch.cuda.get_device_capability(device)
-    if (
-        (capability == (9, 0) or (capability == (8, 9)
-         and torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"))
-        and dtype == torch.bfloat16 and grouped and backward and promote
-        and not jump and (height, width) == (14, 14)
-    ):
+    props = torch.cuda.get_device_properties(device)
+    if grouped and backward and not jump and shared + 12 * height * width <= props.shared_memory_per_block_optin:
         source = "#define UNIFIED_CACHE_GROUPED_INPUTS\n" + source
         shared += 12 * height * width
+    if grouped and not backward and threads == 512:
+        shared += 64 * height * width
     module = _CudaModule(_compile_source(capability, source), device)
     module.load_function("unified_tile", shared)
     return module, shared
@@ -125,9 +123,13 @@ def _launch(
     threads = _threads(height, width, drive.dtype, jump, direct, backward)
     # Only the first 16 eight-lane groups perform the grouped 14-row adjoint.
     # Four warps cover all live groups and preserve the four-warp pole reduction.
-    if (grouped and backward and not jump and promote and drive.dtype == torch.bfloat16
-            and (height, width) == (14, 14) and torch.cuda.get_device_capability(device) == (9, 0)):
-        threads = 128
+    if grouped:
+        props = torch.cuda.get_device_properties(device)
+        if backward:
+            threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
+        elif (max(height, width) <= 16 and props.max_threads_per_block >= 512
+              and 144 * height * width + 48 <= props.shared_memory_per_block_optin):
+            threads = 512
     with torch.cuda.device(device):
         module, shared = _module(
             device,

@@ -408,7 +408,21 @@ def device_batches(
     if device_index not in _PREFETCH_STREAMS:
         _PREFETCH_STREAMS[device_index] = torch.cuda.Stream(device=device_index)
     prefetch_stream = _PREFETCH_STREAMS[device_index]
-    iterator = iter(loader)
+    def host_batches():
+        chunks = getattr(loader, "training_batch_size", loader.batch_size) // loader.batch_size
+        source = iter(loader)
+        if chunks <= 1:
+            yield from source
+            return
+        from itertools import islice
+        while len(parts := list(islice(source, chunks))) == chunks:
+            # Merge pinned microbatches on the prefetch stream before batch-wide augmentation.
+            with torch.cuda.stream(prefetch_stream):
+                yield_batch = tuple(torch.cat([v.to(device, non_blocking=True) for v in values])
+                                    for values in zip(*parts))
+            yield yield_batch
+
+    iterator = iter(host_batches())
     fast = getattr(loader, "collate_fn", None) is collate_uint8
     gpu_randaugment = getattr(loader, "gpu_randaugment", False)
     with torch.cuda.stream(prefetch_stream):

@@ -88,6 +88,7 @@ def assemble_unit(folder, label, source):
                 max_spill_stores_bytes=max((int(r[1]) for r in resources), default=None),
                 max_spill_loads_bytes=max((int(r[2]) for r in resources), default=None),
                 max_registers=max((int(n) for n in re.findall(r"Used (\d+) registers", ptxas)), default=None),
+                compiler_lines=[line.strip() for line in ptxas.splitlines() if any(tag in line for tag in ("Compiling entry","bytes stack frame","Used "))],
                 nvcc=dump["nvcc"], ptxas_returncode=dump["ptxas"]["returncode"],
                 ptxas_elapsed_s=dump["ptxas"]["elapsed_s"])
 
@@ -191,6 +192,7 @@ def analyze_trace(events, steps):
 
     kernels = defaultdict(lambda: [0.0, 0])
     subsystem_us = defaultdict(float)
+    mixed = defaultdict(float)
     intervals = []
     kernel_subsystems = defaultdict(set)
     for event in events:
@@ -205,6 +207,8 @@ def analyze_trace(events, steps):
         subsystem = category(name, host)
         elapsed = right - left
         subsystem_us[subsystem] += elapsed
+        if subsystem == UNCLASSIFIED:
+            mixed[name] += elapsed
         intervals.append((left, right))
         if event["cat"] == "kernel":
             kernels[name][0] += elapsed
@@ -220,10 +224,11 @@ def analyze_trace(events, steps):
         gpu_busy_union_ms_per_step=busy / (1000 * steps),
         summed_gpu_activity_ms_per_step=summed / (1000 * steps),
         gpu_busy_fraction=busy / wall,
+        mixed_ms={k: v/(1000*steps) for k,v in sorted(mixed.items(),key=lambda x:-x[1])},
         top_kernels=[dict(name=name, calls=calls, ms_per_step=elapsed / (1000 * steps),
                           pct_summed_gpu_activity=100 * elapsed / summed,
                           subsystems=sorted(kernel_subsystems[name]))
-                     for name, (elapsed, calls) in sorted(kernels.items(), key=lambda row: -row[1][0])[:30]],
+                     for name, (elapsed, calls) in sorted(kernels.items(), key=lambda row: -row[1][0])],
         subsystems={**{label: dict(ms_per_step=subsystem_us[label] / (1000 * steps),
                                   pct_summed_gpu_activity=100 * subsystem_us[label] / summed)
                        for label in (*SUBSYSTEMS, UNCLASSIFIED)},

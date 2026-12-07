@@ -242,9 +242,9 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     constexpr bool KeepCheckpoint = H == 14 && W == 14 && Direct && Backward;
     constexpr bool WideForward = H == 14 && W == 14 && Direct && !Backward && Threads == 512;
     constexpr bool CacheDrive = (KeepCheckpoint || WideForward) && !Jump;
-    constexpr bool ParallelReplay = WideForward || (KeepCheckpoint && Threads == 512);
+    constexpr bool ParallelReplay = (Grouped && !Backward && Threads == 512) || WideForward || (KeepCheckpoint && Threads == 512);
 #ifdef UNIFIED_CACHE_GROUPED_INPUTS
-    constexpr bool CacheGrouped = Grouped && Backward && !Jump && H == 14 && W == 14;
+    constexpr bool CacheGrouped = Grouped && Backward && !Jump;
 #else
     constexpr bool CacheGrouped = false;
 #endif
@@ -255,19 +255,19 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
     Pair* drive_amp = WideForward ? alternate + Area * 8 : nullptr;
     const int image = blockIdx.x / kPoles, pole = blockIdx.x % kPoles, mode = 4 * pole;
     const int group = threadIdx.x / 8, lane = threadIdx.x % 8;
-    const int pixels = gridDim.x / kPoles * Area;
+    const long long pixels = static_cast<long long>(gridDim.x / kPoles) * Area;
     auto readout_offset = [&](int p, int dir, int channel) {
-        const int pixel = image * Area + p;
+        const long long pixel = static_cast<long long>(image) * Area + p;
         if constexpr (Grouped) return ((channel * 64 + pole) * pixels + pixel) * 4 + dir;
         return (pixel * 4 + dir) * 256 + mode + channel;
     };
-    const int plane_stride = Grouped ? 128 * pixels : Modes;
+    const long long plane_stride = Grouped ? 128 * pixels : Modes;
     const bool column_valid = group < W, row_valid = group < H;
     const int column = column_valid ? group : 0, row = row_valid ? group : 0;
     const Pair px = load_pair(x, pole * Entries + lane), py = load_pair(y, pole * Entries + lane);
     const Pair mx = Jump && lane % 4 == 3 ? load_pair(x, pole * Entries + 8) : Pair{};
     const Pair my = Jump && lane % 4 == 3 ? load_pair(y, pole * Entries + 8) : Pair{};
-    raw += image * Area * 128 + 2 * pole;
+    raw += static_cast<long long>(image) * Area * 128 + 2 * pole;
     for (int p = threadIdx.x; p < Area; p += Threads) {
         const T* ptr = raw + p * 128;
         float4 q = make_float4(float(ptr[0]), float(ptr[1]), float(ptr[64]), float(ptr[65]));
@@ -331,7 +331,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         if constexpr (Direct) {
                             save_path<Area>(sm.paths, value, p, g, dir);
                         } else {
-                            int offset = readout_offset(p, dir, g);
+                            auto offset = readout_offset(p, dir, g);
                             readout[offset] = convert<T>(value.r);
                             readout[offset + plane_stride] = convert<T>(value.i);
                         }
@@ -414,7 +414,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
                         Pair incoming;
                         if constexpr (Direct) incoming = path_value<Area>(sm.paths, p, k, dir);
                         else {
-                            int i = readout_offset(p, dir, k);
+                            auto i = readout_offset(p, dir, k);
                             incoming = {float(dreadout[i]), float(dreadout[i + plane_stride])};
                         }
                         if (lane == 4) skip = incoming;
@@ -474,7 +474,7 @@ __device__ void scan(Tile<H, W, T, Direct, Backward>& sm, const T* raw,
             }
             __syncthreads();
         }
-        draw += image * Area * 128 + 2 * pole;
+        draw += static_cast<long long>(image) * Area * 128 + 2 * pole;
         for (int p = threadIdx.x; p < Area; p += Threads) {
             const T* ptr = raw + p * 128;
             float scale = CacheGrouped ? grouped_scale[p] : rsqrtf(__fadd_rn(__fadd_rn(diagonal<true>(float(ptr[0]), float(ptr[64])),

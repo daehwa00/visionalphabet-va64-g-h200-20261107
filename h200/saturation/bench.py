@@ -30,7 +30,7 @@ SYNTHETIC_CASES = {
 DATASET_IMAGES = 1_281_167
 WARMUP = 5
 SYNTHETIC_STEPS = 25
-REAL_STEPS = 20
+REAL_STEPS = 50
 PROFILE_STEPS = 5
 
 
@@ -62,8 +62,14 @@ def real_batches(workers, batch_size):
     import imagenet100_data_runtime as data
     import shutil
 
+    depth = int(os.environ.get("LOADER_DEPTH", "4"))
+    # Split loader tasks so all outstanding uint8 tensors fit comfortably in tmpfs.
+    capacity = shutil.disk_usage("/dev/shm").free
+    chunk = batch_size
+    while chunk > 1 and workers * depth * chunk * 3 * 224**2 > capacity * 0.65:
+        chunk = max(i for i in range(1, chunk) if batch_size % i == 0)
     loader, _ = data.loaders(
-        DATASET, batch_size=batch_size, workers=workers, prefetch_factor=1,
+        DATASET, batch_size=chunk, workers=workers, prefetch_factor=depth,
         training_generator=torch.Generator().manual_seed(SEED), clean_loader_workers=True,
         fast_gpu_augment=True, compact_manifest=True, tensor_crop=True, gpu_randaugment=True,
         rrc_scale_min=0.20, randaugment_num_ops=2, randaugment_magnitude=3, random_erasing_prob=0.0,
@@ -74,9 +80,10 @@ def real_batches(workers, batch_size):
     one_batch = batch_size * 3 * 224 * 224
     if shm < one_batch * 2:
         raise RuntimeError(f"/dev/shm has {shm / GIB:.2f} GiB free, less than two uint8 training batches")
-    print(f"ImageNet workers={workers}, prefetch_factor=1, /dev/shm free={shm / GIB:.2f} GiB", flush=True)
+    print(f"ImageNet workers={workers}, prefetch_factor={depth}, task_images={chunk}, /dev/shm free={shm / GIB:.2f} GiB", flush=True)
     decisions = np.random.default_rng(SEED)
     permutation_generator = torch.Generator(device="cuda").manual_seed(SEED + 1)
+    loader.training_batch_size = batch_size
     batches = data.device_batches(loader, torch.device("cuda", 0), channels_last=True)
     try:
         for x, target in batches:
@@ -193,7 +200,7 @@ def measure(args, emit):
     mode, batch_size, workers = args.mode, args.batch_size, args.workers
     real = args.kind in ("real", "worker_sweep") or args.kind == "profile" and workers > 0
     profiling = args.kind == "profile"
-    profile_after = real and workers == 16 and not profiling and os.getenv("H200_PROFILE_AFTER") == "1"
+    profile_after = real and not profiling and os.getenv("H200_PROFILE_AFTER") == "1"
     model = build("cuda")
     optimizer, _ = optimizer_contract(model)
     counters.clear()
@@ -309,7 +316,7 @@ def measure(args, emit):
                        projected_hours=project(images_per_s), **probe)
         if real:
             samples = [value for when, value in util.samples if start <= when <= finish]
-            picture.update(workers=workers, prefetch_factor=1,
+            picture.update(workers=workers, prefetch_factor=int(os.environ.get("LOADER_DEPTH", "4")),
                            )
         picture.update(step_seconds=windows, smi=[(t-start,v) for t,v in util.samples if start<=t<=finish])
         emit(args.kind, picture)

@@ -11,33 +11,30 @@ from .product_scan_contracts import DEFAULT_EPSILON
 
 
 @torch.compiler.assume_constant_result
-def is_rtx4090(device):
-    return torch.cuda.get_device_name(device) == "NVIDIA GeForce RTX 4090"
-
-
-@torch.compiler.assume_constant_result
-def is_hopper(device):
-    return torch.cuda.get_device_capability(device) == (9, 0)
+def device_limits(device):
+    props = torch.cuda.get_device_properties(device)
+    return props.major, props.shared_memory_per_block_optin, props.max_threads_per_block
 
 
 def supported(drive, poles, *, coarse):
     if not drive.is_cuda or drive.dtype != torch.bfloat16 or not drive.is_contiguous():
         return False
     batch, height, width, channels = drive.shape
-    valid_shapes = ((56, 64), (28, 128), (14, 128)) if coarse else ((56, 64), (28, 128))
-    return (
-        ((batch in (128, 512) and is_rtx4090(drive.device))
-         or (batch in (128, 256, 512, 1024, 2048, 3072, 4096) and is_hopper(drive.device)))
-        and height == width and (height, channels) in valid_shapes
-        and all(p.dtype == torch.float32 and p.device == drive.device for p in poles)
-    )
+    modes = channels // 2
+    major, shared_limit, thread_limit = device_limits(drive.device)
+    return (batch > 0 and major >= 8 and 0 < height <= 64 and width > 0
+            and channels == 2 * modes and modes in (32, 64)
+            and 4 * modes <= thread_limit
+            and max(32 * height, 16 * 62) * modes + 256 <= shared_limit
+            and (not coarse or not (height % 2 or width % 2))
+            and all(p.dtype == torch.float32 and p.device == drive.device for p in poles))
 
 
 def _geometry(states, coarse, backward):
     _, batch, height, width, modes = states.shape
     columns = width // 2 if coarse else width
     # Four row workers share the raw directional states. Backward also stores the rounded adjoints.
-    shared = 4 * height * modes * (8 + 2 * states.element_size() if backward else 8)
+    shared = 4 * height * modes * 8
     if backward:
         shared = max(shared, 4 * 62 * modes * 4)
     return (batch * columns, 1), 4 * modes, shared
@@ -105,11 +102,14 @@ def _back(
     rms: bool,
 ) -> tuple[Tensor, Tensor, Tensor]:
     dx, dp, dw = _fake_back(states, pole, tables, weights, dy, kind, epsilon, coarse, rms)
+    _, batch, height, width, modes = states.shape
+    columns = width // 2 if coarse else width
+    adjoints = states.new_empty((batch, columns, 4, height, 2, modes))
     _launch(
         _name(coarse, rms, "backward", states),
         states,
         *_geometry(states, coarse, True),
-        (*_operands(states, pole, tables, weights, kind, epsilon), dy.contiguous(), dx, dp, dw),
+        (*_operands(states, pole, tables, weights, kind, epsilon), dy.contiguous(), dx, dp, dw, adjoints),
     )
     return dx, dp, dw
 

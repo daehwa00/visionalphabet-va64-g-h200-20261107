@@ -20,12 +20,12 @@ __device__ Complex operator*(Complex a, float b) { return {a.r * b, a.i * b}; }
 __device__ Complex conj(Complex a) { return {a.r, -a.i}; }
 
 template <typename T>
-__device__ Complex load(const T* data, int index, int stride) {
+__device__ Complex load(const T* data, long long index, long long stride) {
     return {float(data[index]), float(data[index + stride])};
 }
 
 template <typename T>
-__device__ void store(T* data, int index, int stride, Complex value) {
+__device__ void store(T* data, long long index, long long stride, Complex value) {
     data[index] = T(value.r);
     data[index + stride] = T(value.i);
 }
@@ -224,8 +224,8 @@ struct Gain {
 };
 
 struct Line {
-    int b, x, plane, height, width, modes, mode;
-    __device__ int offset(int row) const { return ((b * height + row) * width + x) * modes + mode; }
+    int b, x; long long plane; int height, width, modes, mode;
+    __device__ long long offset(int row) const { return ((static_cast<long long>(b) * height + row) * width + x) * modes + mode; }
 };
 
 __device__ float inverse_gain(Gain gain, Line line, int row, int slot) {
@@ -519,7 +519,7 @@ __device__ __forceinline__ void scan_positions(Complex (&z)[Span], Complex (&dec
 }
 template<int Span, class T>
 __device__ __forceinline__ void prefix_strip(const T* input, const Line& line, Complex* tile,
-        int slot, int base, int height, int modes, int mode, Complex av, Complex gv, bool reverse) {
+        int slot, long long base, int height, int modes, int mode, Complex av, Complex gv, bool reverse) {
     Complex decay[5];
     decay[0]=av;
     #pragma unroll
@@ -557,7 +557,7 @@ __device__ __forceinline__ void prefix_strip(const T* input, const Line& line, C
 template<class T, bool Backward, bool Coarse, bool Rms>
 __device__ __forceinline__ void nambu_observable_tile(
     const T* input, Pole pole, Gain gain, Weights weights,
-    const float* nambu, const float* dy, float* output, T* dx, float* dp, float* dw,
+    const float* nambu, const float* dy, float* output, T* dx, float* dp, float* dw, T* adjoints,
     int batch, int height, int width, int modes, float field_eps
 ) {
     extern __shared__ Complex scratch[];
@@ -566,15 +566,15 @@ __device__ __forceinline__ void nambu_observable_tile(
     const int columns = Coarse ? width / 2 : width;
     const int rows = Coarse ? height / 2 : height;
     const int side = worker / 2, rev = worker % 2;
-    const int plane = batch * height * width * modes;
+    const long long plane = static_cast<long long>(batch) * height * width * modes;
     const int col = int(blockIdx.x) % columns;
     const int b = int(blockIdx.x) / columns;
     Line line{b, Coarse ? 2*col+(1-side) : col, plane, height, width, modes, mode};
-    const int base = 2 * side * plane;
+    const long long base = 2 * side * plane;
     auto raw = [&](int slot, int row) -> Complex& {
         return scratch[(slot*height+row)*modes+mode];
     };
-    T* gradients = reinterpret_cast<T*>(scratch + 4*height*modes);
+    T* gradients = Backward ? adjoints + static_cast<long long>(blockIdx.x) * 8 * height * modes : nullptr;
     auto grad_index = [&](int slot,int row){return (slot*height+row)*2*modes+mode;};
     const Complex a = {pole.ar[mode],pole.ai[mode]}, g = {pole.gr[mode],pole.gi[mode]};
     const Complex av = rev ? conj(a) : a, gv = rev ? conj(g) : g;
@@ -587,7 +587,7 @@ __device__ __forceinline__ void nambu_observable_tile(
     float extra[22]{};
     for(int row=worker;row<(Rms ? (rows+3)/4*4 : rows);row+=4) {
         int safe_row=min(row,rows-1);
-        const int packed=((b*rows+row)*columns+col)*2*modes+mode;
+        const long long packed=((static_cast<long long>(b)*rows+row)*columns+col)*2*modes+mode;
         Complex z[4];
         #pragma unroll
         for(int slot=0;slot<4;++slot) {
@@ -656,7 +656,7 @@ __device__ __forceinline__ void nambu_observable_tile(
         }
     }
     if constexpr(Backward) {
-        const int task=4*blockIdx.x+worker;
+        const long long task=4LL*blockIdx.x+worker;
         __syncthreads();
         Complex carry{},da{},dg{};
         for(int t=0;t<height;++t) {
@@ -669,12 +669,12 @@ __device__ __forceinline__ void nambu_observable_tile(
             dg=dg+carry*conj(load(input,line.offset(y)+base,plane));
             raw(worker,y)=conj(gv)*carry;
         }
-        const int pos=task*4*modes+mode;
+        const auto pos=task*4*modes+mode;
         store(dp,pos,modes,rev ? conj(da) : da);
         store(dp,pos+2*modes,modes,rev ? conj(dg) : dg);
         __syncthreads();
         for(int y=rev;y<height;y+=2) {
-            const int pos=line.offset(y)+base;
+            const auto pos=line.offset(y)+base;
             store(dx,pos,plane,raw(2*side,y)+raw(2*side+1,y));
             if constexpr (Coarse) store(dx,pos+(side ? modes : -modes),plane,{});
         }
@@ -693,36 +693,11 @@ __device__ __forceinline__ void nambu_observable_tile(
             #pragma unroll
             for (int w = 0; w < 4; ++w)
                 sum += parts[(w * 62 + k) * modes + mode];
-            dw[(blockIdx.x * 62 + k) * modes + mode] = sum;
+            dw[(static_cast<long long>(blockIdx.x) * 62 + k) * modes + mode] = sum;
         }
     }
 }
 
-
-// Each production tile has a fixed pitch and mode count. Inline the column
-// recurrence so the compiler can fold indexing and eliminate unused prefix-scan branches.
-template<class T, bool Backward, bool Coarse, bool Rms>
-__device__ __forceinline__ void dispatch_nambu_tile(
-    const T* input, Pole pole, Gain gain, Weights weights,
-    const float* nambu, const float* dy, float* output, T* dx, float* dp, float* dw,
-    int batch, int height, int width, int modes, float field_eps
-) {
-    if constexpr (sizeof(T) == 2) {
-        auto run = [&](int side, int channels) {
-            nambu_observable_tile<T, Backward, Coarse, Rms>(
-                input, pole, gain, weights, nambu, dy, output, dx, dp, dw,
-                batch, side, side, channels, field_eps);
-        };
-        if (height == width) {
-            if (height == 56 && modes == 32) return run(56, 32);
-            if (height == 28 && modes == 64) return run(28, 64);
-            if (Coarse && height == 14 && modes == 64) return run(14, 64);
-        }
-    }
-    nambu_observable_tile<T, Backward, Coarse, Rms>(
-        input, pole, gain, weights, nambu, dy, output, dx, dp, dw,
-        batch, height, width, modes, field_eps);
-}
 
 }  // namespace
 
@@ -803,17 +778,17 @@ extern "C" __global__ void label##_forward_##tag( \
     const float* vx, const float* vy, const float* global, float eps, int kind, \
     int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
     const float* ore, const float* oim, const float* nambu, float* output \
-) { dispatch_nambu_tile<T, false, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+) { nambu_observable_tile<T, false, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
                                {wr, wi, ore, oim}, nambu, nullptr, output, nullptr, \
-                               nullptr, nullptr, b, h, w, m, field_eps); } \
+                               nullptr, nullptr, nullptr, b, h, w, m, field_eps); } \
 extern "C" __global__ void label##_backward_##tag( \
     const T* s, const float* ar, const float* ai, const float* gr, const float* gi, \
     const float* vx, const float* vy, const float* global, float eps, int kind, \
     int b, int h, int w, int m, float field_eps, const float* wr, const float* wi, \
-    const float* ore, const float* oim, const float* nambu, const float* dy, T* output, float* poles, float* partials \
-) { dispatch_nambu_tile<T, true, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
+    const float* ore, const float* oim, const float* nambu, const float* dy, T* output, float* poles, float* partials, T* adjoints \
+) { nambu_observable_tile<T, true, Coarse, Rms>(s, {ar, ai, gr, gi}, {vx, vy, global, eps, kind}, \
                               {wr, wi, ore, oim}, nambu, dy, nullptr, output, \
-                              poles, partials, b, h, w, m, field_eps); }
+                              poles, partials, adjoints, b, h, w, m, field_eps); }
 
 
 DEFINE_NAMBU_SCAN(__nv_bfloat16, bf16, wide_nambu, false, true)

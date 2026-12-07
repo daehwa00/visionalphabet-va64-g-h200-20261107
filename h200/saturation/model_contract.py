@@ -33,7 +33,7 @@ def optimizer_contract(model):
     assert len(early) == 5 and len(late) == sum(depths[2:])
     assert all(m.norm_mode == "rms" for m in late)
     count = sum(p.numel() for p in params.values())
-    assert (2400000 <= count <= 2600000) if os.getenv("H2_DEPTH") else count == 1663464
+    assert count == (2487720 if os.getenv("H2_DEPTH") else 1663464)
 
     optimizer = build_optimizer(model, RECIPE)
     # Follow the production launcher, which moves direction, magnitude and geometry

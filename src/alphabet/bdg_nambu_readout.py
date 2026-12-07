@@ -224,8 +224,8 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
 
         source = paths.reshape(4, -1, 64)
         rounded = weight.bfloat16()
-        from .early_nambu_scan import is_hopper
-        ctx.hopper = is_hopper(paths.device)
+        from .early_nambu_scan import device_limits
+        ctx.hopper = device_limits(paths.device)[0] >= 9
         if ctx.hopper:
             from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         ctx.save_for_backward(source, rounded)
@@ -436,10 +436,8 @@ class BdGNambuReadout(UnifiedObservable):
             output = getattr(self, "experimental_pole_output", None)
             if (output is not None and paths.is_cuda and paths.dtype == torch.bfloat16
                     and self.adjoint_precision == "bf16"):
-                from .early_nambu_scan import is_hopper, is_rtx4090
-                enabled = (grouped.shape[1] in (25088, 100352, 401408) and is_rtx4090(paths.device)) or (
-                    is_hopper(paths.device) and paths.shape[1] in (512, 1024, 2048, 3072, 4096)
-                )
+                from .early_nambu_scan import device_limits
+                enabled = device_limits(paths.device)[0] >= 8
             else:
                 enabled = False
             if enabled:

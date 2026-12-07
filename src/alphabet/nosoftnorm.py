@@ -80,6 +80,9 @@ class NoSoftNormReadout(DirectionMagnitudeReadout):
     def cayley_residual(self, raw):
         if raw.dtype != torch.float64:
             raw = raw.float()
+        if raw.is_cuda and raw.dtype == torch.float32:
+            from .channel_cayley import residual
+            return residual(raw)
         re,im = (raw[:,self._channel_lie_index] * self._channel_lie_sign).unbind(1)
         lie = torch.cat((torch.cat((re,-im),-1),torch.cat((im,re),-1)),-2)
         residual = torch.linalg.solve_ex(self._channel_eye + lie,-2.0 * lie).result
