@@ -225,8 +225,8 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
         source = paths.reshape(4, -1, 64)
         rounded = weight.bfloat16()
         from .early_nambu_scan import device_limits
-        ctx.hopper = device_limits(paths.device)[0] >= 9
-        if ctx.hopper:
+        ctx.inline_pole_mix = device_limits(paths.device)[0] >= 9
+        if ctx.inline_pole_mix:
             from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         ctx.save_for_backward(source, rounded)
         ctx.tile = tile or source.shape[1]
@@ -237,7 +237,7 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
     def backward(ctx, grad):
         from .grouped_pole_gemm import grouped_pole_residual
 
-        if ctx.hopper:
+        if ctx.inline_pole_mix:
             from .grouped_pole_gemm import hopper_grouped_pole_residual as grouped_pole_residual
         source, weight = ctx.saved_tensors
         dy = grad.reshape_as(source)

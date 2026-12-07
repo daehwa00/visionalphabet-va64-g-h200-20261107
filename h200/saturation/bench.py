@@ -210,6 +210,34 @@ def measure(args, emit):
     try:
         setup_start = time.perf_counter()
         first = next(batches)
+        reference_path = ROOT / f"reference-{os.getenv('VALIDATION_ARCH')}-{batch_size}.pt"
+        if os.getenv("SAVE_BASELINE_REFERENCE") == "1":
+            torch.save(tuple(t.cpu() for t in first), reference_path.with_suffix(".batch"))
+            ref_step = training_step(model, optimizer, DEFAULT, first, real, False)
+            loss, _ = ref_step(first)
+            grads = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+            torch.save((loss.item(), grads), reference_path)
+            emit("baseline_reference", dict(loss=loss.item(), gradients=grads.numel()))
+            del ref_step, loss, grads, optimizer, model
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+            model = build("cuda")
+            optimizer, _ = optimizer_contract(model)
+            reference_graph = training_step(model, optimizer, GRAPH, first, real, False)
+            try:
+                reference_graph(first)
+                torch.cuda.synchronize()
+                path = ROOT / f"base-profile-{os.getenv('VALIDATION_ARCH')}-{batch_size}.json"
+                prof = profile_steps(lambda: reference_graph(next(batches)), PROFILE_STEPS, path)
+                emit("baseline_profile", prof)
+            finally:
+                reference_graph.graph.reset()
+            return
+        external_reference = None
+        if os.getenv("COMPARE_BASELINE_REFERENCE") == "1":
+            first = tuple(t.cuda() for t in torch.load(reference_path.with_suffix(".batch")))
+            external_reference = torch.load(reference_path)
         if os.getenv("H200_NCU_CHILD")=="1":
             step=training_step(model,optimizer,mode,first,True,False)
             torch.cuda.synchronize()
@@ -235,9 +263,12 @@ def measure(args, emit):
         if mode == GRAPH:
             graph = step
 
+        fetch_seconds = []
         def one_step():
             with record_function("audit.data") if profiling or profile_after else nullcontext():
+                before_fetch = time.perf_counter()
                 batch = next(source)
+                fetch_seconds.append(time.perf_counter()-before_fetch)
             return step(batch)
 
         warm = []
@@ -246,6 +277,15 @@ def measure(args, emit):
             warm.append(tuple(v.clone() for v in one_step()))
             if i == 0 and not profiling:
                 probe = gradient_probe(model, mode, batch_size, args.scratch)
+                if external_reference is not None:
+                    grad = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
+                    base_loss, base_grad = external_reference
+                    diff = grad - base_grad
+                    emit("kernel_parity", dict(loss_delta=warm[0][0].item()-base_loss,
+                        max_abs_grad_delta=diff.abs().max().item(),
+                        relative_grad_l2=(diff.norm()/base_grad.norm()).item(),
+                        exact_gradient=torch.equal(grad,base_grad)))
+                    del external_reference, grad, base_grad, diff
                 if reference is not None:
                     active = torch.cat([p.grad.detach().flatten() for p in model.parameters()]).cpu()
                     delta = active - reference[1]
@@ -285,6 +325,7 @@ def measure(args, emit):
         with Utilization() as util:
             torch.cuda.synchronize()
             start = time.perf_counter()
+            fetch_seconds.clear()
             timed = []
             windows = []
             for _ in range(steps):
@@ -303,7 +344,7 @@ def measure(args, emit):
         picture = dict(status="ok", mode=mode, batch_size=batch_size, warmup_steps=WARMUP,
                        timed_steps=steps, ms_per_step=1000 * elapsed / steps,
                        images_per_s=images_per_s, elapsed_s=elapsed, peak_alloc_gib=peak_alloc,
-                       peak_reserved_gib=peak_reserved, setup_peak_alloc_gib=setup_gib,
+                       host_fetch_seconds=fetch_seconds.copy(), peak_reserved_gib=peak_reserved, setup_peak_alloc_gib=setup_gib,
                        setup_peak_reserved_gib=setup_reserved_gib, warmup_and_setup_s=warmup_and_setup_s,
                        step0_loss=finite_number(float(metrics[0, 0])),
                        step0_grad_norm=finite_number(float(metrics[0, 1])),

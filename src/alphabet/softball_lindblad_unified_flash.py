@@ -127,7 +127,7 @@ def _launch(
         props = torch.cuda.get_device_properties(device)
         if backward:
             threads = max(128, ((max(height, width) * 8 + 31) // 32) * 32)
-        elif (max(height, width) <= 16 and props.max_threads_per_block >= 512
+        elif (max(height, width) <= 16 and props.max_threads_per_multi_processor >= 512
               and 144 * height * width + 48 <= props.shared_memory_per_block_optin):
             threads = 512
     with torch.cuda.device(device):

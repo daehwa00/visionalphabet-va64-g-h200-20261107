@@ -13,7 +13,7 @@ from .product_scan_contracts import DEFAULT_EPSILON
 @torch.compiler.assume_constant_result
 def device_limits(device):
     props = torch.cuda.get_device_properties(device)
-    return props.major, props.shared_memory_per_block_optin, props.max_threads_per_block
+    return props.major, props.shared_memory_per_block_optin, props.max_threads_per_multi_processor
 
 
 def supported(drive, poles, *, coarse):

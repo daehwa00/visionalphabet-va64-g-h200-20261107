@@ -43,6 +43,10 @@ def child(arm, counters):
             for key,src in units.items():
                 r=assemble_unit(Path(tmp),key,src)
                 result["asm_"+key]={k:v for k,v in r.items() if k not in ("nvcc","entries")}
+    def save():
+        if not counters:
+            (OUT/f"{arm}.json").write_text(json.dumps(result))
+    save()
     def measure(name, fn):
         first = fn()
         torch.cuda.synchronize()
@@ -69,6 +73,7 @@ def child(arm, counters):
                 row[f"max_abs_{i}"] = diff.abs().max().item()
                 row[f"relative_l2_{i}"] = (diff.norm()/old.float().norm().clamp_min(1e-30)).item()
         result[name]=row
+        save()
     def rand(shape, dtype=torch.float32):
         return torch.randn(shape, device="cuda", dtype=dtype)*0.1
     for side in (14,7):
@@ -104,7 +109,17 @@ def child(arm, counters):
         unit=torch.complex(*candidate)+torch.eye(4,device="cuda")
         result["cayley"]=dict(gram=(unit.mH@unit-torch.eye(4,device="cuda")).abs().max().item(),
             forward=max((a-b).abs().max().item() for a,b in zip(reference,candidate)),backward=(old-new).abs().max().item())
-    (OUT/f"{arm}.json").write_text(json.dumps(result))
+        save()
+        for label, hw in (("res256",(256,256)),("rectangular",(176,240))):
+            try:
+                model.zero_grad(set_to_none=True)
+                output=model(torch.randn(2,3,*hw,device="cuda").contiguous(memory_format=torch.channels_last))
+                logits=output if isinstance(output,torch.Tensor) else output[0]
+                logits.float().mean().backward()
+                result[label]=dict(shape=list(logits.shape),finite=bool(torch.isfinite(logits).all()))
+            except Exception:
+                result[label]=dict(error=traceback.format_exc()[-1400:])
+    save()
 
 
 def main():
@@ -140,10 +155,13 @@ def main():
                         packet[arm]=json.loads((OUT/f"{arm}.json").read_text())
                     else:
                         packet[arm+"_error"]=proc.stderr[-4500:]
+                        if (OUT/f"{arm}.json").exists():
+                            packet[arm]=json.loads((OUT/f"{arm}.json").read_text())
                 except Exception as exc:
                     packet[arm+str(count)+"_error"]=str(exc)
     except Exception:
         packet["error"]=traceback.format_exc()
+    (OUT/"packet.json").write_text(json.dumps(packet))
     print("RAW_PACKET "+base64.b64encode(zlib.compress(json.dumps(packet).encode(),9)).decode(),flush=True)
 
 
