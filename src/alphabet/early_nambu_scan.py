@@ -26,9 +26,8 @@ def supported(drive, poles, *, coarse):
     batch, height, width, channels = drive.shape
     valid_shapes = ((56, 64), (28, 128), (14, 128)) if coarse else ((56, 64), (28, 128))
     return (
-        ((batch in (128, 512) and is_rtx4090(drive.device))
-         or (batch in (128, 256, 512, 1024, 2048) and is_hopper(drive.device) and coarse))
-        and height == width and (height, channels) in valid_shapes
+        batch in (128, 512) and height == width and (height, channels) in valid_shapes
+        and is_rtx4090(drive.device)
         and all(p.dtype == torch.float32 and p.device == drive.device for p in poles)
     )
 
@@ -200,41 +199,3 @@ def _grad(ctx, dy, unused):
 
 
 scan.register_autograd(_grad, setup_context=_save)
-
-
-@custom_op("alphabet::hopper_inline_nambu", mutates_args=(), device_types="cuda")
-def hopper_scan(inputs: list[Tensor], weights: list[Tensor], kind: int, epsilon: float,
-                coarse: bool, rms: bool, retain: bool) -> tuple[Tensor, Tensor]:
-    return scan(inputs, weights, kind, epsilon, coarse, rms, retain)
-
-
-@hopper_scan.register_fake
-def _fake_hopper_scan(inputs, weights, kind, epsilon, coarse, rms, retain):
-    drive = inputs[8]
-    batch, height, width, channels = drive.shape
-    stride = 2 if coarse else 1
-    output = drive.new_empty((batch, height // stride, width // stride, channels), dtype=torch.float32)
-    horizontal = drive.new_empty((4, batch, height, width, channels // 2) if retain else (0,))
-    return output, horizontal
-
-
-@custom_op("alphabet::hopper_inline_nambu_backward", mutates_args=(), device_types="cuda")
-def _hopper_scan_back(inputs: list[Tensor], weights: list[Tensor], horizontal: Tensor, dy: Tensor,
-                      kind: int, epsilon: float, coarse: bool, rms: bool) -> list[Tensor]:
-    return _scan_back(inputs, weights, horizontal, dy, kind, epsilon, coarse, rms)
-
-
-@_hopper_scan_back.register_fake
-def _fake_hopper_scan_back(inputs, weights, horizontal, dy, kind, epsilon, coarse, rms):
-    return [torch.empty_like(v, memory_format=torch.contiguous_format) for v in (*inputs, *weights)]
-
-
-def _hopper_grad(ctx, dy, unused):
-    saved = ctx.saved_tensors
-    grads = _hopper_scan_back(
-        list(saved[:9]), list(saved[9:-1]), saved[-1], dy, ctx.kind, ctx.eps, ctx.coarse, ctx.rms
-    )
-    return grads[:9], grads[9:], None, None, None, None, None
-
-
-hopper_scan.register_autograd(_hopper_grad, setup_context=_save)

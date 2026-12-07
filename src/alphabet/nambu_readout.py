@@ -130,9 +130,6 @@ class EarlyBogoliubovNambuReadout(nn.Module):
             fields, _ = product_scan_anchored_packed(px, py, drive, **options)
             return self(fields).to(drive.dtype).chunk(2, -1)
 
-        from .early_nambu_scan import is_hopper
-        if is_hopper(drive.device):
-            from .early_nambu_scan import hopper_scan as scan
         ar, ai, ore, oim = self.observable_parameters()
         # Coarse memory groups quadrants in a different order from full-grid scan fields.
         indices = [0, 2, 1, 3] if coarse else [0, 1, 2, 3]
