@@ -29,6 +29,7 @@ from .tiled_swiglu_rmsnorm import (
     rmsnorm_eligible,
     tiled_swiglu_rmsnorm_enabled,
 )
+from .residual_rmsnorm import residual_norm
 from .training_compiler import inductor_norms_enabled
 
 _FUSED_FACTORIZED_READER_ENV = "ALPHABET_FUSED_FACTORIZED_READER"
@@ -282,7 +283,9 @@ class SwiGLU(nn.Module):
         return result
 
     def forward(self, x: Tensor) -> Tensor:
-        normalized = self.norm(x)
+        return self._project(x, self.norm(x))
+
+    def _project(self, x: Tensor, normalized: Tensor) -> Tensor:
         if (x.is_cuda and self.hidden > 0 and (2 * self.hidden) % 8
                 and (x.dtype == torch.bfloat16 or (torch.is_autocast_enabled("cuda")
                      and torch.get_autocast_dtype("cuda") == torch.bfloat16))
@@ -304,6 +307,15 @@ class SwiGLU(nn.Module):
         return x + self.output(value * functional.silu(gate))
 
     def forward_residual_packed(self, left: Tensor, right: Tensor) -> Tensor:
+        if (left.is_cuda and left.device == right.device and left.shape == right.shape
+                and left.is_contiguous() and right.is_contiguous() and left.numel() > 0
+                and left.dtype in (torch.float32, torch.bfloat16)
+                and right.dtype in (torch.float32, torch.bfloat16)
+                and 0 < left.shape[-1] <= 1024 and self.norm.weight.numel() == left.shape[-1]
+                and tiled_swiglu_rmsnorm_enabled(left.device, "rmsnorm_bwd")):
+            dtype = torch.promote_types(left.dtype, right.dtype)
+            z, y, _ = residual_norm(left, right, self.norm.weight.to(dtype), self.norm.epsilon)
+            return self._project(z, y)
         return self(left + right)
 
 
