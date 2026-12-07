@@ -120,7 +120,9 @@ def training_step(model, optimizer, mode, first_batch, real, profiling):
     params = tuple(model.parameters())
 
     def make_step(runtime):
+        check_initial = mode == DEFAULT and not real and os.getenv("H200_VERIFY_RAW_GRADS") == "1"
         def step(batch):
+            nonlocal check_initial
             if mode == REDUCE:
                 torch.compiler.cudagraph_mark_step_begin()
             optimizer.zero_grad(set_to_none=True)
@@ -134,6 +136,12 @@ def training_step(model, optimizer, mode, first_batch, real, profiling):
                     other = F.cross_entropy(logits, partner, label_smoothing=0.05)
                     loss = torch.lerp(other, loss, weight)
             backward_training_loss(loss)
+            if check_initial:
+                check_initial = False
+                checks = torch.stack([torch.isfinite(p.grad).all() for p in params]).tolist()
+                if not all(checks):
+                    names = [name for (name, _), ok in zip(model.named_parameters(), checks) if not ok]
+                    raise FloatingPointError(f"Before clipping: loss={loss.item()}, nonfinite grads={names}")
             with record_function("audit.update") if profiling else nullcontext():
                 norm = torch.nn.utils.clip_grad_norm_(params, 1.0, foreach=True)
                 optimizer.step()
@@ -195,6 +203,7 @@ def measure(args, emit):
     mode, batch_size, workers = args.mode, args.batch_size, args.workers
     real = args.kind in ("real", "worker_sweep") or args.kind == "profile" and workers > 0
     profiling = args.kind == "profile"
+    profile_after = real and mode == DEFAULT and workers == 16 and not profiling and os.getenv("H200_PROFILE_AFTER") == "1"
     model = build("cuda")
     optimizer, _ = optimizer_contract(model)
     counters.clear()
@@ -205,12 +214,12 @@ def measure(args, emit):
         setup_start = time.perf_counter()
         first = next(batches)
         source = chain((first,), batches)
-        step = training_step(model, optimizer, mode, first, real, profiling)
+        step = training_step(model, optimizer, mode, first, real, profiling or profile_after)
         if mode == GRAPH:
             graph = step
 
         def one_step():
-            with record_function("audit.data") if profiling else nullcontext():
+            with record_function("audit.data") if profiling or profile_after else nullcontext():
                 batch = next(source)
             return step(batch)
 
@@ -226,6 +235,10 @@ def measure(args, emit):
                     raise FloatingPointError(f"Nonfinite gradient on warmup step {i}")
                 grad_hashes.append(hashlib.sha256(grads.cpu().numpy().tobytes()).hexdigest())
         torch.cuda.synchronize()
+        if getattr(args, "hash_only", False):
+            emit("replay", {"warmup_gradient_hashes":grad_hashes,
+                            "warmup_losses":[float(v[0]) for v in warm[:4]]})
+            return
         warmup_and_setup_s = time.perf_counter() - setup_start
         setup_gib = torch.cuda.max_memory_allocated() / GIB
         setup_reserved_gib = torch.cuda.max_memory_reserved() / GIB
@@ -272,6 +285,11 @@ def measure(args, emit):
             picture.update(workers=workers, prefetch_factor=4, gpu_util_samples_pct=samples,
                            gpu_util_pct=sum(samples) / len(samples) if samples else None)
         emit(args.kind, picture)
+        if profile_after:
+            destination = ROOT / ("trace-" + os.environ["H200_ARM"] + "-imagenet.json")
+            prof = profile_steps(one_step, PROFILE_STEPS, destination)
+            emit("profile", dict(mode=mode, batch_size=batch_size, input="imagenet", workers=workers,
+                                 trace_remote_path=str(destination), **prof))
     finally:
         if graph is not None:
             torch.cuda.synchronize()

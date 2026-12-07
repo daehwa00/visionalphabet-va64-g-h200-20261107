@@ -35,6 +35,11 @@ def command(args, timeout=15):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=timeout)
 
 
+def nvidia_smi_uuid(uuid):
+    value = str(uuid)
+    return value if value.startswith(("GPU-", "MIG-")) else f"GPU-{value}"
+
+
 def hardware():
     import triton
     import torchvision
@@ -45,7 +50,8 @@ def hardware():
                multiprocessors=props.multi_processor_count, visible_devices=torch.cuda.device_count())
     fields = "name,uuid,driver_version,memory.total,power.draw,power.limit,clocks.sm,clocks.mem,mig.mode.current"
     try:
-        smi = command(["nvidia-smi", "-i", gpu["uuid"], f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+        smi = command(["nvidia-smi", "-i", nvidia_smi_uuid(gpu["uuid"]),
+                       f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
         gpu["nvidia_smi"] = dict(zip(fields.split(","), map(str.strip, smi.stdout.strip().split(",")), strict=True))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         gpu["nvidia_smi_error"] = type(error).__name__
@@ -120,7 +126,7 @@ class Utilization:
         self.process = None
         try:
             self.process = subprocess.Popen([
-                "nvidia-smi", "-i", str(torch.cuda.get_device_properties(0).uuid),
+                "nvidia-smi", "-i", nvidia_smi_uuid(torch.cuda.get_device_properties(0).uuid),
                 "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits", "-lms", "250",
             ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             self.thread = threading.Thread(target=self.read, daemon=True)

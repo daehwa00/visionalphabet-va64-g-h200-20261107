@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-run_id=v3-hopper-opt-20261207
+run_id=v3-hopper-final-20261207
 root="/app/output/$run_id"
 mkdir -p "$root/logs" "$root/cache/cuda"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
@@ -49,6 +49,4 @@ if ! command -v nvcc >/dev/null || ! command -v ptxas >/dev/null; then
 fi
 
 c++ -O3 -std=c++17 -fPIC -shared ../pico/imagenet_uint8_bicubic.cpp -o ../pico/imagenet_uint8_bicubic.so
-mkdir -p "$root/baseline"
-git -C "$(git rev-parse --show-toplevel)" archive 4daf0bc3532431e436719dc5f0a4ba9dd9f47ee4 src scripts | tar -x -C "$root/baseline"
-exec python3 -u paired.py
+exec python3 -u verify_final.py
