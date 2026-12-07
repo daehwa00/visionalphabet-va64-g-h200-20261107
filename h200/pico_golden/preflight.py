@@ -7,12 +7,42 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from alphabet.fixed_graph import signature
 from alphabet.image_layers import LivePolewiseComplexRMS, fold_terminal_rms_for_inference
 from alphabet.training_compiler import Even42TrainingCudaGraph
 import raw_evaluation as evaluation
 import recipe as r
 from telemetry import MAX_BODY, encode
 from train import RunTelemetry, event_context, update_lrs
+
+
+def check_graph_batch_signatures():
+    inputs = torch.randn(16, 3, 16, 16, dtype=torch.float32).contiguous(memory_format=torch.channels_last)
+    targets = torch.arange(16, dtype=torch.int64)
+    modes = (("no_mix", 285, 0), ("mixup", 285, 12), ("cutmix", 285, 3), ("clean", 286, 0))
+    reference = tuple(map(signature, (inputs, targets, targets, inputs.new_empty(()), inputs.new_empty(()))))
+    original_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        weight, smoothing = r.graph_scalars(inputs.device)
+        for mode, epoch, seed in modes:
+            level, enabled = r.phase(epoch)
+            smoothing.fill_(level)
+            batch = r.graph_batch(
+                inputs.clone(), targets, np.random.default_rng(seed),
+                torch.Generator().manual_seed(seed), enabled, weight, smoothing,
+            )
+            assert tuple(map(signature, batch)) == reference, mode
+            assert batch[3] is weight and batch[4] is smoothing
+            assert math.isclose(smoothing.item(), level, rel_tol=1e-7)
+            if mode in ("mixup", "cutmix"):
+                assert not batch[0].equal(inputs) and 0 < weight.item() < 1
+                assert batch[2].sort().values.equal(targets)
+            else:
+                assert batch[0].equal(inputs) and batch[2].equal(targets) and weight.item() == 1
+    finally:
+        torch.set_default_dtype(original_dtype)
+    return [mode for mode, _, _ in modes]
 
 
 def main():
@@ -71,18 +101,7 @@ def main():
     weight.fill_(1.0)
     torch.testing.assert_close(r.objective(logits, targets, targets, weight, smoothing_slot),
                                F.cross_entropy(logits, targets))
-    inputs = torch.randn(16, 3, 16, 16).contiguous(memory_format=torch.channels_last)
-    untouched, original_targets, clean_weight = r.mix_batch(
-        inputs, targets, np.random.default_rng(501), torch.Generator(), False,
-    )
-    assert untouched is inputs and original_targets is targets and clean_weight == 1.0
-    for seed in (3, 12):  # Exercise CutMix and MixUp respectively.
-        mixed, partners, mixed_weight = r.mix_batch(
-            inputs.clone(), targets, np.random.default_rng(seed), torch.Generator(), True,
-        )
-        assert mixed.stride() == inputs.stride() and not mixed.equal(inputs)
-        assert partners.sort().values.equal(targets)
-        assert 0 < mixed_weight < 1.0
+    batch_modes = check_graph_batch_signatures()
     with torch.inference_mode():
         model.train()
         sample = torch.randn(1, 3, 224, 224).contiguous(memory_format=torch.channels_last)
@@ -101,12 +120,15 @@ def main():
     receiver_packet = encode(dict(run_id=r.RUN_ID, event="final_summary", sequence=1,
                                   utc_time="2026-12-08T00:00:00+00:00", data=payload))
     assert len(receiver_packet) < MAX_BODY and json.loads(receiver_packet)["data"] == payload
+    http_status = None
     if os.environ.get("H200_TELEMETRY_URL"):
-        observer = RunTelemetry(run_id=r.RUN_ID + "-preflight")
+        observer = RunTelemetry(run_id=r.RUN_ID + "-fix-preflight")
         observer.report("cpu_preflight", payload)
-        assert observer.delivered
+        assert observer.delivered and observer.last_http_status == 200
+        http_status = observer.last_http_status
     print(encode(dict(groups=groups, updates=len(rates), warmup_updates=warmup_updates,
                       phase_285=r.phase(285), phase_286=r.phase(286),
+                      graph_batch_signatures=batch_modes, telemetry_http_status=http_status,
                       fold_max_error=fold_error, final_packet_bytes=len(receiver_packet),
                       torch=torch.__version__)).decode())
 

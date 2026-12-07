@@ -95,7 +95,7 @@ def mix_batch(inputs, targets, decisions, permutation_generator, enabled):
         height, width = inputs.shape[-2:]
         ratio = math.sqrt(1 - weight)
         half_h, half_w = int(height * ratio / 2), int(width * ratio / 2)
-        center_y, center_x = decisions.integers(height), decisions.integers(width)
+        center_y, center_x = int(decisions.integers(height)), int(decisions.integers(width))
         y0, y1 = max(0, center_y - half_h), min(height, center_y + half_h)
         x0, x1 = max(0, center_x - half_w), min(width, center_x + half_w)
         patch = inputs[:, :, y0:y1, x0:x1]
@@ -105,6 +105,19 @@ def mix_batch(inputs, targets, decisions, permutation_generator, enabled):
         weight = float(decisions.beta(MIXUP_ALPHA, MIXUP_ALPHA))
         inputs = torch.lerp(inputs, inputs[permutation], 1.0 - weight)
     return inputs.contiguous(memory_format=torch.channels_last), targets[permutation], weight
+
+
+def graph_scalars(device):
+    """Allocate the two reusable FP32 scalar inputs to the replay slot."""
+    return tuple(torch.empty((), dtype=torch.float32, device=device) for _ in range(2))
+
+
+def graph_batch(inputs, targets, decisions, permutation_generator, enabled, weight_slot, smoothing_slot):
+    inputs = inputs.to(dtype=torch.float32, memory_format=torch.channels_last)
+    targets = targets.contiguous()
+    inputs, partner, weight = mix_batch(inputs, targets, decisions, permutation_generator, enabled)
+    weight_slot.fill_(float(weight))
+    return inputs, targets, partner, weight_slot, smoothing_slot
 
 
 def objective(logits, target, partner, weight, smoothing):

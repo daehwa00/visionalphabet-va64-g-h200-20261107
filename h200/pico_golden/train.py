@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -30,19 +31,29 @@ GIB = 2**30
 class RunTelemetry(Telemetry):
     def post(self, raw):
         self.delivered = False
-        request = Request(self.url, data=raw, headers={"Content-Type": "application/json"})
+        self.last_http_status = None
+        request = Request(
+            self.url, data=raw, method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "VisionAlphabet-Telemetry/1.0"},
+        )
         for attempt in range(3):
             try:
                 with urlopen(request, timeout=5) as response:
+                    self.last_http_status = response.status
                     reply = json.loads(response.read(8193))
                 if reply.get("ok") is not True:
                     raise ValueError("Missing receiver acknowledgement")
                 self.stop |= reply.get("stop") is True
                 self.delivered = True
                 return
+            except HTTPError as error:
+                self.last_http_status = error.code
+                print(f"Telemetry POST attempt {attempt + 1} failed (HTTP {error.code})", flush=True)
+                error.close()
             except (OSError, ValueError) as error:
                 if attempt == 2:
-                    print(f"Telemetry delivery failed ({type(error).__name__})", flush=True)
+                    status = f", HTTP {self.last_http_status}" if self.last_http_status else ""
+                    print(f"Telemetry delivery failed ({type(error).__name__}{status})", flush=True)
 
 
 def event_context(epoch, global_step):
@@ -159,6 +170,7 @@ def train(model, optimizer, train_loader, validation, crop_seed, start, device, 
     params = tuple(model.parameters())
     batches = None
     total_step = start * r.STEPS
+    weight_slot, smoothing_slot = r.graph_scalars(device)
     try:
         for epoch in range(start + 1, r.EPOCHS + 1):
             observer.check_stop()
@@ -171,7 +183,7 @@ def train(model, optimizer, train_loader, validation, crop_seed, start, device, 
             torch.manual_seed(epoch_seed + 1)
             decisions = np.random.default_rng(epoch_seed + 2)
             permutation = torch.Generator(device=device).manual_seed(epoch_seed + 3)
-            smoothing_slot = torch.tensor(smoothing, device=device)
+            smoothing_slot.fill_(smoothing)
             loss_sum = torch.zeros((), device=device)
             norm_sum = torch.zeros_like(loss_sum)
             capture_seconds = 0.0
@@ -184,8 +196,7 @@ def train(model, optimizer, train_loader, validation, crop_seed, start, device, 
             batches = data.device_batches(train_loader, device, channels_last=True)
             for step, (inputs, target) in enumerate(batches, start=1):
                 update_lrs(optimizer, r.learning_rate(total_step))
-                inputs, partner, weight = r.mix_batch(inputs, target, decisions, permutation, aug)
-                batch = inputs, target, partner, torch.tensor(weight, device=device), smoothing_slot
+                batch = r.graph_batch(inputs, target, decisions, permutation, aug, weight_slot, smoothing_slot)
                 if graph is None:
                     capture_start = time.perf_counter()
                     graph = Even42TrainingCudaGraph(
