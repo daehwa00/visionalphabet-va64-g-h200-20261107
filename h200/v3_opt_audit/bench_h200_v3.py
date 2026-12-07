@@ -434,19 +434,17 @@ def audit():
                 run.invoke("synthetic", mode, batch, timeout=105 if mode == AUTOTUNE else 85)
             baseline_workers = min(16, max(4, (env["cpu_count"] or 1) // 2))
             default_real = run.invoke("real", DEFAULT, 1024, baseline_workers, timeout=150)
-            graph_row = run.synthetic.get((1024, GRAPH))
-            default_row = run.synthetic.get((1024, DEFAULT))
-            graph_won = (eligible(graph_row) and eligible(default_row) and parity_result["within_tolerance"]
-                         and graph_row["images_per_s"] > default_row["images_per_s"])
-            candidate_modes = (GRAPH, AUTOTUNE) if graph_won else (AUTOTUNE, GRAPH)
+            candidate_modes = [
+                mode for mode in (GRAPH, AUTOTUNE)
+                if eligible(run.synthetic.get((1024, mode)))
+                and (mode != GRAPH or parity_result.get("within_tolerance"))
+            ]
+            candidate_modes.sort(key=lambda mode: run.synthetic[(1024, mode)]["images_per_s"], reverse=True)
             winner_real = None
             for candidate in candidate_modes:
-                if candidate == GRAPH and not parity_result.get("within_tolerance"):
-                    continue
-                if eligible(run.synthetic.get((1024, candidate))):
-                    winner_real = run.invoke("real", candidate, 1024, baseline_workers, timeout=150)
-                    if eligible(winner_real):
-                        break
+                winner_real = run.invoke("real", candidate, 1024, baseline_workers, timeout=150)
+                if eligible(winner_real):
+                    break
             comparable = [row for row in (default_real, winner_real)
                           if eligible(row) and row["pct_of_peak_synthetic"] is not None]
             if comparable:

@@ -25,7 +25,7 @@ unset ALPHABET_SCAN_SPLIT_FP8 ALPHABET_SCAN_SMALL_SPATIAL_FP8 LNET_CUDAGRAPHS_AC
 unset LNET_DATALOADER_WORKERS LNET_PERSISTENT_WORKERS
 export PYTHONDONTWRITEBYTECODE=1
 
-if ! python3 -c 'import torch, torchvision, triton; assert (torch.__version__, torchvision.__version__, triton.__version__) == ("2.9.1+cu128", "0.24.1+cu128", "3.5.1")'; then
+if ! python3 -c 'import sys, torch, torchvision, triton; sys.exit((torch.__version__, torchvision.__version__, triton.__version__) != ("2.9.1+cu128", "0.24.1+cu128", "3.5.1"))' 2>/dev/null; then
     envdir="$root/runtime"
     mkdir -p "$envdir"
     python3 -m pip install --disable-pip-version-check --target "$envdir/bootstrap" uv==0.11.26
