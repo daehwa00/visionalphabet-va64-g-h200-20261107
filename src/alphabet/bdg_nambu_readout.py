@@ -443,7 +443,7 @@ class BdGNambuReadout(UnifiedObservable):
             else:
                 enabled = False
             if enabled:
-                mixed = _GroupedResidualPoleMix.apply(paths, self._mixer_weight(), tile, output == "fp32" or is_hopper(paths.device))
+                mixed = _GroupedResidualPoleMix.apply(paths, self._mixer_weight(), tile, output == "fp32")
             else:
                 mixed = self._mix_grouped(grouped, tile).reshape_as(paths)
             return self.from_pole_mixed(mixed, grouped=True)

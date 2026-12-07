@@ -2,7 +2,10 @@
   "full": "1a60691772f86a2f0fe2cd7ddd468fe197efae98",
   "full_fp32": "07b9e0571386de6b18f1ed9b583dc005954caf92",
   "early_only": "a33d54a3c7fac883656d10a750fad999b024b252",
+  "local_early": "da1cff713f535839428f8a18568ff93b90815102",
+  "coarse_early": "4e1d66ae6a97467306536b130abaa47cabffd726",
   "late_only": "5f2d4e5ea4a91c57979c9a8d5eab2fb25e78e627",
+  "late_fp32": "58ec7af99211a7f1171672ace14172795e09da1d",
   "cache_only": "2684477af8646f80d8cc6ca8c5a6de8349203328",
   "four_warp": "e6906ba15946662c57e8f1545d8317d45194a3cb"
 }
