@@ -307,7 +307,8 @@ class SwiGLU(nn.Module):
         return x + self.output(value * functional.silu(gate))
 
     def forward_residual_packed(self, left: Tensor, right: Tensor) -> Tensor:
-        if (left.is_cuda and left.device == right.device and left.shape == right.shape
+        if (type(self.norm) is ChannelRMSNorm and self.norm.weight.is_contiguous()
+                and left.is_cuda and left.device == right.device and left.shape == right.shape
                 and left.is_contiguous() and right.is_contiguous() and left.numel() > 0
                 and left.dtype in (torch.float32, torch.bfloat16)
                 and right.dtype in (torch.float32, torch.bfloat16)
