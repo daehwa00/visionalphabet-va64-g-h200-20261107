@@ -19,7 +19,7 @@ import numpy as np
 
 from bench_h200_v3 import DEFAULT, GRAPH, ROOT, measure
 from paired import compare
-from telemetry import redact
+from telemetry import Telemetry, redact
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent.parent
@@ -68,7 +68,10 @@ def child(label, workspace):
     os.environ["H200_VERIFY_RAW_GRADS"] = "1"
     persist(filename, result)
 
+    stop = Telemetry()
+
     def run(kind, size, mode, workers=0):
+        stop.check_stop()
         key = case_key(kind, size, mode, workers)
         print("RUN", label, key, flush=True)
         folder = scratch if kind == "synthetic" else arm / "real"
@@ -138,7 +141,9 @@ def child(label, workspace):
                             src["warmup_gradient_hashes"],row["warmup_gradient_hashes"],strict=True))
                         row["max_loss_abs_delta"]=max(abs(a-b) for a,b in zip(
                             src["warmup_losses"],row["warmup_losses"],strict=True))
-                        if (deterministic and row["hash_mismatches"]) or not np.isfinite(row["warmup_losses"]).all():
+                        if (row["warmup_gradient_hashes"][0] != src["warmup_gradient_hashes"][0]
+                                or (deterministic and row["hash_mismatches"])
+                                or not np.isfinite(row["warmup_losses"]).all()):
                             raise ValueError(f"Gradient replay gate: {key}, repetition {iteration}")
                         gc.collect()
                         torch.cuda.empty_cache()
@@ -188,6 +193,7 @@ def main():
             result["elapsed_s"]=time.monotonic()-start
             packet["trials"].append(result)
             print("ARM",label,result["status"],result["errors"],flush=True)
+            if any("AuditStopped" in e for e in result["errors"]):break
             if label=="baseline" and result["status"]!="passed":break
             if label!="baseline" and result["status"]=="passed":
                 packet["winner"]=label

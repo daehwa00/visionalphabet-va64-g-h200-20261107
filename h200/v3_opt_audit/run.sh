@@ -10,7 +10,7 @@ flock -n 9
 
 export H200_AUDIT_ROOT="$root" H200_RUN_ID="${H200_RUN_ID:-$run_id}"
 export H200_AUDIT_COMMIT="$(git rev-parse HEAD)"
-export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v3-superstack-opt-audit-20261207/h200/v3_opt_audit/STOP}"
+export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v3-hopper-opt-20261207/h200/v3_opt_audit/STOP}"
 export CUDA_CACHE_PATH="$root/cache/cuda"
 export TORCHINDUCTOR_CACHE_DIR="$root/cache/inductor" TRITON_CACHE_DIR="$root/cache/triton"
 export LNET_LAUNCH_CACHE="$root/cache/launch" ALPHABET_LAUNCH_CACHE="$root/cache/launch"
