@@ -23,7 +23,8 @@ def run_source(root,tag):
         subprocess.run(["git","worktree","add","--detach",str(src),ref],check=True,stdout=subprocess.DEVNULL)
         if tag in COMMITS:
             sha=COMMITS[tag]
-            data=subprocess.check_output(["git","diff",sha+"^",sha,"--","src","scripts"])
+            data=subprocess.check_output(["git","-C",str(HERE.parents[1]),"diff",sha+"^",sha,"--","src","scripts"])
+            assert data,tag
             subprocess.run(["git","apply","--whitespace=nowarn","-"],input=data,cwd=src,check=True)
     return src
 
