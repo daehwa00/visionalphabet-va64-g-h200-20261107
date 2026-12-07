@@ -22,10 +22,11 @@ def run_source(root,tag):
     if not src.exists():
         subprocess.run(["git","worktree","add","--detach",str(src),ref],check=True,stdout=subprocess.DEVNULL)
         if tag in COMMITS:
-            sha=COMMITS[tag]
-            data=subprocess.check_output(["git","-C",str(HERE.parents[1]),"diff",sha+"^",sha,"--","src","scripts"])
-            assert data,tag
-            subprocess.run(["git","apply","--whitespace=nowarn","-"],input=data,cwd=src,check=True)
+            revisions=[COMMITS[tag]]+(['5e582a78a1647decb4e86393dad2cf71d392e0e1'] if tag=="A" else [])
+            for sha in revisions:
+                data=subprocess.check_output(["git","-C",str(HERE.parents[1]),"diff",sha+"^",sha,"--","src","scripts"])
+                assert data,tag
+                subprocess.run(["git","apply","--whitespace=nowarn","-"],input=data,cwd=src,check=True)
     return src
 
 def child(arch,b,tag,ref):
