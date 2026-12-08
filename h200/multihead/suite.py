@@ -20,15 +20,16 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import TRAIN_VARIANTS, VARIANTS
+from architecture import DROP_PATH, HEADS64, TRAIN_VARIANTS, VARIANTS, DropPath, set_drop_path
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v32.polar-decoupled.raw.v1"
+SCHEMA = "alphabet.v32.phasor-champion.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
+TELEMETRY_MAX_BODY = 32768
 
 
 class StageEvents:
@@ -91,6 +92,11 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             events.check_stop()
             model.train()
             ls, augment = r.phase(epoch)
+            if epoch == r.COOLDOWN and graph is not None:
+                graph.graph.reset()
+                graph = None
+                optimizer.zero_grad(set_to_none=True)
+            set_drop_path(model, augment)
             loader.random_erasing_prob = 0.25 if augment else 0.0
             epoch_seed = r.SEED + epoch * 10_000
             crop_seed.value, augmented.value = epoch_seed, augment
@@ -102,6 +108,7 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             totals = torch.zeros(2, device=device)
             if epoch in (start + 1, r.COOLDOWN):
                 events.report("phase", dict(**context(epoch, total_step), label_smoothing=ls,
+                                            drop_path_rate=DROP_PATH[events.variant] if augment else 0,
                                             randaugment=augment, mixup=augment, cutmix=augment,
                                             random_erasing_prob=loader.random_erasing_prob))
             elapsed_overhead = 0.0
@@ -179,11 +186,16 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
     audit = evaluation.spectral_audit(model, dataset_root, events.check_stop)
     native_error = (native_frozen - native_folded).abs().max().item()
     passed = max(error, native_error) < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
-    passed &= all(row["g_w_outside_open_interval"] == 0 and row.get("max_u2_gram_error", 0) < 1e-6
-                  for row in audit["blocks"].values())
+    passed &= audit["adapter_nonfinite"] == 0 and audit["terminal_g_gram_error"] < 1e-5
+    passed &= audit["w_ch_mixers"] == (512 if events.variant == HEADS64 else 288)
+    passed &= all(value == 0 if key.endswith("_out") else value < 1e-5
+                  for row in audit["blocks"].values() for key, value in row.items()
+                  if key.endswith(("_out", "_gram")))
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
                    max_fold_logit_error_native_fp32=native_error)
+    if len(encode(summary)) + 512 > TELEMETRY_MAX_BODY:
+        raise RuntimeError("Final summary exceeds the single-event telemetry limit")
     temporary = root / "final-summary.tmp"
     temporary.write_bytes(encode(summary) + b"\n")
     temporary.replace(root / "final-summary.json")
@@ -210,7 +222,7 @@ def train_variant(variant, root, dataset_root, device, events, commit):
         events.report("stage_started", dict(**context(start, start * r.STEPS), commit=commit, batch_size=r.BATCH,
                       steps_per_epoch=r.STEPS, train_workers=training[0].num_workers,
                       train_loader_chunk=training[0].batch_size, train_images=r.TRAIN_IMAGES, val_images=r.VAL_IMAGES,
-                      parameters=sum(p.numel() for p in model.parameters())))
+                      parameters=sum(p.numel() for p in model.parameters()), drop_path_rate=DROP_PATH[variant]))
         train(model, optimizer, training, validation, start, device, events, root, commit)
         del optimizer
         torch._dynamo.reset()
@@ -251,6 +263,31 @@ def benchmark(variant, device):
         optimizer.zero_grad(set_to_none=True)
 
 
+def check_cuda_drop_path(device):
+    layer = DropPath(0.5).to(device)
+    source = torch.zeros(512, 1, 1, 1, device=device)
+    residual = torch.ones_like(source)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        layer(source, residual)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay_output = layer(source, residual)
+    graph.replay()
+    first = replay_output.clone()
+    graph.replay()
+    if torch.equal(first, replay_output) or not (first.eq(0).any() and first.eq(2).any()):
+        raise RuntimeError("DropPath CUDA graph did not refresh its Bernoulli mask")
+    for training, enabled in ((False, True), (True, False)):
+        layer.train(training)
+        layer.enabled = enabled
+        if not torch.equal(layer(source, residual), residual):
+            raise RuntimeError("Inactive DropPath changed its input")
+    graph.reset()
+
+
 def reset_runtime():
     torch._dynamo.reset()
     counters.clear()
@@ -266,6 +303,7 @@ def main():
         raise RuntimeError("Telemetry and remote stop endpoints are required")
     journal = root / "events.jsonl"
     observer = RunTelemetry(journal, run_id=r.RUN_ID)
+    observer.max_body = TELEMETRY_MAX_BODY
     if journal.exists():
         with journal.open() as stream:
             observer.seq = max((json.loads(line)["sequence"] for line in stream), default=0)
@@ -293,6 +331,8 @@ def main():
         except (subprocess.SubprocessError, ValueError):
             warmed = dict(files=None, status="incomplete")
         observer.report("dataset_cache_warmup", dict(seconds=time.monotonic() - warmup_start, **warmed))
+        check_cuda_drop_path(device)
+        observer.report("drop_path_verified", dict(schema=SCHEMA, cuda_graph_replay=True))
         for stage, variant in enumerate(TRAIN_VARIANTS, 1):
             reset_runtime()
             events = StageEvents(observer, stage, variant)

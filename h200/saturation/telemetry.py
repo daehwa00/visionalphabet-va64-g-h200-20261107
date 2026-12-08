@@ -25,6 +25,8 @@ class AuditStopped(Exception):
 
 
 class Telemetry:
+    max_body = MAX_BODY
+
     def __init__(self, path=None, run_id=RUN_ID):
         self.path = path
         self.run_id = run_id
@@ -44,7 +46,7 @@ class Telemetry:
                 stream.write(raw + b"\n")
         if not self.url:
             return
-        if len(raw) <= MAX_BODY:
+        if len(raw) <= self.max_body:
             self.post(raw)
             return
         # Receiver accepts at most 8 KiB/request. Number and hash the byte fragments.
@@ -57,7 +59,7 @@ class Telemetry:
             self.post(encode(packet))
 
     def post(self, raw):
-        assert len(raw) <= MAX_BODY
+        assert len(raw) <= self.max_body
         request = Request(self.url, data=raw, headers={"Content-Type": "application/json"})
         for attempt in range(2):
             try:

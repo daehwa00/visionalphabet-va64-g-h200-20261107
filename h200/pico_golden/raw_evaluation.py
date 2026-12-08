@@ -101,7 +101,7 @@ def scores(logits, labels, *, calibration=False):
     return result
 
 
-def spectral_matrices(model):
+def spectral_matrices(model, *, terminal_mixing=None):
     w_ch, w_pole, gamma, gamma_lindblad = [], [], [], []
     for module in model.modules():
         if isinstance(module, UnitaryChannelReadout):
@@ -119,9 +119,11 @@ def spectral_matrices(model):
     channel = torch.cat(w_ch)
     eye = torch.eye(4)
     drift = torch.linalg.matrix_norm(channel - eye)
-    terminal = torch.complex(model.delta_re, model.delta_im) + torch.eye(model.delta_re.shape[-1])
+    re, im = (model.delta_re, model.delta_im) if terminal_mixing is None else terminal_mixing
+    terminal = torch.complex(re, im) + torch.eye(re.shape[-1])
     head_s = torch.linalg.svdvals(model.classifier.affine.linear.weight)
     return dict(
+        w_ch_mixers=len(channel),
         max_w_ch_kappa=float(torch.linalg.cond(channel).max()),
         max_gram=float(torch.linalg.matrix_norm(channel.mH @ channel - eye).max()),
         w_ch_minus_identity_fro=dict(min=float(drift.min()), median=float(drift.median()), max=float(drift.max())),
@@ -134,7 +136,7 @@ def spectral_matrices(model):
 
 
 @torch.inference_mode()
-def spectral_audit(model, data_root, check_stop):
+def spectral_audit(model, data_root, check_stop, *, matrices=spectral_matrices):
     model.cpu().float().eval()
     dataset = clean_dataset(data_root, "val")
     indices = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(SEED))[:128]
@@ -171,4 +173,4 @@ def spectral_audit(model, data_root, check_stop):
         for hook in hooks:
             hook.remove()
     return dict(samples=len(indices), dead_gates=sum(int((~alive).sum()) for alive in seen_gates.values()),
-                gates=sum(alive.numel() for alive in seen_gates.values()), **counts, **spectral_matrices(model))
+                gates=sum(alive.numel() for alive in seen_gates.values()), **counts, **matrices(model))

@@ -13,7 +13,7 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import coefficients, early_blocks, late_blocks
+from architecture import cayley_mixing, coefficients, early_blocks, late_blocks
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 
@@ -76,84 +76,112 @@ def freeze_full_dataset_rms(model, root, device, check_stop, batch_size):
                 workers=CLEAN_WORKERS, seconds=duration, throughput_img_s=samples / duration)
 
 
+def spectral_matrices(model):
+    mixing = cayley_mixing(model.terminal_cayley_raw)
+    terminal = torch.complex(*mixing) + torch.eye(64)
+    stats = golden.spectral_matrices(model, terminal_mixing=mixing)
+    stats["terminal_g_gram_error"] = float((terminal.mH @ terminal - torch.eye(64)).abs().max())
+    return stats
+
+
 def spectral_audit(model, dataset_root, check_stop):
     totals, peaks, counts, hooks = {}, {}, {}, []
+    nonfinite = 0
 
-    def record(tag, name, values, reduction="mean"):
+    def record(tag, name, values, *, peak=False):
+        nonlocal nonfinite
         values = values.double()
+        nonfinite += int((~values.isfinite()).sum())
         key = tag, name
-        if reduction == "max":
+        if peak:
             peaks[key] = max(peaks.get(key, 0.0), values.max().item())
         else:
             totals[key] = totals.get(key, 0.0) + values.sum().item()
             counts[key] = counts.get(key, 0) + values.numel()
 
-    def amplitude_audit(tag, amplitude):
-        record(tag, "g_w_mean", amplitude)
-        record(tag, "g_w_mean_square", amplitude.square())
-        record(tag, "g_w_outside_open_interval", ((amplitude <= 0) | (amplitude >= 2)).sum())
+    def gate(tag, path, gain):
+        record(tag, f"{path}_mean", gain)
+        record(tag, f"{path}_ms", gain.square())
+        record(tag, f"{path}_out", ((gain <= 0) | (gain >= 2)).sum())
 
-    def writer_hook(tag, polar):
+    def adapter_hook(tag, path, polar):
         def hook(_module, _inputs, logits):
+            gain, *angles = logits.float().unflatten(-1, (-1, 5 if polar else 2)).unbind(-1)
+            gate(tag, path, 2 * gain.sigmoid())
             if not polar:
-                amplitude_audit(tag, 2 * logits.sigmoid())
+                phase, = angles
+                record(tag, f"{path}_phase_ms", phase.square())
+                record(tag, f"{path}_gram", (phase.cos().square() + phase.sin().square() - 1).abs(), peak=True)
                 return
-            parameters = logits.unflatten(-1, (32, 5))
-            amplitude_audit(tag, 2 * parameters[..., 0].sigmoid())
-            angles = parameters[..., 1:]
-            record(tag, "mean_sin2_theta", angles[..., 1].sin().square())
-            entries = [torch.complex(re, im) for re, im in coefficients(angles)]
+            record(tag, f"{path}_sin2_theta", angles[1].sin().square())
+            entries = [torch.complex(re, im) for re, im in coefficients(torch.stack(angles, -1))]
             unitary = torch.stack(entries, -1).unflatten(-1, (2, 2))
             eye = torch.eye(2, dtype=unitary.dtype)
-            record(tag, "mean_rotation_delta_fro", torch.linalg.matrix_norm(unitary - eye))
-            record(tag, "max_u2_gram_error", torch.linalg.matrix_norm(unitary.mH @ unitary - eye), "max")
+            record(tag, f"{path}_delta", torch.linalg.matrix_norm(unitary - eye))
+            record(tag, f"{path}_gram", torch.linalg.matrix_norm(unitary.mH @ unitary - eye), peak=True)
         return hook
 
-    def router_hook(tag):
+    def direction_hook(tag):
         def hook(_module, _inputs, logits):
-            probabilities = logits.reshape(-1, 4).softmax(-1)
-            for i, alpha in enumerate(probabilities.unbind(-1)):
-                record(tag, f"mco_alpha_{i}", alpha)
+            for index, values in enumerate(logits.reshape(-1, 4, 32).unbind(1)):
+                gate(tag, f"dir{index}", 2 * values.sigmoid())
         return hook
 
-    def gate_hook(tag):
+    def chc_gate_hook(tag):
         def hook(_module, _inputs, logits):
-            gate = 2 * logits.sigmoid()
-            record(tag, "g_chc_mean", gate)
-            record(tag, "g_chc_mean_square", gate.square())
+            gate(tag, "chc", 2 * logits.sigmoid())
         return hook
 
     def residual_hook(tag):
         def hook(_module, inputs, output):
-            record(tag, "chc_residual_mean_square", (output - inputs[2]).square())
+            record(tag, "chc_residual_ms", (output - inputs[2]).square())
         return hook
 
-    for tag, block, _, _ in early_blocks(model):
-        hooks.append(block.write_adapter.projection.register_forward_hook(writer_hook(tag, False)))
+    def fusion_hook(tag):
+        def hook(_module, inputs, _output):
+            first, second = (value.double().flatten(1) for value in inputs)
+            record(tag, "bank_a_ms", first.square())
+            record(tag, "bank_b_ms", second.square())
+            record(tag, "bank_cos", torch.nn.functional.cosine_similarity(first, second, dim=1))
+        return hook
+
+    for tag, block, transition, _ in early_blocks(model):
+        hooks.append(block.write_adapter.up.register_forward_hook(adapter_hook(tag, "write", False)))
+        if not transition:
+            hooks.append(block.read_adapter.up.register_forward_hook(adapter_hook(tag, "read", False)))
     for tag, block in late_blocks(model):
-        hooks.append(block.polar_write.up.register_forward_hook(writer_hook(tag, True)))
-        if block.mco_read is not None:
-            hooks.append(block.mco_read.router.up.register_forward_hook(router_hook(tag)))
+        hooks.append(block.polar_write.up.register_forward_hook(adapter_hook(tag, "write", True)))
+        hooks.append(block.polar_read.up.register_forward_hook(adapter_hook(tag, "read", True)))
+        if block.second_bank is not None:
+            bank = block.second_bank
+            hooks.append(bank.polar_write.up.register_forward_hook(adapter_hook(tag, "bank_b_write", True)))
+            hooks.append(bank.polar_read.up.register_forward_hook(adapter_hook(tag, "bank_b_read", True)))
+            hooks.append(block.bank_fusion.register_forward_hook(fusion_hook(tag)))
+        if block.dir_gate is not None:
+            hooks.append(block.dir_gate.up.register_forward_hook(direction_hook(tag)))
         if block.soft_chc is not None:
-            hooks.append(block.soft_chc.gate.up.register_forward_hook(gate_hook(tag)))
+            hooks.append(block.soft_chc.gate.up.register_forward_hook(chc_gate_hook(tag)))
             hooks.append(block.soft_chc.register_forward_hook(residual_hook(tag)))
     try:
-        audit = golden.spectral_audit(model, dataset_root, check_stop)
+        audit = golden.spectral_audit(model, dataset_root, check_stop, matrices=spectral_matrices)
     finally:
         for hook in hooks:
             hook.remove()
 
     rows = {}
     for (tag, name), total in totals.items():
-        rows.setdefault(tag, {})[name] = total if name == "g_w_outside_open_interval" else total / counts[tag, name]
+        rows.setdefault(tag, {})[name] = total if name.endswith("_out") else total / counts[tag, name]
     for (tag, name), value in peaks.items():
         rows[tag][name] = value
     for row in rows.values():
-        row["g_w_std"] = max(0, row.pop("g_w_mean_square") - row["g_w_mean"]**2)**0.5
-        if "g_chc_mean" in row:
-            row["g_chc_std"] = max(0, row.pop("g_chc_mean_square") - row["g_chc_mean"]**2)**0.5
-            row["chc_residual_rms"] = row.pop("chc_residual_mean_square")**0.5
+        for name in tuple(row):
+            if name.endswith("_ms"):
+                mean_name = name.removesuffix("_ms") + "_mean"
+                variance = row.pop(name) - row.get(mean_name, 0)**2
+                suffix = "_std" if mean_name in row else "_rms"
+                row[name.removesuffix("_ms") + suffix] = max(0, variance)**0.5
     audit["blocks"] = rows
+    audit["adapter_nonfinite"] = nonfinite
     return audit
 
 
