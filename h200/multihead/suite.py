@@ -3,6 +3,8 @@ import gc
 import json
 import math
 import os
+import subprocess
+import sys
 from pathlib import Path
 from statistics import median
 import time
@@ -24,7 +26,7 @@ import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v32.multihead.raw.v1"
+SCHEMA = "alphabet.v32.polar-decoupled.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 
@@ -138,8 +140,10 @@ def train(model, optimizer, training, validation, start, device, events, root, c
                        throughput_img_s=r.STEPS * r.BATCH / seconds,
                        lr=r.learning_rate(total_step - 1), graph_breaks=sum(counters["graph_break"].values()))
             if r.validate_at(epoch):
-                logits, labels, audit = evaluation.audited_validation(model, validation, device, events.check_stop)
-                row.update(validation_raw=evaluation.scores(logits, labels), observational_audit=audit)
+                logits, labels = evaluation.collect_validation(model, validation, device, events.check_stop)
+                row["validation_raw"] = evaluation.scores(logits, labels)
+            else:
+                row["validation_raw"] = None
             events.report("epoch", dict(**context(epoch, total_step), **row))
             if epoch % 5 == 0 or r.milestone_at(epoch) or events.observer.stop:
                 save_boundary(root, model, optimizer, epoch, row, commit)
@@ -173,10 +177,13 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
                 root / "folded-raw.pt")
     data.close_persistent_loader(validation)
     audit = evaluation.spectral_audit(model, dataset_root, events.check_stop)
-    passed = error < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
+    native_error = (native_frozen - native_folded).abs().max().item()
+    passed = max(error, native_error) < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
+    passed &= all(row["g_w_outside_open_interval"] == 0 and row.get("max_u2_gram_error", 0) < 1e-6
+                  for row in audit["blocks"].values())
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
-                   max_fold_logit_error_native_fp32=(native_frozen - native_folded).abs().max().item())
+                   max_fold_logit_error_native_fp32=native_error)
     temporary = root / "final-summary.tmp"
     temporary.write_bytes(encode(summary) + b"\n")
     temporary.replace(root / "final-summary.json")
@@ -276,6 +283,16 @@ def main():
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, root=str(dataset_root), train_images=r.TRAIN_IMAGES,
                                                  val_images=r.VAL_IMAGES, labels=100))
+        warmup_start = time.monotonic()
+        try:
+            run = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("warm_cache.py")), str(dataset_root / "train")],
+                capture_output=True, text=True, timeout=58, check=True,
+            )
+            warmed = json.loads(run.stdout)
+        except (subprocess.SubprocessError, ValueError):
+            warmed = dict(files=None, status="incomplete")
+        observer.report("dataset_cache_warmup", dict(seconds=time.monotonic() - warmup_start, **warmed))
         for stage, variant in enumerate(TRAIN_VARIANTS, 1):
             reset_runtime()
             events = StageEvents(observer, stage, variant)
@@ -303,7 +320,7 @@ def main():
             if variant == "base":
                 reference = row["img_per_sec"]
             row["delta_img_s_pct_vs_base"] = None if reference is None else 100 * (row["img_per_sec"] / reference - 1)
-            events.report("benchmark", row)
+            events.report("benchmark_complete", row)
             rows[variant] = row
         (root / "benchmarks.json").write_bytes(encode(rows) + b"\n")
         observer.report("suite_complete", dict(schema=SCHEMA, commit=commit, failures=failures,

@@ -13,13 +13,12 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import late_blocks
+from architecture import coefficients, early_blocks, late_blocks
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 
 collect_validation = golden.collect_validation
 scores = golden.scores
-spectral_audit = golden.spectral_audit
 CLEAN_WORKERS = 16
 
 
@@ -67,8 +66,8 @@ def freeze_full_dataset_rms(model, root, device, check_stop, batch_size):
     moments = (total / samples).float()
     if not torch.isfinite(moments).all() or not (moments > 0).all():
         raise FloatingPointError("Invalid clean moments")
-    standardizer.running_ms.copy_(moments)
-    standardizer.ema_weight.fill_(1)
+    # The inherited read-only debias scalar converts raw moments to storage units.
+    standardizer.running_ms.copy_(moments * standardizer.ema_weight.clamp_min(1e-12))
     standardizer.running_mean.zero_()
     rms = (moments + standardizer.eps**2).sqrt()
     duration = time.perf_counter() - start
@@ -77,56 +76,85 @@ def freeze_full_dataset_rms(model, root, device, check_stop, batch_size):
                 workers=CLEAN_WORKERS, seconds=duration, throughput_img_s=samples / duration)
 
 
-def audited_validation(model, validation, device, check_stop):
-    stats, hooks, cross_heads = {}, [], {}
+def spectral_audit(model, dataset_root, check_stop):
+    totals, peaks, counts, hooks = {}, {}, {}, []
 
-    def record(tag, values, count):
-        if tag in stats:
-            current, seen = stats[tag]
-            stats[tag] = (current + values, seen + count)
+    def record(tag, name, values, reduction="mean"):
+        values = values.double()
+        key = tag, name
+        if reduction == "max":
+            peaks[key] = max(peaks.get(key, 0.0), values.max().item())
         else:
-            stats[tag] = (values, count)
+            totals[key] = totals.get(key, 0.0) + values.sum().item()
+            counts[key] = counts.get(key, 0) + values.numel()
+
+    def amplitude_audit(tag, amplitude):
+        record(tag, "g_w_mean", amplitude)
+        record(tag, "g_w_mean_square", amplitude.square())
+        record(tag, "g_w_outside_open_interval", ((amplitude <= 0) | (amplitude >= 2)).sum())
+
+    def writer_hook(tag, polar):
+        def hook(_module, _inputs, logits):
+            if not polar:
+                amplitude_audit(tag, 2 * logits.sigmoid())
+                return
+            parameters = logits.unflatten(-1, (32, 5))
+            amplitude_audit(tag, 2 * parameters[..., 0].sigmoid())
+            angles = parameters[..., 1:]
+            record(tag, "mean_sin2_theta", angles[..., 1].sin().square())
+            entries = [torch.complex(re, im) for re, im in coefficients(angles)]
+            unitary = torch.stack(entries, -1).unflatten(-1, (2, 2))
+            eye = torch.eye(2, dtype=unitary.dtype)
+            record(tag, "mean_rotation_delta_fro", torch.linalg.matrix_norm(unitary - eye))
+            record(tag, "max_u2_gram_error", torch.linalg.matrix_norm(unitary.mH @ unitary - eye), "max")
+        return hook
 
     def router_hook(tag):
         def hook(_module, _inputs, logits):
-            probabilities = logits.float().reshape(-1, 4).softmax(-1)
-            record(tag, probabilities.sum(0), len(probabilities))
+            probabilities = logits.reshape(-1, 4).softmax(-1)
+            for i, alpha in enumerate(probabilities.unbind(-1)):
+                record(tag, f"mco_alpha_{i}", alpha)
         return hook
 
-    def coherence_hook(tag):
-        def hook(_module, inputs):
-            features = inputs[0].float().reshape(-1, 4, 32)
-            energy = features.square().sum(dim=(0, 2))
-            values = torch.stack((energy[:2].sum(), energy[2:].sum()))
-            record(tag, values, len(features) * 64)
+    def gate_hook(tag):
+        def hook(_module, _inputs, logits):
+            gate = 2 * logits.sigmoid()
+            record(tag, "g_chc_mean", gate)
+            record(tag, "g_chc_mean_square", gate.square())
         return hook
 
+    def residual_hook(tag):
+        def hook(_module, inputs, output):
+            record(tag, "chc_residual_mean_square", (output - inputs[2]).square())
+        return hook
+
+    for tag, block, _, _ in early_blocks(model):
+        hooks.append(block.write_adapter.projection.register_forward_hook(writer_hook(tag, False)))
+    for tag, block in late_blocks(model):
+        hooks.append(block.polar_write.up.register_forward_hook(writer_hook(tag, True)))
+        if block.mco_read is not None:
+            hooks.append(block.mco_read.router.up.register_forward_hook(router_hook(tag)))
+        if block.soft_chc is not None:
+            hooks.append(block.soft_chc.gate.up.register_forward_hook(gate_hook(tag)))
+            hooks.append(block.soft_chc.register_forward_hook(residual_hook(tag)))
     try:
-        for tag, block in late_blocks(model):
-            query = block.query_readout
-            cross_head = block.cross_head_readout
-            if query is not None:
-                hooks.append(query.router.up.register_forward_hook(router_hook(tag)))
-            if cross_head is not None and cross_head.rank == 8:
-                cross_heads[tag] = cross_head
-                hooks.append(cross_head.out_proj.register_forward_pre_hook(coherence_hook(tag)))
-        logits, labels = collect_validation(model, validation, device, check_stop)
+        audit = golden.spectral_audit(model, dataset_root, check_stop)
     finally:
         for hook in hooks:
             hook.remove()
 
-    result = {}
-    for tag, (values, count) in stats.items():
-        if tag in cross_heads:
-            rms = (values / count).sqrt()
-            share = rms / rms.sum().clamp_min(1e-12)
-            result[tag] = dict(zip(("relative_phase_rms", "phase_sum_rms"), rms.tolist(), strict=True))
-            result[tag]["rms_share"] = dict(zip(("relative_phase", "phase_sum"), share.tolist(), strict=True))
-            result[tag]["off_diagonal_power_ratio"] = cross_heads[tag].off_diagonal_ratio()
-        else:
-            result[tag] = {f"alpha_{i}": value for i, value in enumerate((values / count).tolist())}
-    return logits, labels, result
-
+    rows = {}
+    for (tag, name), total in totals.items():
+        rows.setdefault(tag, {})[name] = total if name == "g_w_outside_open_interval" else total / counts[tag, name]
+    for (tag, name), value in peaks.items():
+        rows[tag][name] = value
+    for row in rows.values():
+        row["g_w_std"] = max(0, row.pop("g_w_mean_square") - row["g_w_mean"]**2)**0.5
+        if "g_chc_mean" in row:
+            row["g_chc_std"] = max(0, row.pop("g_chc_mean_square") - row["g_chc_mean"]**2)**0.5
+            row["chc_residual_rms"] = row.pop("chc_residual_mean_square")**0.5
+    audit["blocks"] = rows
+    return audit
 
 
 @torch.inference_mode()

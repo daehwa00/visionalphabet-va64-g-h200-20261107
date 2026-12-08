@@ -11,7 +11,8 @@ from imagenet_compact_manifest import CompactImageFolder
 from recipe import BATCH, SEED
 from subset import check_manifest
 
-TRAIN_WORKERS = 32
+TRAIN_WORKERS = 24
+TRAIN_PREFETCH = 4
 
 
 class IndependentRandAugment:
@@ -51,9 +52,9 @@ class EpochCrop:
         return transform(image)
 
 
-def safe_chunk(maximum, workers):
+def safe_chunk(maximum, workers, prefetch=2):
     free = shutil.disk_usage("/dev/shm").free
-    maximum = min(maximum, int(0.65 * free) // (3 * 224 * 224 * workers * 2))
+    maximum = min(maximum, int(0.65 * free) // (3 * 224 * 224 * workers * (prefetch + 1)))
     if maximum < 1:
         raise RuntimeError("Insufficient shared memory for the requested loader workers")
     return maximum
@@ -64,11 +65,11 @@ def setup_loader(root):
     epoch_seed, augmented = context.RawValue("q", 0), context.RawValue("b", 1)
     dataset = CompactImageFolder(root / "train", EpochCrop(epoch_seed, augmented), load_rgb, mapped=True)
     check_manifest(dataset, "train")
-    capacity = safe_chunk(BATCH, TRAIN_WORKERS)
+    capacity = safe_chunk(BATCH, TRAIN_WORKERS, TRAIN_PREFETCH)
     chunk = next(n for n in range(capacity, 0, -1) if BATCH % n == 0)
     loader = DataLoader(
         dataset, batch_size=chunk, shuffle=True, drop_last=True, num_workers=TRAIN_WORKERS,
-        pin_memory=True, persistent_workers=True, prefetch_factor=2, multiprocessing_context=context,
+        pin_memory=True, persistent_workers=True, prefetch_factor=TRAIN_PREFETCH, multiprocessing_context=context,
         worker_init_fn=data.init_loader_worker, collate_fn=collate_uint8,
         generator=torch.Generator().manual_seed(SEED),
     )

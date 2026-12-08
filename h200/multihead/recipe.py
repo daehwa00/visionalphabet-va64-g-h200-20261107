@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v32-multihead-opt-suite-20261208"
+RUN_ID = "v32-polar-decoupled-suite-20261209"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -47,11 +47,17 @@ def build_optimizer(model):
     if len(cayley) != 9:
         raise RuntimeError("Canonical Nano must have nine Cayley-coordinate tensors")
     manifest["standard"] = [name for name in manifest["standard"] if name not in cayley] + cayley
+    for names in manifest.values():
+        for name in tuple(names):
+            for component in ("reader", "pole_scan", "path_collapse"):
+                duplicate = name.replace(f".{component}.", f".second_bank.{component}.", 1)
+                if duplicate != name and duplicate in named:
+                    names.append(duplicate)
     grouped = set().union(*manifest.values())
     for name, parameter in named.items():
         if name in grouped:
             continue
-        if not any(f".{branch}." in name for branch in ("write_adapter", "query_readout", "cross_head_readout")):
+        if not any(f".{branch}." in name for branch in ("write_adapter", "polar_write", "mco_read", "soft_chc")):
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
         manifest["standard" if parameter.ndim >= 2 else "bias_norm"].append(name)
     if set().union(*manifest.values()) != set(named) or sum(map(len, manifest.values())) != len(named):

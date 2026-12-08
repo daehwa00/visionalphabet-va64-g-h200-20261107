@@ -32,20 +32,28 @@ def zero_projection(layer):
             layer.bias.zero_()
 
 
-class Router(nn.Module):
-    def __init__(self, width):
+class ContextEncoder(nn.Module):
+    def __init__(self, width, hidden, output):
         super().__init__()
         self.width = width
         self.dwconv = nn.Conv2d(width, width, 3, padding=1, groups=width, bias=False)
-        self.down = nn.Linear(width, 32)
-        self.up = nn.Linear(32, 128)
+        self.down = nn.Linear(width, hidden)
+        self.up = nn.Linear(hidden, output)
         identity_depthwise(self.dwconv)
         zero_projection(self.up)
 
-    def logits(self, source):
+    def encode(self, source):
         normalized = F.rms_norm(source.float(), (self.width,), eps=1e-6)
         context = self.dwconv(normalized.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        return self.up(F.silu(self.down(context))).float().unflatten(-1, (32, 4))
+        return self.up(F.silu(self.down(context))).float()
+
+
+class Router(ContextEncoder):
+    def __init__(self, width):
+        super().__init__(width, 32, 128)
+
+    def logits(self, source):
+        return self.encode(source).unflatten(-1, (32, 4))
 
 
 class QueryResidual(nn.Module):
@@ -115,41 +123,37 @@ class QueryResidual(nn.Module):
         return collapsed + residual.to(collapsed.dtype)
 
 
-class CrossHeadCoherentObs(nn.Module):
-    def __init__(self, width, rank, generator):
+class SoftCHC(nn.Module):
+    def __init__(self, width, generator):
         super().__init__()
-        self.rank = rank
-        for name in ("a_re", "a_im", "b_re", "b_im"):
-            coordinate = torch.empty(4, rank, 32).normal_(std=1 / math.sqrt(32), generator=generator)
-            setattr(self, name, nn.Parameter(coordinate))
-        self.out_proj = nn.Linear((4 if rank == 8 else 2) * 4 * rank, width, bias=False)
-        zero_projection(self.out_proj)
+        self.gate = ContextEncoder(width, 32, 32)
+        self.p_re = nn.Parameter(torch.randn(4, 32, 4, generator=generator) / math.sqrt(32))
+        self.p_im = nn.Parameter(torch.randn(4, 32, 4, generator=generator) / math.sqrt(32))
+        self.out_projection = nn.Parameter(torch.randn(4, 4, 32, generator=generator) / 2)
+        self.lambda_chc = nn.Parameter(torch.zeros(32))
 
-    def features(self, fields, grouped):
-        with torch.autocast(fields.device.type, enabled=False):
-            real, imag = unit_rms(*unpack(fields, grouped), 2)
-            re = torch.cat((self.a_re, self.b_re), dim=1)
-            im = torch.cat((self.a_im, self.b_im), dim=1)
-            weights = torch.cat((torch.cat((re, -im), -1), torch.cat((im, re), -1)), dim=1)
-            state = torch.cat((real, imag), -1).permute(0, 3, 1, 2).flatten(2)
-            ar, br, ai, bi = torch.bmm(weights, state).unflatten(-1, (-1, 4)).chunk(4, dim=1)
-            ar, ai = unit_rms(ar, ai, -1)
-            br, bi = unit_rms(br, bi, -1)
-            terms = ((ar * br + ai * bi).mean(-1), (ar * bi - ai * br).mean(-1))
-            if self.rank == 8:
-                terms += ((ar * br - ai * bi).mean(-1), (ar * bi + ai * br).mean(-1))
-            return torch.cat(tuple(term.flatten(0, 1).transpose(0, 1) for term in terms), -1)
+    def residual(self, fields, grouped):
+        real, imag = unpack(fields, grouped)
+        scale = (1 + (real.square() + imag.square() + 1e-6).sqrt()).reciprocal()
+        real, imag = real * scale, imag * scale
 
-    def forward(self, fields, memory, *, grouped):
-        features = self.features(fields, grouped).reshape(*memory.shape[:-1], -1)
-        return memory + self.out_proj(features.to(memory.dtype))
+        # Each physical stream projects the 32 complex heads to four modes.
+        state = torch.cat((real, imag), -1).flatten(1, 2)
+        top = torch.cat((self.p_re, self.p_im), -1)
+        bottom = torch.cat((-self.p_im, self.p_re), -1)
+        modes = torch.bmm(state, torch.cat((top, bottom), 1)).float()
+        mode_re, mode_im = modes.chunk(2, -1)
+        # Contract the rank dimension before the Hermitian product with z_h.
+        # Distributivity yields the same per-head projection without materializing
+        # a pixel × path × head × rank activation.
+        re = torch.bmm(mode_re, self.out_projection).float().reshape_as(real)
+        im = torch.bmm(mode_im, self.out_projection).float().reshape_as(imag)
+        hermitian_re = (re * real + im * imag).mean(2)
+        hermitian_im = (re * imag - im * real).mean(2)
+        return torch.stack((hermitian_re, hermitian_im), dim=1).permute(2, 1, 3, 0)
 
-    @torch.no_grad()
-    def off_diagonal_ratio(self):
-        a, b = torch.complex(self.a_re, self.a_im), torch.complex(self.b_re, self.b_im)
-        ratios = {}
-        for name, matrix in (("relative_phase", a.mH @ b), ("phase_sum", a.mT @ b)):
-            power = matrix.abs().square()
-            off_diagonal = power.sum() - power.diagonal(dim1=-2, dim2=-1).sum()
-            ratios[name] = float(off_diagonal / power.sum().clamp_min(1e-12))
-        return ratios
+    def forward(self, source, fields, collapsed, *, grouped):
+        gate = 2 * self.gate.encode(source).sigmoid()
+        scale = gate.reshape(-1, 1, 32, 1) * self.lambda_chc.reshape(1, 1, 32, 1)
+        residual = self.residual(fields, grouped) * scale
+        return collapsed + residual.reshape_as(collapsed).to(collapsed.dtype)

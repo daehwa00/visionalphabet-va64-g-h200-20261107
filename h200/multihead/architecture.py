@@ -1,8 +1,11 @@
 """Build the depth-8 Nano and install optional pre/post scan adapters."""
+from copy import deepcopy
 from functools import lru_cache
 import inspect
 from textwrap import dedent
 from types import MethodType
+
+import math
 
 import torch
 from torch import nn
@@ -14,10 +17,10 @@ from alphabet.softball_lindblad_unified import block_coefficients, install_unifi
 from alphabet.softball_lindblad_unified_flash import flash_grouped_readout
 from v3_even42 import _early_forward, build_v3_even42
 
-from observables import CrossHeadCoherentObs, QueryResidual, Router, identity_depthwise, zero_projection
+from observables import ContextEncoder, QueryResidual, SoftCHC, identity_depthwise, zero_projection
 
-VARIANTS = ("base", "D", "CHC-R4", "CHC-R8", "QO-K4", "MCO-K4", "UR-U2", "D+QO")
-TRAIN_VARIANTS = ("MCO-K4", "CHC-R8", "D+QO")
+TRAIN_VARIANTS = ("V3.2-Polar-W64", "V3.2-Polar-DecMCO", "V3.2-Polar-SoftCHC")
+VARIANTS = ("base", "V3.2-Polar", *TRAIN_VARIANTS, "V3.2-Polar-H64")
 
 
 @lru_cache
@@ -62,17 +65,23 @@ class WriteGate(nn.Module):
         return (parts * amplitude.unsqueeze(-2).unsqueeze(-1)).to(drive.dtype).flatten(-3)
 
 
-class WriteRotation(Router):
+class PolarWrite(ContextEncoder):
+    def __init__(self, width, hidden):
+        super().__init__(width, hidden, 160)
+
     def forward(self, source, drive):
-        return rotate(self.logits(source), drive.float()).to(drive.dtype)
+        parameters = self.encode(source).unflatten(-1, (32, 5))
+        amplitude = 2 * parameters[..., 0].sigmoid()
+        rotated = rotate(parameters[..., 1:], drive.float()).unflatten(-1, (2, 32, 2))
+        return (rotated * amplitude.unsqueeze(-2).unsqueeze(-1)).flatten(-3).to(drive.dtype)
 
 
 def coefficients(angles):
-    phi, theta, psi, delta = angles.unbind(-1)
+    phi, theta, alpha, beta = angles.unbind(-1)
     c, s = theta.cos(), theta.sin()
     phase_r, phase_i = phi.cos(), phi.sin()
-    diag_r, diag_i = c * psi.cos(), c * psi.sin()
-    mix_r, mix_i = s * delta.cos(), s * delta.sin()
+    diag_r, diag_i = c * alpha.cos(), c * alpha.sin()
+    mix_r, mix_i = s * beta.cos(), s * beta.sin()
 
     def with_global_phase(real, imag):
         return phase_r * real - phase_i * imag, phase_i * real + phase_r * imag
@@ -105,14 +114,11 @@ def late_blocks(model):
             yield f"S{stage}.{index}", block
 
 
-def late_forward(block, source):
-    drive = block.reader(source)
-    if block.write_adapter is not None:
-        drive = block.write_adapter(source, drive)
-    axes = block_coefficients(block.pole_scan, (*drive.shape[:-1], 256))
-    jump = hasattr(block.pole_scan, "jump_raw_h")
+def scan_and_collapse(reader, write, scan, collapse, source):
+    drive = write(source, reader(source))
+    axes = block_coefficients(scan, (*drive.shape[:-1], 256))
+    jump = hasattr(scan, "jump_raw_h")
     promote = torch.is_autocast_enabled("cuda")
-    collapse = block.path_collapse
     grouped = drive.is_cuda and all(0 < side <= 16 for side in drive.shape[1:3])
     if grouped:
         fields = flash_grouped_readout(drive, *axes, jump, promote)
@@ -120,12 +126,47 @@ def late_forward(block, source):
     else:
         fields = reference_readout(drive, *axes, jump=jump, promote=promote)
         collapsed = torch.cat(collapse(fields), -1)
-    if block.query_readout is not None:
-        collapsed = block.query_readout(source, fields, collapsed, grouped=grouped)
-    memory = block.memory_projection(collapsed.to(drive.dtype))
-    if block.cross_head_readout is not None:
-        memory = block.cross_head_readout(fields, memory, grouped=grouped)
+    return collapsed, fields, grouped, drive.dtype
+
+
+class SecondPolarBank(nn.Module):
+    def __init__(self, block, width):
+        super().__init__()
+        self.reader = deepcopy(block.reader)
+        self.pole_scan = deepcopy(block.pole_scan)
+        self.path_collapse = deepcopy(block.path_collapse)
+        self.polar_write = PolarWrite(width, 32)
+
+    def forward(self, source):
+        collapsed, _, _, _ = scan_and_collapse(
+            self.reader, self.polar_write, self.pole_scan, self.path_collapse, source,
+        )
+        return collapsed
+
+
+def late_forward(block, source):
+    collapsed, fields, grouped, dtype = scan_and_collapse(
+        block.reader, block.polar_write, block.pole_scan, block.path_collapse, source,
+    )
+    if block.mco_read is not None:
+        collapsed = block.mco_read(source, fields, collapsed, grouped=grouped)
+    if block.soft_chc is not None:
+        collapsed = block.soft_chc(source, fields, collapsed, grouped=grouped)
+    if block.second_bank is not None:
+        collapsed = (collapsed + block.second_bank(source)) * (1 / math.sqrt(2))
+    memory = block.memory_projection(collapsed.to(dtype))
     return block.post_fusion.forward_residual_packed(source, memory)
+
+
+def early_blocks(model):
+    backbone = model.backbone
+    return (
+        ("S1", backbone.same_resolution_blocks["56"], False, 8),
+        ("stage1", backbone.stage1, True, 8),
+        ("S2", backbone.same_resolution_blocks["28"], False, 16),
+        ("stage2", backbone.stage2, True, 16),
+        ("stage3", backbone.stage3, True, 16),
+    )
 
 
 def add_early_gate(block, transition, heads):
@@ -160,31 +201,26 @@ def build_model(variant, classes=100):
     generator = torch.Generator().manual_seed(501)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(501)
-        if variant in ("D", "D+QO"):
-            backbone = model.backbone
-            for block, transition, heads in (
-                (backbone.same_resolution_blocks["56"], False, 8),
-                (backbone.stage1, True, 8),
-                (backbone.same_resolution_blocks["28"], False, 16),
-                (backbone.stage2, True, 16),
-                (backbone.stage3, True, 16),
-            ):
-                add_early_gate(block, transition, heads)
+        for _, block, transition, heads in early_blocks(model):
+            add_early_gate(block, transition, heads)
         torch.manual_seed(501)
-        for _, block in late_blocks(model):
+        for index, (_, block) in enumerate(late_blocks(model)):
             collapse = block.path_collapse
             if (collapse.order, collapse.adjoint_precision, collapse.backend) != ("pre_adjoint", "bf16", "cuda"):
                 raise RuntimeError("Unexpected certified readout configuration")
             width = block.reader.input_channels
-            block.write_adapter = block.query_readout = block.cross_head_readout = None
-            if variant in ("D", "D+QO"):
-                with torch.random.fork_rng(devices=[]):
-                    block.write_adapter = WriteGate(width, 32, 2)
-            if variant == "UR-U2":
-                block.write_adapter = WriteRotation(width)
-            if variant in ("QO-K4", "D+QO", "MCO-K4"):
-                block.query_readout = QueryResidual(width, generator, complementary=variant == "MCO-K4")
-            if variant in ("CHC-R4", "CHC-R8"):
-                block.cross_head_readout = CrossHeadCoherentObs(width, int(variant[-1]), generator)
+            block.polar_write = PolarWrite(width, 64 if variant == "V3.2-Polar-W64" else 32)
+            block.mco_read = block.soft_chc = block.second_bank = None
+            # Preserve the same write initialization in the 32-wide variants.
+            with torch.random.fork_rng(devices=[]):
+                if variant == "V3.2-Polar-DecMCO":
+                    torch.manual_seed(502 + index)
+                    block.mco_read = QueryResidual(width, generator, complementary=True)
+                if variant == "V3.2-Polar-SoftCHC":
+                    torch.manual_seed(503 + index)
+                    block.soft_chc = SoftCHC(width, generator)
+                if variant == "V3.2-Polar-H64":
+                    torch.manual_seed(504 + index)
+                    block.second_bank = SecondPolarBank(block, width)
             block._forward_packed = MethodType(late_forward, block)
     return model
