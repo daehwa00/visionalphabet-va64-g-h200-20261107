@@ -20,13 +20,13 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import DECOUPLED, TRAIN_VARIANTS, VARIANTS
+from architecture import ALL, TRAIN_VARIANTS, VARIANTS
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v40.pure2x2-carrier.raw.v1"
+SCHEMA = "alphabet.v45.unified-lorentz-carrier.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -189,9 +189,8 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
     passed &= audit.get("scaled_g_spectrum_error", 0) < 1e-4
     if "scaled_g_spectrum_error" in audit:
         passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
-    if model.suite_variant == DECOUPLED:
-        passed &= all(row["hermiticity_max"] < 1e-5 and row["diagonal_imag_max"] < 1e-6
-                      and row["eigenvalue_min"] >= -1e-6 for row in audit["blocks"].values())
+    passed &= all(row["physical_hermiticity_max"] == 0 and row["physical_eigenvalue_min"] >= -1e-6
+                  for row in audit["blocks"].values())
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
                    max_fold_logit_error_native_fp32=native_error)
@@ -234,11 +233,11 @@ def train_variant(variant, root, dataset_root, device, events, commit):
         data.close_persistent_loader(validation)
 
 
-def benchmark(variant, device):
+def benchmark(variant, device, batch_size):
     model = r.build(variant, device, classes=1000).train()
     optimizer = r.build_optimizer(model)
-    images = torch.randn(BENCH_BATCH, 3, 224, 224, device=device).contiguous(memory_format=torch.channels_last)
-    targets = torch.arange(BENCH_BATCH, device=device) % 1000
+    images = torch.randn(batch_size, 3, 224, 224, device=device).contiguous(memory_format=torch.channels_last)
+    targets = torch.arange(batch_size, device=device) % 1000
     weight, smoothing = r.graph_scalars(device)
     weight.fill_(1)
     smoothing.fill_(0.05)
@@ -256,9 +255,9 @@ def benchmark(variant, device):
         if not (torch.isfinite(loss) & torch.isfinite(norm)).item():
             raise FloatingPointError("Nonfinite benchmark loss or grad norm")
         step_ms = median(start.elapsed_time(end) for start, end in clock)
-        return dict(params_1k=sum(p.numel() for p in model.parameters()), batch_size=BENCH_BATCH,
+        return dict(params_1k=sum(p.numel() for p in model.parameters()), batch_size=batch_size,
                     graph_breaks=0, cuda_graph_captured=True, compile_sec=compile_sec, median_ms_per_step=step_ms,
-                    img_per_sec=BENCH_BATCH * 1000 / step_ms, peak_allocated_gib=torch.cuda.max_memory_allocated() / GIB)
+                    img_per_sec=batch_size * 1000 / step_ms, peak_allocated_gib=torch.cuda.max_memory_allocated() / GIB)
     finally:
         graph.graph.reset()
         optimizer.zero_grad(set_to_none=True)
@@ -279,18 +278,18 @@ def configure_runtime():
     return torch.device("cuda", torch.cuda.current_device())
 
 
-def benchmark_child(variant, result_path):
+def benchmark_child(variant, result_path, batch_size):
     device = configure_runtime()
     torch.cuda.reset_peak_memory_stats()
-    row = benchmark(variant, device)
+    row = benchmark(variant, device, batch_size)
     Path(result_path).write_bytes(encode(row) + b"\n")
 
 
-def isolated_benchmark(variant, root):
+def isolated_benchmark(variant, root, batch_size=BENCH_BATCH):
     result_path = root / "benchmark-active.json"
     result_path.unlink(missing_ok=True)
     # Keep each B=2048 graph pool inside one process, including failed captures.
-    run = subprocess.run([sys.executable, "-u", __file__, "--benchmark", variant, str(result_path)],
+    run = subprocess.run([sys.executable, "-u", __file__, "--benchmark", variant, str(result_path), str(batch_size)],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if run.stdout:
         print(run.stdout, end="", flush=True)
@@ -354,7 +353,13 @@ def main():
             events = StageEvents(observer, 4, variant)
             events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
             try:
-                row = isolated_benchmark(variant, root)
+                try:
+                    row = isolated_benchmark(variant, root)
+                except torch.cuda.OutOfMemoryError:
+                    if variant != ALL:
+                        raise
+                    events.report("benchmark_oom_fallback", dict(batch_size=BENCH_BATCH, fallback_batch_size=1024))
+                    row = isolated_benchmark(variant, root, 1024)
             except Exception as error:
                 failures.append(f"benchmark/{variant}")
                 events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
@@ -377,7 +382,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--benchmark":
-        benchmark_child(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 5 and sys.argv[1] == "--benchmark":
+        benchmark_child(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     else:
         main()

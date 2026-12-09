@@ -14,8 +14,8 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import ALL, DECOUPLED, early_blocks, late_blocks, scaled_mixing
-from relation_audit import carrier_statistics, pure_statistics, rate_statistics
+from architecture import ALL, REL, early_blocks, late_blocks, scaled_mixing
+from lorentz_audit import statistics
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 
@@ -86,6 +86,10 @@ def spectral_matrices(model):
     scales = (1.5 * model.terminal_log_scale_raw.tanh()).exp()
     stats = golden.spectral_matrices(model, terminal_mixing=mixing)
     stats.update(scaled_g_min=float(scales.min()), scaled_g_max=float(scales.max()),
+                 scaled_g_d_quantiles=dict(zip(
+                     ("p00", "p05", "p25", "p50", "p75", "p95", "p100"),
+                     torch.quantile(scales, scales.new_tensor((0, .05, .25, .5, .75, .95, 1))).tolist(),
+                     strict=True)),
                  scaled_g_spectrum_error=float((torch.linalg.svdvals(terminal) - scales.sort(descending=True).values).abs().max()))
     return stats
 
@@ -94,12 +98,14 @@ def spectral_audit(model, dataset_root, check_stop):
     rows, aggregates, hooks = {}, {}, []
     nonfinite = 0
 
-    def observe(tag, scan, *, early, coarse):
-        def hook(_module, _inputs, drive):
+    def observe(tag, block, scan, *, early, coarse):
+        def hook(_module, inputs, write):
             nonlocal nonfinite
+            reader = block.pole_input_projection if coarse else block.reader
+            drive = reader(inputs[0])
             batch = drive.shape[0]
-            measured = (carrier_statistics(scan, drive) if model.suite_variant == DECOUPLED
-                        else pure_statistics(scan, drive, early=early, coarse=coarse))
+            measured = statistics(scan, drive, write, early=early, coarse=coarse,
+                                  relational=model.suite_variant == REL)
             row = rows.setdefault(tag, {})
             weights = aggregates.setdefault(tag, {})
             for name, value in measured.items():
@@ -117,10 +123,10 @@ def spectral_audit(model, dataset_root, check_stop):
     blocks = [(tag, block, block.pole_scan, False, False) for tag, block in late_blocks(model)]
     if model.suite_variant == ALL:
         blocks.extend((tag, block, block if coarse else block.pole_scan, True, coarse)
-                      for tag, block, coarse, _ in early_blocks(model))
+                      for tag, block, coarse, _ in early_blocks(model) if tag != "stage3")
     model.cpu().float().eval()
     for tag, block, scan, early, coarse in blocks:
-        hooks.append(block.write_adapter.register_forward_hook(observe(tag, scan, early=early, coarse=coarse)))
+        hooks.append(block.write_adapter.register_forward_hook(observe(tag, block, scan, early=early, coarse=coarse)))
     try:
         audit = golden.spectral_audit(model, dataset_root, check_stop, matrices=spectral_matrices)
     finally:
@@ -132,7 +138,6 @@ def spectral_audit(model, dataset_root, check_stop):
             for name, (total, count) in aggregates[tag].items():
                 value = total / count
                 row[name] = value**.5 if name.endswith("_rms") else value
-            row.update(rate_statistics(scan, early=early))
     audit["blocks"] = rows
     audit["adapter_nonfinite"] = nonfinite
     return audit

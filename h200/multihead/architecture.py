@@ -16,15 +16,14 @@ from alphabet.terminal_coherent_g_fast import _forward as terminal_forward
 from v3_even42 import _early_forward, build_v3_even42
 
 from observables import ContextEncoder, identity_depthwise, zero_projection
-from pure_relation import (
-    add_half_pole_parameters, early_pure_forward, late_pure_forward, transition_pure_forward,
-)
+from pure_relation import add_half_pole_parameters
+from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, transition_forward
 
 SCALED = "V3.2-Polar-ScaledUG"
-LATE = "V4.0-Late-Pure2x2"
-ALL = "V4.0-AllStage-Pure2x2"
-DECOUPLED = "V4.0-CarrierDecoupled-3x3"
-TRAIN_VARIANTS = (LATE, ALL, DECOUPLED)
+LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
+REL = "V4.5-Late-LorentzPSD2x2-Carrier-RelRead"
+ALL = "V5.0-Unified-AllStage-LorentzPSD2x2"
+TRAIN_VARIANTS = (LATE, REL, ALL)
 VARIANTS = ("base", SCALED, *TRAIN_VARIANTS)
 
 
@@ -132,12 +131,20 @@ class WriteGate(nn.Module):
         identity_depthwise(self.dwconv)
         zero_projection(self.projection)
 
-    def forward(self, source, drive):
+    def gain(self, source):
         source = F.rms_norm(source.float(), (self.width,), eps=1e-6)
         context = self.dwconv(source.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-        amplitude = 2 * self.projection(context).float().sigmoid()
+        return 2 * self.projection(context).float().sigmoid()
+
+    def forward(self, source, drive):
+        amplitude = self.gain(source)
         parts = drive.unflatten(-1, (2, self.heads, self.modes))
         return (parts * amplitude.unsqueeze(-2).unsqueeze(-1)).to(drive.dtype).flatten(-3)
+
+
+class EarlyLorentzWrite(WriteGate):
+    def forward(self, source):
+        return self.gain(source)
 
 
 def polar_action(drive, frame):
@@ -185,7 +192,7 @@ def scaled_mixing(raw, log_scale):
 
 
 @lru_cache
-def adapter_forward(kind, decoupled=False):
+def adapter_forward(kind):
     if kind == "transition":
         function = ComplexScanStage._forward_packed
         reader = "drive = self.pole_input_projection(source)"
@@ -194,11 +201,7 @@ def adapter_forward(kind, decoupled=False):
         function = _early_forward if kind == "early" else native_late_forward
         reader = "drive = block.reader(source)"
         write = "drive = block.write_adapter(source, drive)"
-    substitutions = ()
-    if decoupled:
-        lookup = "block_coefficients(block.pole_scan, (*drive.shape[:-1], 256))"
-        substitutions = ((lookup, lookup[:-1] + ", decouple_carrier=True)"),)
-    return adapted(function, reader, reader + "\n    " + write, *substitutions)
+    return adapted(function, reader, reader + "\n    " + write)
 
 
 def build_model(variant, classes=100):
@@ -209,14 +212,20 @@ def build_model(variant, classes=100):
         return model
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(501)
-        for _, block, transition, heads in early_blocks(model):
+        for tag, block, transition, heads in early_blocks(model):
             reader = block.pole_input_projection if transition else block.reader
             if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4 or reader.output_modes != heads * 4:
                 raise RuntimeError("Unexpected packed Early reader")
             block.write_adapter = WriteGate(reader.input_channels, heads, 4)
-            if variant == ALL:
-                add_half_pole_parameters(block if transition else block.pole_scan)
-                forward = transition_pure_forward if transition else early_pure_forward
+            if variant == ALL and tag != "stage3":
+                scan = block if transition else block.pole_scan
+                add_half_pole_parameters(scan)
+                for name, parameter in scan.named_parameters(recurse=False):
+                    if name.startswith("phase_"):
+                        parameter.requires_grad_(False)
+                with torch.random.fork_rng(devices=[]):
+                    block.write_adapter = EarlyLorentzWrite(reader.input_channels, heads * 2, 2)
+                forward = transition_forward if transition else early_forward
             else:
                 forward = adapter_forward("transition" if transition else "early")
             block._forward_packed = MethodType(forward, block)
@@ -226,8 +235,14 @@ def build_model(variant, classes=100):
             reader = block.reader
             if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4:
                 raise RuntimeError("Unexpected packed Late reader")
-            block.write_adapter = Polar(reader.input_channels)
-            forward = late_pure_forward if variant in (LATE, ALL) else adapter_forward("late", variant == DECOUPLED)
+            if variant == SCALED:
+                block.write_adapter = Polar(reader.input_channels)
+                forward = adapter_forward("late")
+            else:
+                block.write_adapter = LorentzWrite(reader.input_channels)
+                add_dephase(block.pole_scan)
+                block.relational_readout = variant == REL
+                forward = late_forward
             block._forward_packed = MethodType(forward, block)
     model.suite_variant = variant
     model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))
