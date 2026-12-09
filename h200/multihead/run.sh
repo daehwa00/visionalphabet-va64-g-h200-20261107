@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-run_id=v45-unified-lorentz-carrier-suite-20261209
+run_id=v46-v51-grand-unified-suite-20261210
 root="/app/output/$run_id"
 mkdir -p "$root/logs" "$root/cache/cuda"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
@@ -10,7 +10,7 @@ flock -n 9
 
 export H200_AUDIT_ROOT="$root" H200_RUN_ID="${H200_RUN_ID:-$run_id}"
 export H200_AUDIT_COMMIT="$(git rev-parse HEAD)"
-export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v45-unified-lorentz-carrier-suite-20261209/h200/multihead/STOP}"
+export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v46-v51-grand-unified-suite-20261210/h200/multihead/STOP}"
 export CUDA_CACHE_PATH="$root/cache/cuda"
 export TORCHINDUCTOR_CACHE_DIR="$root/cache/inductor" TRITON_CACHE_DIR="$root/cache/triton"
 export LNET_LAUNCH_CACHE="$root/cache/launch" ALPHABET_LAUNCH_CACHE="$root/cache/launch"
@@ -20,7 +20,7 @@ export LNET_FUSED_FACTORIZED_READER=1 LNET_GENERAL_SCANS=1
 export ALPHABET_COMPILER_FEATURES=single_threaded_backward,async_h2d_prefetch
 export TORCHINDUCTOR_COMPILE_THREADS=8 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export PYTHONPATH="$PWD:$PWD/..:$PWD/../pico_golden:$PWD/../saturation:$PWD/../pico:$PWD/../../scripts:$PWD/../../src"
+export PYTHONPATH="$PWD:$PWD/..:$PWD/../pico_golden:$PWD/../saturation:$PWD/../../scripts:$PWD/../../src"
 unset ALPHABET_SCAN_SPLIT_FP8 ALPHABET_SCAN_SMALL_SPATIAL_FP8 LNET_CUDAGRAPHS_ACTIVE LNET_COMPILE_MODE
 unset LNET_DATALOADER_WORKERS LNET_PERSISTENT_WORKERS H2_DEPTH H2_RATIO
 export PYTHONDONTWRITEBYTECODE=1

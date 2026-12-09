@@ -18,13 +18,21 @@ from v3_even42 import _early_forward, build_v3_even42
 from observables import ContextEncoder, identity_depthwise, zero_projection
 from pure_relation import add_half_pole_parameters
 from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, transition_forward
+from s4_runtime import bipolar_transport_readout
+from transport import Transport
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
 REL = "V4.5-Late-LorentzPSD2x2-Carrier-RelRead"
 ALL = "V5.0-Unified-AllStage-LorentzPSD2x2"
-TRAIN_VARIANTS = (LATE, REL, ALL)
-VARIANTS = ("base", SCALED, *TRAIN_VARIANTS)
+CLEAN_REL = REL + "-ZeroDephase"
+GIBBS = "V4.5-Late-Gibbs2x2-Carrier-RelRead"
+SL2 = "V5.1-Late-Lorentz2x2-Carrier-RelRead-S4SL2C"
+SU2 = "V4.6-Late-Gibbs2x2-Carrier-RelRead-S4SU2Transport"
+U2 = "V4.6-BiPolar-S4U2Transport-ScaledUG"
+TRAIN_VARIANTS = (SL2, SU2, U2)
+BENCH_VARIANTS = (SCALED, GIBBS, *TRAIN_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS)
 
 
 @lru_cache
@@ -184,6 +192,15 @@ class Polar(ContextEncoder):
         return self._write(drive, *self.frame(source))
 
 
+class ReadPolar(ContextEncoder):
+    def __init__(self, width):
+        super().__init__(width, 32, 128)
+
+    def forward(self, source, collapsed):
+        frame = coefficients(self.encode(source).unflatten(-1, (32, 4)))
+        return Polar.action(collapsed, frame)
+
+
 def scaled_mixing(raw, log_scale):
     with torch.autocast(raw.device.type, enabled=False):
         vr, vi = cayley_mixing(raw)
@@ -201,7 +218,17 @@ def adapter_forward(kind):
         function = _early_forward if kind == "early" else native_late_forward
         reader = "drive = block.reader(source)"
         write = "drive = block.write_adapter(source, drive)"
-    return adapted(function, reader, reader + "\n    " + write)
+    if kind not in ("bipolar", "bipolar_s4"):
+        return adapted(function, reader, reader + "\n    " + write)
+    memory = "memory = block.memory_projection(collapsed.to(drive.dtype))"
+    replacements = [(memory, "collapsed = block.read_adapter(source, collapsed)\n    " + memory)]
+    if kind == "bipolar_s4":
+        call = "reference_readout(drive, *axes, jump=jump, promote=promote)"
+        replacements.extend((
+            ("if not supported or collapse.backend == \"reference\":", "if True:"),
+            (call, "block._transport_readout(drive, *axes, promote=promote)"),
+        ))
+    return adapted(function, reader, reader + "\n    " + write, *replacements)
 
 
 def build_model(variant, classes=100):
@@ -231,17 +258,32 @@ def build_model(variant, classes=100):
             block._forward_packed = MethodType(forward, block)
 
         torch.manual_seed(501)
-        for _, block in late_blocks(model):
+        for tag, block in late_blocks(model):
             reader = block.reader
             if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4:
                 raise RuntimeError("Unexpected packed Late reader")
-            if variant == SCALED:
+            if variant in (SCALED, U2):
                 block.write_adapter = Polar(reader.input_channels)
                 forward = adapter_forward("late")
+                if variant == U2:
+                    with torch.random.fork_rng(devices=[]):
+                        block.read_adapter = ReadPolar(reader.input_channels)
+                    if tag.startswith("S4."):
+                        block.transport = Transport("u2")
+                        block._transport_readout = MethodType(bipolar_transport_readout, block)
+                    forward = adapter_forward("bipolar_s4" if hasattr(block, "transport") else "bipolar")
             else:
                 block.write_adapter = LorentzWrite(reader.input_channels)
-                add_dephase(block.pole_scan)
-                block.relational_readout = variant == REL
+                if variant in (LATE, REL, ALL):
+                    add_dephase(block.pole_scan)
+                if variant in (GIBBS, SU2):
+                    block.gibbs_write = True
+                    block.beta_raw = nn.Parameter(torch.full((32,), 0.54132485))
+                if tag.startswith("S4.") and variant in (SL2, SU2):
+                    block.transport = Transport("sl2" if variant == SL2 else "su2")
+                    if variant == SL2:
+                        block.pole_scan.transport_min_sigma = 0.010026
+                block.relational_readout = variant in (REL, CLEAN_REL, SL2, GIBBS, SU2)
                 forward = late_forward
             block._forward_packed = MethodType(forward, block)
     model.suite_variant = variant

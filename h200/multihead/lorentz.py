@@ -57,13 +57,15 @@ def generators(scan, *, early, carrier_free=False):
             omega = torch.zeros_like(sigma)
         else:
             sigma = damping.float().flatten()
+            if hasattr(scan, "transport_min_sigma"):
+                sigma = sigma.clamp_min(scan.transport_min_sigma)
             omega = phase.float().flatten()
             if carrier_free:
                 omega = torch.zeros_like(omega)
             t1, t2 = getattr(scan, f"theta_{suffix}").unbind(-1)
             delta = t1 - t2
             eta = getattr(scan, f"eta_raw_{suffix}")
-            dephase = getattr(scan, f"dephase_raw_{suffix}")
+            dephase = getattr(scan, f"dephase_raw_{suffix}", None)
         eta1, eta2, _, d1, d2 = _rates(sigma, eta, dephase, None)
         gamma = .5 * sigma * (d1 - d2).square()
         cross = sigma + eta1 + eta2 + gamma
@@ -140,10 +142,21 @@ def packed_early(fields):
 def late_forward(block, source):
     drive = block.reader(source)
     gain, axis = block.write_adapter(source)
-    centered, _, query = source_entries(drive, gain, axis)
     scan = block.pole_scan
-    fields, _ = states(centered, generators(scan, early=False), coarse=False, early=False, scan=scan)
+    if getattr(block, "gibbs_write", False):
+        from s4_runtime import gibbs_forward
+        return gibbs_forward(block, source, drive, gain, axis)
+    centered, (positive, _, _, direction), query = source_entries(drive, gain, axis)
+    axes = generators(scan, early=False)
+    fields, _ = states(centered, axes, coarse=False, early=False, scan=scan)
+    if hasattr(block, "transport"):
+        from s4_runtime import lorentz_fields
+        fields = lorentz_fields(block.transport, centered, fields, axes, positive, direction)
     lanes = late_lanes(fields, centered, query, block.relational_readout)
+    return collapse_lanes(block, source, drive, lanes)
+
+
+def collapse_lanes(block, source, drive, lanes):
     collapse = block.path_collapse
     if drive.is_cuda:
         fields = torch.stack(lanes, -3).movedim(-1, 0).flatten(-2).contiguous()

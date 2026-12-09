@@ -81,7 +81,7 @@ def directional_endpoints(field, coarse):
 
 def reference_states(inputs, axes, *, jump=False, coarse=False, pauli=True):
     horizontal = [sweep(inputs, axes[0], 2, x, jump=jump) for x in (False, True)]
-    vertical = [sweep(horizontal[x], axes[1], 1, y, jump=jump) for x, y in DIRECTIONS]
+    vertical = [sweep(horizontal[int(x)], axes[1], 1, y, jump=jump) for x, y in DIRECTIONS]
     if coarse:
         vertical = [tuple(t[:, int(not y)::2, int(not x)::2] for t in state)
                     for state, (x, y) in zip(vertical, DIRECTIONS, strict=True)]

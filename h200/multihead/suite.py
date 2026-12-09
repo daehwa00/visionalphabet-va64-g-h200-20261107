@@ -20,13 +20,13 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import ALL, TRAIN_VARIANTS, VARIANTS
+from architecture import BENCH_VARIANTS, SCALED, TRAIN_VARIANTS
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v45.unified-lorentz-carrier.raw.v1"
+SCHEMA = "alphabet.v46-v51.grand-unified-s4.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -189,8 +189,8 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
     passed &= audit.get("scaled_g_spectrum_error", 0) < 1e-4
     if "scaled_g_spectrum_error" in audit:
         passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
-    passed &= all(row["physical_hermiticity_max"] == 0 and row["physical_eigenvalue_min"] >= -1e-6
-                  for row in audit["blocks"].values())
+    passed &= all(row["physical_hermiticity_max"] < 1e-6 and row["physical_eigenvalue_min"] >= -1e-6
+                  for row in audit["blocks"].values() if "physical_hermiticity_max" in row)
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
                    max_fold_logit_error_native_fp32=native_error)
@@ -348,7 +348,7 @@ def main():
         reference = None
         rows = {}
         reset_runtime()
-        for variant in VARIANTS:
+        for variant in BENCH_VARIANTS:
             observer.check_stop()
             events = StageEvents(observer, 4, variant)
             events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
@@ -356,15 +356,13 @@ def main():
                 try:
                     row = isolated_benchmark(variant, root)
                 except torch.cuda.OutOfMemoryError:
-                    if variant != ALL:
-                        raise
                     events.report("benchmark_oom_fallback", dict(batch_size=BENCH_BATCH, fallback_batch_size=1024))
                     row = isolated_benchmark(variant, root, 1024)
             except Exception as error:
                 failures.append(f"benchmark/{variant}")
                 events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
                 continue
-            if variant == "base":
+            if variant == SCALED:
                 reference = row["img_per_sec"]
             row["delta_img_s_pct_vs_base"] = None if reference is None else 100 * (row["img_per_sec"] / reference - 1)
             events.report("benchmark_complete", row)

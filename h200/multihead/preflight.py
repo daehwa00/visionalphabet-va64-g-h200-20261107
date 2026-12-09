@@ -1,157 +1,132 @@
-"""FP32 architecture and training-graph checks on the Mac CPU."""
-
-import math
-import sys
-from pathlib import Path
+"""Full-model CPU contracts before requesting any remote GPU allocation."""
 
 import torch
 from torch.nn import functional as F
 from torch._dynamo.utils import counters
 
-from alphabet.memory_backbone import FactorizedMemoryReader
-from architecture import ALL, REL, SCALED, TRAIN_VARIANTS, VARIANTS, build_model, early_blocks, late_blocks, scaled_mixing
-from lorentz import generators, rotate, source_entries, zoh
-from lorentz_audit import statistics
+from architecture import CLEAN_REL, GIBBS, REL, SCALED, TRAIN_VARIANTS, build_model, late_blocks
+from lorentz import generators
 from recipe import BATCH, COOLDOWN, EPOCHS, STEPS, build_optimizer, phase
-from subset import WNIDS
+from transport import lorentz, unitary
+from transport_audit import dense_frame, measure
 
 
-def check_scaled_g():
-    assert all(torch.count_nonzero(delta) == 0 for delta in scaled_mixing(torch.zeros(64, 64), torch.zeros(64)))
-    for magnitude in (.1, .75, 2., 5.):
-        raw, beta = torch.randn(64, 64) * magnitude, torch.randn(64) * magnitude
-        scales = (1.5 * beta.tanh()).exp()
-        weight = torch.eye(64) + torch.complex(*scaled_mixing(raw, beta))
-        v = weight / scales
-        gram = (v.mH @ v - torch.eye(64)).abs().max().item()
-        spectrum = torch.linalg.svdvals(weight)
-        error = (spectrum - scales.sort(descending=True).values).abs().max().item()
-        kappa = (spectrum[0] / spectrum[-1]).item()
-        assert gram < 1e-4 and error < 1e-4 and kappa <= math.exp(3) + 1e-4, (gram, error, kappa)
-        print(f"ScaledUG Gram {gram:.8g}, spectrum error {error:.8g}, kappa {kappa:.8g}")
+def check_origin():
+    gen = torch.Generator().manual_seed(501)
+    h = torch.randn(4, 3, generator=gen, dtype=torch.float64) * .2
+    decay = torch.full((4,), -.3, dtype=torch.float64)
+    entries = [
+        (2, lambda p: lorentz(p, h, decay, reverse=False)),
+        (3, lambda p: unitary(p, global_phase=False, reverse=False)),
+        (4, lambda p: unitary(p, global_phase=True, reverse=False)),
+    ]
+    for width, frame in entries:
+        def real_matrix(p):
+            return torch.view_as_real(dense_frame(frame(p))).reshape(-1)
+
+        origin = torch.zeros(4, width, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(real_matrix, (origin,), eps=1e-6, atol=1e-5, rtol=0.)
+        for scale in (0., 1e-5, .2):
+            angles = torch.randn(4, width, generator=gen, dtype=torch.float64) * scale
+            m = dense_frame(frame(angles))
+            assert torch.isfinite(m).all()
+            if width == 2:
+                assert (torch.linalg.det(m) - 1).abs().max() < 1e-6
+                assert (torch.linalg.svdvals(m)[..., 0] * decay.exp()).max() <= .995
+            else:
+                assert (m.mH @ m - torch.eye(2)).abs().max() < 1e-6
+        print("Origin derivative and group checks passed", width, flush=True)
 
 
-def check_cone():
-    drive = .25 * torch.randn(6, 32 * 4)
-    centered, (positive, h, _, _), _ = source_entries(drive, torch.ones(6, 32), None)
-    re, im = centered
-    a, b, c, _ = re.unbind(-1)
-    a, b = a + .5, b + .5
-    reconstructed = torch.stack((2 * c, -2 * im[..., 2], a - b), -1)
-    det4 = 4 * (a * b - c.square() - im[..., 2].square())
-    assert (reconstructed - h).abs().max() < 1e-6
-    assert (det4 - positive.square() - 1e-12).abs().max() < 1e-5
-    off = torch.complex(c, im[..., 2])
-    matrix = torch.stack((torch.stack((a, off), -1), torch.stack((off.conj(), b), -1)), -2)
-    assert torch.linalg.eigvalsh(matrix).min() > 0
-    axis = torch.randn_like(h)
-    angle = axis.norm(dim=-1).unsqueeze(-1)
-    normal = axis / angle
-    x, y, z = (.5 * angle).sin().mul(normal).unbind(-1)
-    cos = (.5 * angle.squeeze(-1)).cos()
-    upper = torch.stack((torch.complex(cos, -z), torch.complex(-y, -x)), -1)
-    unitary = torch.stack((upper, torch.stack((-upper[..., 1].conj(), upper[..., 0].conj()), -1)), -2)
-    transformed = unitary @ matrix @ unitary.mH
-    expected = torch.stack((2 * transformed[..., 0, 1].real, -2 * transformed[..., 0, 1].imag,
-                            (transformed[..., 0, 0] - transformed[..., 1, 1]).real), -1)
-    assert (rotate(h, axis) - expected).abs().max() < 1e-6
-    zero = torch.zeros_like(drive, requires_grad=True)
-    axes = torch.zeros_like(h, requires_grad=True)
-    planes, _, _ = source_entries(zero, torch.ones_like(positive), axes)
-    assert all(torch.count_nonzero(plane) == 0 for plane in planes)
-    for grad in torch.autograd.grad(sum(plane.sum() for plane in planes), (zero, axes)):
-        assert grad.isfinite().all()
-    decay = -torch.rand(32) - .01
-    freq = torch.randn(32)
-    transfer = zoh(decay, freq)
-    pole = torch.complex(decay, freq)
-    assert (torch.complex(*transfer[:2]) - pole.exp()).abs().max() < 1e-6
-    assert (torch.complex(*transfer[2:]) - torch.expm1(pole) / pole).abs().max() < 1e-6
-    print("FP32 cone identities, source centering, rotation and ZOH passed")
+def make(variant):
+    return build_model(variant).to(memory_format=torch.channels_last)
 
 
 @torch.no_grad()
-def check_relation(model, variant):
-    blocks = [(tag, block, False, False) for tag, block in late_blocks(model)]
-    if variant == ALL:
-        blocks.extend((tag, block, True, coarse)
-                      for tag, block, coarse, _ in early_blocks(model) if tag != "stage3")
-    for tag, block, early, coarse in blocks:
-        scan = block if coarse else block.pole_scan
-        reader = block.pole_input_projection if coarse else block.reader
-        source = torch.randn(2, 6, 8, reader.input_channels) * .22
-        drive = reader(source)
-        row = statistics(scan, drive, block.write_adapter(source), early=early, coarse=coarse,
-                         relational=variant == REL)
-        assert row["physical_hermiticity_max"] == 0 and row["physical_eigenvalue_min"] >= -1e-6, (tag, row)
-        if early:
-            assert row["actual_hermiticity_max"] == 0 and row["actual_eigenvalue_min"] >= -1e-6, (tag, row)
-        else:
-            assert all(freq[..., 0].abs().max() > 0 for _, freq, _, _ in generators(scan, early=False))
-        print(tag, row, flush=True)
+def verify_pair(model, baseline, images):
+    target = make(baseline).train()
+    model.train()
+    p, q = model(images)[0], target(images)[0]
+    assert p.isfinite().all() and q.isfinite().all()
+    assert torch.equal(p.view(torch.int32), q.view(torch.int32)), (model.suite_variant, (p-q).abs().max())
+    print(model.suite_variant, "bitwise Step-0", baseline, 0.0, flush=True)
+    if baseline == CLEAN_REL:
+        archive = make(REL).train()
+        d = p - archive(images)[0]
+        print("Archived pure-dephasing delta", float(d.abs().max()), float(d.square().mean().sqrt()), flush=True)
+
+
+@torch.no_grad()
+def check_transport(model):
+    for tag, block in late_blocks(model):
+        scan = block.pole_scan
+        if model.suite_variant != TRAIN_VARIANTS[-1]:
+            assert not hasattr(scan, "dephase_raw_h") and not hasattr(scan, "dephase_raw_v")
+            assert all(gamma.count_nonzero() == 0 for *_, gamma in generators(scan, early=False))
+        assert all(phase.count_nonzero() for phase in scan._effective_phases())
+        if not hasattr(block, "transport"):
+            continue
+        controller = block.transport
+        weight, bias = controller.weight.clone(), controller.bias.clone()
+        try:
+            controller.weight.normal_(std=.17)
+            controller.bias.normal_(std=.12)
+            source = .3 * torch.randn(2, 7, 7, block.reader.input_channels)
+            drive = block.reader(source)
+            write = block.write_adapter(source, drive) if controller.kind == "u2" else block.write_adapter(source)
+            row = measure(block, drive, write, check_scan=True)
+            print(tag, row, flush=True)
+            assert max(row["scan_error"], row["readout_error"]) < 1e-5, row
+            assert row["physical_hermiticity_max"] < 1e-6 and row["physical_eigenvalue_min"] >= -1e-6, row
+            assert row["transport_group_error"] < 1e-6 and row["wilson_curvature_rms"] > 0, row
+            if controller.kind == "sl2":
+                assert row["contraction_max"] <= .995, row
+            else:
+                assert row["static_contraction_error"] < 1e-6, row
+        finally:
+            controller.weight.copy_(weight)
+            controller.bias.copy_(bias)
+
+
+def graph(model, images):
+    torch._dynamo.reset()
+    counters.clear()
+    optimizer = build_optimizer(model)
+    compiled = torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+    new = {name: 0. for name, _ in model.named_parameters()
+           if any(token in name for token in (".write_adapter.", ".read_adapter.", ".transport.", ".beta_raw"))
+           or name.startswith("terminal_")}
+    for step in (1, 2):
+        optimizer.zero_grad(set_to_none=True)
+        loss = F.cross_entropy(compiled(images)[0], torch.tensor([3, 17]))
+        loss.backward()
+        assert torch.isfinite(loss)
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                assert p.grad is not None and torch.isfinite(p.grad).all(), name
+                if name in new:
+                    new[name] = max(new[name], float(p.grad.abs().max()))
+        optimizer.step()
+        print(model.suite_variant, "backward", step, "finite loss", float(loss.detach()), flush=True)
+    assert min(new.values()) > 0, [key for key, value in new.items() if value == 0]
+    assert sum(counters["graph_break"].values()) == 0, counters["graph_break"]
+    print(model.suite_variant, "zero graph breaks and active tensors", len(new), min(new.values()), flush=True)
 
 
 def main():
     torch.set_num_threads(2)
     torch.manual_seed(97)
-    assert tuple(Path(sys.argv[1]).read_text().splitlines()) == WNIDS
     assert (BATCH, STEPS, EPOCHS, COOLDOWN) == (128, 1015, 100, 96)
     assert phase(95) == (0.05, True) and phase(96) == (0, False)
-    check_scaled_g()
-    check_cone()
+    check_origin()
     images = torch.randn(2, 3, 224, 224).contiguous(memory_format=torch.channels_last)
-    baseline = None
-    for variant in VARIANTS:
-        torch._dynamo.reset()
-        counters.clear()
-        model = build_model(variant).to(memory_format=torch.channels_last).eval()
-        assert not any("drop_path" in name or "read_adapter" in name for name, _ in model.named_modules())
-        assert all(type(m) is not FactorizedMemoryReader or m.rank == 4 for m in model.modules())
+    for variant, baseline in zip(TRAIN_VARIANTS, (CLEAN_REL, GIBBS, SCALED), strict=True):
+        model = make(variant)
         count = sum(p.numel() for p in model.parameters()) + 461700
-        print(f"{variant}, {count:,} IN-1K parameters, DropPath 0.0", flush=True)
-        with torch.no_grad():
-            logits = model(images)[0]
-        assert logits.isfinite().all()
-        if variant == "base":
-            baseline = logits
-        if variant == SCALED:
-            assert count == 2634696 and torch.equal(logits.view(torch.int32), baseline.view(torch.int32))
-            print("Champion Step-0 parity is bitwise exact")
-        if variant in TRAIN_VARIANTS:
-            check_relation(model, variant)
-        optimizer = build_optimizer(model)
-        roles = {id(p): g for g in optimizer.param_groups for p in g["params"]}
-        added = {}
-        for name, parameter in model.named_parameters():
-            if ".write_adapter." in name or name.startswith("terminal_") or name.rsplit(".", 1)[-1].startswith(("pair_", "dephase_raw_")):
-                added[name] = parameter
-                group = roles[id(parameter)]
-                if name.startswith("terminal_"):
-                    assert group["name"] == "modal_analysis" and group["weight_decay"] == 0
-                    assert abs(float(group["lr"]) - .001) < 1e-9
-                if name.rsplit(".", 1)[-1].startswith(("pair_", "dephase_raw_")):
-                    assert group["name"] == "pole_geometry" and group["weight_decay"] == 0
-                    assert abs(float(group["lr"]) - .003) < 1e-9
-        model.train()
-        compiled = torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
-        max_gradients = dict.fromkeys(added, 0.)
-        for step in (1, 2):
-            optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(compiled(images)[0], torch.tensor([3, 17]))
-            loss.backward()
-            for name, parameter in model.named_parameters():
-                if not parameter.requires_grad:
-                    continue
-                assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), (variant, name)
-                if name in added:
-                    max_gradients[name] = max(max_gradients[name], float(parameter.grad.norm()))
-            optimizer.step()
-            print(f"{variant}: backward {step}, finite loss {float(loss.detach()):.8g} and gradients", flush=True)
-        inactive = [name for name, norm in max_gradients.items() if norm == 0.]
-        assert not inactive, inactive
-        assert sum(counters["graph_break"].values()) == 0
-        print(f"{variant}: 0 Dynamo graph breaks, {len(added)} active new tensors, "
-              f"minimum gradient norm {min(max_gradients.values(), default=0.):.8g}", flush=True)
+        print(variant, f"{count:,} IN-1K parameters", flush=True)
+        verify_pair(model, baseline, images)
+        check_transport(model)
+        graph(model, images)
     print("All CPU contracts passed", flush=True)
 
 

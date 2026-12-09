@@ -14,10 +14,11 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import ALL, REL, early_blocks, late_blocks, scaled_mixing
+from architecture import ALL, REL, SL2, U2, early_blocks, late_blocks, scaled_mixing
 from lorentz_audit import statistics
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
+from transport_audit import gibbs_static, measure
 
 collect_validation = golden.collect_validation
 scores = golden.scores
@@ -104,8 +105,15 @@ def spectral_audit(model, dataset_root, check_stop):
             reader = block.pole_input_projection if coarse else block.reader
             drive = reader(inputs[0])
             batch = drive.shape[0]
-            measured = statistics(scan, drive, write, early=early, coarse=coarse,
-                                  relational=model.suite_variant == REL)
+            if hasattr(block, "transport"):
+                measured = measure(block, drive, write)
+            elif getattr(block, "gibbs_write", False):
+                measured = gibbs_static(block, drive, write)
+            elif model.suite_variant == U2:
+                measured = {"write_output_rms": float(write.square().mean().sqrt())}
+            else:
+                measured = statistics(scan, drive, write, early=early, coarse=coarse,
+                                      relational=model.suite_variant in (REL, SL2))
             row = rows.setdefault(tag, {})
             weights = aggregates.setdefault(tag, {})
             for name, value in measured.items():
