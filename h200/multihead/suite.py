@@ -20,13 +20,13 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import DROP_PATH, HEADS64, TRAIN_VARIANTS, VARIANTS, DropPath, set_drop_path
+from architecture import TRAIN_VARIANTS, VARIANTS
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v32.phasor-champion.raw.v1"
+SCHEMA = "alphabet.v32.gauge-writeonly.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -96,7 +96,6 @@ def train(model, optimizer, training, validation, start, device, events, root, c
                 graph.graph.reset()
                 graph = None
                 optimizer.zero_grad(set_to_none=True)
-            set_drop_path(model, augment)
             loader.random_erasing_prob = 0.25 if augment else 0.0
             epoch_seed = r.SEED + epoch * 10_000
             crop_seed.value, augmented.value = epoch_seed, augment
@@ -108,7 +107,7 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             totals = torch.zeros(2, device=device)
             if epoch in (start + 1, r.COOLDOWN):
                 events.report("phase", dict(**context(epoch, total_step), label_smoothing=ls,
-                                            drop_path_rate=DROP_PATH[events.variant] if augment else 0,
+                                            drop_path_rate=0.0,
                                             randaugment=augment, mixup=augment, cutmix=augment,
                                             random_erasing_prob=loader.random_erasing_prob))
             elapsed_overhead = 0.0
@@ -186,8 +185,10 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
     audit = evaluation.spectral_audit(model, dataset_root, events.check_stop)
     native_error = (native_frozen - native_folded).abs().max().item()
     passed = max(error, native_error) < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
-    passed &= audit["adapter_nonfinite"] == 0 and audit["terminal_g_gram_error"] < 1e-5
-    passed &= audit["w_ch_mixers"] == (512 if events.variant == HEADS64 else 288)
+    passed &= audit["adapter_nonfinite"] == 0 and audit["w_ch_mixers"] == 288
+    passed &= audit.get("scaled_g_spectrum_error", 0) < 1e-4
+    if "scaled_g_spectrum_error" in audit:
+        passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
     passed &= all(value == 0 if key.endswith("_out") else value < 1e-5
                   for row in audit["blocks"].values() for key, value in row.items()
                   if key.endswith(("_out", "_gram")))
@@ -222,7 +223,7 @@ def train_variant(variant, root, dataset_root, device, events, commit):
         events.report("stage_started", dict(**context(start, start * r.STEPS), commit=commit, batch_size=r.BATCH,
                       steps_per_epoch=r.STEPS, train_workers=training[0].num_workers,
                       train_loader_chunk=training[0].batch_size, train_images=r.TRAIN_IMAGES, val_images=r.VAL_IMAGES,
-                      parameters=sum(p.numel() for p in model.parameters()), drop_path_rate=DROP_PATH[variant]))
+                      parameters=sum(p.numel() for p in model.parameters()), drop_path_rate=0.0))
         train(model, optimizer, training, validation, start, device, events, root, commit)
         del optimizer
         torch._dynamo.reset()
@@ -263,37 +264,43 @@ def benchmark(variant, device):
         optimizer.zero_grad(set_to_none=True)
 
 
-def check_cuda_drop_path(device):
-    layer = DropPath(0.5).to(device)
-    source = torch.zeros(512, 1, 1, 1, device=device)
-    residual = torch.ones_like(source)
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        layer(source, residual)
-    torch.cuda.current_stream().wait_stream(side)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        replay_output = layer(source, residual)
-    graph.replay()
-    first = replay_output.clone()
-    graph.replay()
-    if torch.equal(first, replay_output) or not (first.eq(0).any() and first.eq(2).any()):
-        raise RuntimeError("DropPath CUDA graph did not refresh its Bernoulli mask")
-    for training, enabled in ((False, True), (True, False)):
-        layer.train(training)
-        layer.enabled = enabled
-        if not torch.equal(layer(source, residual), residual):
-            raise RuntimeError("Inactive DropPath changed its input")
-    graph.reset()
-
-
 def reset_runtime():
     torch._dynamo.reset()
     counters.clear()
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
+
+
+def configure_runtime():
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision("highest")
+    functorch_config.backward_pass_autocast = "off"
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def benchmark_child(variant, result_path):
+    device = configure_runtime()
+    torch.cuda.reset_peak_memory_stats()
+    row = benchmark(variant, device)
+    Path(result_path).write_bytes(encode(row) + b"\n")
+
+
+def isolated_benchmark(variant, root):
+    result_path = root / "benchmark-active.json"
+    result_path.unlink(missing_ok=True)
+    # Keep each B=2048 graph pool inside one process, including failed captures.
+    run = subprocess.run([sys.executable, "-u", __file__, "--benchmark", variant, str(result_path)],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if run.stdout:
+        print(run.stdout, end="", flush=True)
+    if run.returncode:
+        if "OutOfMemoryError" in run.stdout:
+            raise torch.cuda.OutOfMemoryError(run.stdout.splitlines()[-1])
+        raise RuntimeError(f"Benchmark process exited {run.returncode}: {run.stdout[-1100:]}")
+    row = json.loads(result_path.read_bytes())
+    result_path.unlink()
+    return row
 
 
 def main():
@@ -310,10 +317,7 @@ def main():
     failures = []
     try:
         observer.check_stop()
-        torch.set_num_threads(1)
-        torch.set_float32_matmul_precision("highest")
-        functorch_config.backward_pass_autocast = "off"
-        device = torch.device("cuda", torch.cuda.current_device())
+        device = configure_runtime()
         hardware = torch.cuda.get_device_properties(device)
         observer.report("started", dict(schema=SCHEMA, commit=commit, torch_version=torch.__version__,
                         cuda_version=torch.version.cuda, device_memory_gib=hardware.total_memory / GIB,
@@ -325,14 +329,12 @@ def main():
         try:
             run = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("warm_cache.py")), str(dataset_root / "train")],
-                capture_output=True, text=True, timeout=58, check=True,
+                capture_output=True, text=True, timeout=36, check=True,
             )
             warmed = json.loads(run.stdout)
         except (subprocess.SubprocessError, ValueError):
             warmed = dict(files=None, status="incomplete")
         observer.report("dataset_cache_warmup", dict(seconds=time.monotonic() - warmup_start, **warmed))
-        check_cuda_drop_path(device)
-        observer.report("drop_path_verified", dict(schema=SCHEMA, cuda_graph_replay=True))
         for stage, variant in enumerate(TRAIN_VARIANTS, 1):
             reset_runtime()
             events = StageEvents(observer, stage, variant)
@@ -346,13 +348,13 @@ def main():
                 events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
         reference = None
         rows = {}
+        reset_runtime()
         for variant in VARIANTS:
             observer.check_stop()
-            reset_runtime()
             events = StageEvents(observer, 4, variant)
-            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000))
+            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
             try:
-                row = benchmark(variant, device)
+                row = isolated_benchmark(variant, root)
             except Exception as error:
                 failures.append(f"benchmark/{variant}")
                 events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
@@ -375,4 +377,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--benchmark":
+        benchmark_child(sys.argv[2], sys.argv[3])
+    else:
+        main()

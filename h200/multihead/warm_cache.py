@@ -7,7 +7,7 @@ import time
 
 
 def main(root):
-    deadline = time.monotonic() + 52
+    deadline = time.monotonic() + 30
 
     def read_class(directory):
         buffer = bytearray(256 * 1024)

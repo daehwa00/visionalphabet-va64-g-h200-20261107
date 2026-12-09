@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v32-phasor-champion-suite-20261209"
+RUN_ID = "v32-gauge-writeonly-suite-20261209"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -37,7 +37,7 @@ def build_optimizer(model):
     if "terminal_cayley_raw" in named:
         for name in ("delta_re", "delta_im"):
             manifest["standard"].remove(name)
-        manifest["modal_analysis"].append("terminal_cayley_raw")
+        manifest["modal_analysis"].extend(("terminal_cayley_raw", "terminal_log_scale_raw"))
     # Extend the original topology using the canonical 14x14 block group roles.
     reference = "backbone.extra_same_resolution_blocks.14.2."
     for names in manifest.values():
@@ -51,19 +51,13 @@ def build_optimizer(model):
     if len(cayley) != 9:
         raise RuntimeError("Canonical Nano must have nine Cayley-coordinate tensors")
     manifest["standard"] = [name for name in manifest["standard"] if name not in cayley] + cayley
-    for names in manifest.values():
-        for name in tuple(names):
-            for component in ("reader", "pole_scan", "path_collapse", "memory_projection"):
-                duplicate = name.replace(f".{component}.", f".second_bank.{component}.", 1)
-                if duplicate != name and duplicate in named:
-                    names.append(duplicate)
     grouped = set().union(*manifest.values())
     for name, parameter in named.items():
         if name in grouped:
             continue
-        if not any(f".{branch}." in name for branch in ("write_adapter", "read_adapter", "polar_write", "polar_read", "dir_gate", "soft_chc")):
+        if not any(f".{branch}." in name for branch in ("write_adapter", "interference")):
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
-        manifest["standard" if parameter.ndim >= 2 else "bias_norm"].append(name)
+        manifest["standard" if parameter.ndim >= 2 and not name.endswith(".bias") else "bias_norm"].append(name)
     if set().union(*manifest.values()) != set(named) or sum(map(len, manifest.values())) != len(named):
         raise RuntimeError("Optimizer group coverage does not match the Nano model")
     device = next(model.parameters()).device

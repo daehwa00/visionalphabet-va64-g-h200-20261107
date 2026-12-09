@@ -13,22 +13,21 @@ from torch.nn import functional as F
 
 from alphabet.complex_scan_stage import ComplexScanStage
 from alphabet.memory_backbone import FactorizedMemoryReader, MemoryBackbone
-from alphabet.softball_lindblad_unified import block_coefficients, install_unified_lindblad_, reference_readout
-from alphabet.softball_lindblad_unified_flash import flash_grouped_readout
+from alphabet.softball_lindblad_unified import _forward_packed as native_late_forward, install_unified_lindblad_
 from alphabet.terminal_coherent_g_fast import _forward as terminal_forward
 from v3_even42 import _early_forward, build_v3_even42
 
-from observables import ContextEncoder, SoftCHC
+from alphabet.complex_layers import ComplexLinear, semi_orthogonal_complex_linear_
+from interference import InterferenceLift
+from observables import ContextEncoder
 
-CHAMPION = "V3.2-PhasorBiPolar"
-UNITARY = f"{CHAMPION}-UnitaryG"
-HEADS64 = f"{CHAMPION}-S3H64"
-SOFT_CHC = f"{CHAMPION}-SoftCHC"
-FULL_STACK = f"{CHAMPION}-FullStack"
-TRAIN_VARIANTS = (UNITARY, HEADS64, FULL_STACK)
-VARIANTS = ("base", CHAMPION, UNITARY, SOFT_CHC, HEADS64, FULL_STACK)
-DROP_PATH = {UNITARY: 0.05, HEADS64: 0.10, FULL_STACK: 0.05}
-
+FREE = "V3.2-PhasorPolar-FreeG"
+GAUGE = "V3.2-GaugePolar-FreeG"
+SCALED = "V3.2-PhasorPolar-ScaledUG"
+CCSP = "V3.2-CCSP-K8"
+LIFT = "V3.2-PhasorPolar-InterfLift"
+TRAIN_VARIANTS = (GAUGE, SCALED, LIFT)
+VARIANTS = ("base", FREE, GAUGE, SCALED, CCSP, LIFT)
 
 @lru_cache
 def adapted(function, original, replacement, *additional):
@@ -57,65 +56,6 @@ def depth_builder(seed):
     )
     return build
 
-
-def phasor_action(parameters, drive):
-    amplitude, phase = parameters.unbind(-1)
-    gain = 2 * amplitude.sigmoid()
-    c, s = phase.cos(), phase.sin()
-    real, imag = drive.float().chunk(2, -1)
-    return torch.cat((gain * (c * real - s * imag), gain * (s * real + c * imag)), -1).to(drive.dtype)
-
-
-class Phasor(ContextEncoder):
-    def __init__(self, width, modes):
-        super().__init__(width, 32, 2 * modes)
-
-    def forward(self, source, drive):
-        return phasor_action(self.encode(source).unflatten(-1, (-1, 2)), drive)
-
-
-class Polar(ContextEncoder):
-    def __init__(self, width):
-        super().__init__(width, 32, 160)
-
-    def forward(self, source, drive):
-        parameters = self.encode(source).unflatten(-1, (32, 5))
-        amplitude = 2 * parameters[..., 0].sigmoid()
-        pairs = drive.shape[-1] // 128
-        rotated = rotate(parameters[..., 1:], drive.float()).unflatten(-1, (2, 32, pairs, 2))
-        return (rotated * amplitude[..., None, :, None, None]).flatten(-4).to(drive.dtype)
-
-
-class DirGate(ContextEncoder):
-    def __init__(self, width):
-        super().__init__(width, 32, 4 * 32)
-
-    def forward(self, source, fields, *, grouped):
-        gate = (2 * self.encode(source).sigmoid()).unflatten(-1, (4, 32)).to(fields.dtype)
-        if grouped:
-            return (fields.unflatten(-1, (2, 32)) * gate.unsqueeze(0).unsqueeze(-2)).flatten(-2)
-        return (fields.unflatten(-1, (2, 32, 4)) * gate[..., None, :, None]).flatten(-3)
-
-
-class DropPath(nn.Module):
-    def __init__(self, rate):
-        super().__init__()
-        self.rate = rate
-        self.enabled = True
-
-    def forward(self, source, output):
-        if not self.training or not self.enabled or self.rate == 0:
-            return output
-        keep = 1 - self.rate
-        shape = (output.shape[0],) + (1,) * (output.ndim - 1)
-        mask = torch.empty(shape, device=output.device, dtype=output.dtype).bernoulli_(keep)
-        return source + (output - source) * (mask / keep)
-
-
-def set_drop_path(model, enabled):
-    for module in model.modules():
-        if isinstance(module, DropPath):
-            module.enabled = enabled
 
 
 def cayley_mixing(raw):
@@ -148,22 +88,6 @@ def coefficients(angles):
             with_global_phase(-mix_r, mix_i), with_global_phase(diag_r, -diag_i))
 
 
-def rotate(angles, drive):
-    (a_r, a_i), (b_r, b_i), (c_r, c_i), (d_r, d_i) = coefficients(angles)
-    real, imag = drive.unflatten(-1, (2, 32, -1, 2)).unbind(-4)
-    a_r, a_i, b_r, b_i, c_r, c_i, d_r, d_i = (
-        value.unsqueeze(-1) for value in (a_r, a_i, b_r, b_i, c_r, c_i, d_r, d_i)
-    )
-    u_r, v_r = real.unbind(-1)
-    u_i, v_i = imag.unbind(-1)
-    first_r = (a_r * u_r - a_i * u_i) + (b_r * v_r - b_i * v_i)
-    first_i = (a_r * u_i + a_i * u_r) + (b_r * v_i + b_i * v_r)
-    second_r = (c_r * u_r - c_i * u_i) + (d_r * v_r - d_i * v_i)
-    second_i = (c_r * u_i + c_i * u_r) + (d_r * v_i + d_i * v_r)
-    rotated_real = torch.stack((first_r, second_r), -1)
-    rotated_imag = torch.stack((first_i, second_i), -1)
-    return torch.stack((rotated_real, rotated_imag), -4).flatten(-4)
-
 
 def late_blocks(model):
     backbone = model.backbone
@@ -174,55 +98,6 @@ def late_blocks(model):
         for index, block in enumerate(blocks, 1):
             yield f"S{stage}.{index}", block
 
-
-def bank_memory(bank, source):
-    drive = bank.polar_write(source, bank.reader(source))
-    axes = block_coefficients(bank.pole_scan, (*drive.shape[:-1], 256))
-    jump = hasattr(bank.pole_scan, "jump_raw_h")
-    promote = torch.is_autocast_enabled("cuda")
-    grouped = drive.is_cuda and all(0 < side <= 16 for side in drive.shape[1:3])
-    if grouped:
-        fields = flash_grouped_readout(drive, *axes, jump, promote)
-    else:
-        fields = reference_readout(drive, *axes, jump=jump, promote=promote)
-    if bank.dir_gate is not None:
-        fields = bank.dir_gate(source, fields, grouped=grouped)
-    if grouped:
-        collapsed = bank.path_collapse.collapse_grouped(fields)
-    else:
-        collapsed = torch.cat(bank.path_collapse(fields), -1)
-    memory = bank.polar_read(source, collapsed)
-    if bank.soft_chc is not None:
-        memory = bank.soft_chc(source, fields, memory, grouped=grouped)
-    return bank.memory_projection(memory.to(drive.dtype))
-
-
-class BankFusion(nn.Module):
-    def forward(self, first, second):
-        return (first + second) * (1 / math.sqrt(2))
-
-
-class SecondPolarBank(nn.Module):
-    def __init__(self, block):
-        super().__init__()
-        self.reader = block.reader
-        self.pole_scan = block.pole_scan
-        self.path_collapse = block.path_collapse
-        self.memory_projection = block.memory_projection
-        self.polar_write = Polar(block.reader.input_channels)
-        self.polar_read = Polar(block.reader.input_channels)
-        self.dir_gate = self.soft_chc = None
-
-    def forward(self, source):
-        return bank_memory(self, source)
-
-
-def late_forward(block, source):
-    memory = bank_memory(block, source)
-    if block.second_bank is not None:
-        memory = block.bank_fusion(memory, block.second_bank(source))
-    output = block.post_fusion.forward_residual_packed(source, memory)
-    return block.drop_path(source, output)
 
 
 def early_blocks(model):
@@ -235,35 +110,6 @@ def early_blocks(model):
         ("stage3", backbone.stage3, True, 16),
     )
 
-
-def add_early_phasors(block, transition, modes, rate):
-    reader = block.pole_input_projection if transition else block.reader
-    if not isinstance(reader, FactorizedMemoryReader) or reader.output_modes != modes:
-        raise RuntimeError("Phasor cannot be attached to this reader")
-    block.write_adapter = Phasor(reader.input_channels, modes)
-    if transition:
-        function = ComplexScanStage._forward_packed
-        line = "drive = self.pole_input_projection(source)"
-        forward = adapted(function, line, line + "\n    drive = self.write_adapter(source, drive)")
-    else:
-        block.read_adapter = Phasor(reader.input_channels, modes)
-        block.drop_path = DropPath(rate)
-        # Install both read and residual hooks on the source before compiling.
-        forward = early_residual_forward()
-    block._forward_packed = MethodType(forward, block)
-
-
-@lru_cache
-def early_residual_forward():
-    return adapted(
-        _early_forward,
-        "drive = block.reader(source)", "drive = block.write_adapter(source, block.reader(source))",
-        ("if block.memory_projection is not None:",
-         "memory = block.read_adapter(source, memory)\n    if block.memory_projection is not None:"),
-        ("return block.post_fusion.forward_residual_packed(source, memory)",
-         "output = block.post_fusion.forward_residual_packed(source, memory)\n"
-         "    return block.drop_path(source, output)"),
-    )
 
 
 def build_nano(classes, seed):
@@ -278,51 +124,196 @@ def build_nano(classes, seed):
         MemoryBackbone.__init__ = original
 
 
+def phasor_action(drive, frame):
+    c, s = frame
+    re, im = drive.float().chunk(2, -1)
+    return torch.cat((c * re - s * im, c * im + s * re), -1)
+
+
+def polar_action(drive, frame):
+    (ar, ai), (br, bi), (cr, ci), (dr, di) = frame
+    re, im = drive.float().unflatten(-1, (2, 32, -1, 2)).unbind(-4)
+    ar, ai, br, bi, cr, ci, dr, di = (
+        value.unsqueeze(-1) for value in (ar, ai, br, bi, cr, ci, dr, di)
+    )
+    ur, vr = re.unbind(-1)
+    ui, vi = im.unbind(-1)
+    real = torch.stack(((ar * ur - ai * ui) + (br * vr - bi * vi),
+                        (cr * ur - ci * ui) + (dr * vr - di * vi)), -1)
+    imag = torch.stack(((ar * ui + ai * ur) + (br * vi + bi * vr),
+                        (cr * ui + ci * ur) + (dr * vi + di * vr)), -1)
+    return torch.stack((real, imag), -4).flatten(-4)
+
+
+def adjoint(frame):
+    a, b, c, d = frame
+    return tuple((re, -im) for re, im in (a, c, b, d))
+
+
+class Phasor(ContextEncoder):
+    def __init__(self, width, modes):
+        super().__init__(width, 32, 2 * modes)
+
+    def frame(self, source):
+        amplitude, phase = self.encode(source).unflatten(-1, (-1, 2)).unbind(-1)
+        return 2 * amplitude.sigmoid(), (phase.cos(), phase.sin())
+
+    @staticmethod
+    def action(drive, frame, *, inverse=False):
+        c, s = frame
+        return phasor_action(drive, (c, -s if inverse else s)).to(drive.dtype)
+
+    def gauged(self, source, drive):
+        gain, frame = self.frame(source)
+        return self._write(drive, gain, (frame[0], -frame[1])), frame
+
+    @staticmethod
+    def _write(drive, gain, frame):
+        return (phasor_action(drive, frame) * torch.cat((gain, gain), -1)).to(drive.dtype)
+
+    def forward(self, source, drive):
+        return self._write(drive, *self.frame(source))
+
+
+class Polar(ContextEncoder):
+    def __init__(self, width):
+        super().__init__(width, 32, 160)
+
+    def frame(self, source):
+        params = self.encode(source).unflatten(-1, (32, 5))
+        return 2 * params[..., 0].sigmoid(), coefficients(params[..., 1:])
+
+    @staticmethod
+    def action(drive, frame):
+        return polar_action(drive, frame).to(drive.dtype)
+
+    def gauged(self, source, drive):
+        gain, frame = self.frame(source)
+        return self._write(drive, gain, adjoint(frame)), frame
+
+    @staticmethod
+    def _write(drive, gain, frame):
+        pair_count = drive.shape[-1] // 128
+        rotated = polar_action(drive, frame).unflatten(-1, (2, 32, pair_count, 2))
+        return (rotated * gain[..., None, :, None, None]).flatten(-4).to(drive.dtype)
+
+    def forward(self, source, drive):
+        return self._write(drive, *self.frame(source))
+
+
+def cayley_2x2(angles):
+    center, diagonal, cross_re, cross_im = angles.unbind(-1)
+    a, d = center + diagonal, center - diagonal
+    denominator_re = 1 - a * d + cross_re.square() + cross_im.square()
+    denominator_im = -(a + d)
+    norm = denominator_re.square() + denominator_im.square()
+    inv_re, inv_im = (2 * denominator_re) / norm, (-2 * denominator_im) / norm
+
+    def multiply(re, im):
+        return re * inv_re - im * inv_im, re * inv_im + im * inv_re
+
+    ar, ai = multiply(1, -d)
+    dr, di = multiply(1, -a)
+    return (ar - 1, ai), multiply(-cross_im, cross_re), multiply(cross_im, cross_re), (dr - 1, di)
+
+
+class CoherentSelfPolar(nn.Module):
+    def __init__(self, modes, *, late):
+        super().__init__()
+        self.late = late
+        self.units, features, outputs = (32, 4, 5) if late else (modes, 2, 2)
+        self.context = ComplexLinear(modes, 8)
+        semi_orthogonal_complex_linear_(self.context)
+        self.self_weight = nn.Parameter(torch.zeros(self.units, outputs, features))
+        self.context_weight = nn.Parameter(torch.zeros(self.units * outputs, 8))
+        self.bias = nn.Parameter(torch.zeros(self.units, outputs))
+
+    def forward(self, source, drive):
+        with torch.autocast(drive.device.type, enabled=False):
+            re, im = drive.float().chunk(2, -1)
+            vr, vi = self.context(re, im)
+            context = (vr.square() + vi.square()).log1p()
+            energy = re.square() + im.square()
+            if self.late:
+                e0, e1 = energy.unflatten(-1, (32, 2)).unbind(-1)
+                ur, vr = re.unflatten(-1, (32, 2)).unbind(-1)
+                ui, vi = im.unflatten(-1, (32, 2)).unbind(-1)
+                total = e0 + e1
+                norm = 1 + total
+                features = torch.stack((total.log1p(), (e0 - e1) / norm,
+                                        2 * (ur * vr + ui * vi) / norm, 2 * (ui * vr - ur * vi) / norm), -1)
+            else:
+                features = torch.stack((energy.log1p(), energy / (1 + energy)), -1)
+            local = (features.unsqueeze(-2) * self.self_weight).sum(-1)
+            contextual = F.linear(context, self.context_weight).unflatten(-1, (self.units, -1))
+            params = local + contextual + self.bias
+            gain = 2 * params[..., 0].sigmoid()
+            if self.late:
+                return Polar._write(drive, gain, cayley_2x2(params[..., 1:]))
+            phase = math.pi * params[..., 1].tanh()
+            return Phasor._write(drive, gain, (phase.cos(), phase.sin()))
+
+
+def scaled_mixing(raw, log_scale):
+    with torch.autocast(raw.device.type, enabled=False):
+        vr, vi = cayley_mixing(raw)
+        scale = (1.5 * log_scale.float().tanh()).exp()
+        return vr * scale + (scale - 1).diag(), vi * scale
+
+
+@lru_cache
+def adapter_forward(kind, gauge=False, lift=False):
+    if kind == "transition":
+        line = "drive = self.pole_input_projection(source)"
+        return adapted(ComplexScanStage._forward_packed, line, line + "\n    drive = self.write_adapter(source, drive)")
+    if kind == "early":
+        fn = _early_forward
+        boundary = "if block.memory_projection is not None:"
+        after = "memory = block.write_adapter.action(memory, frame)\n    " + boundary
+    else:
+        fn = native_late_forward
+        boundary = "memory = block.memory_projection(collapsed.to(drive.dtype))"
+        after = "collapsed = block.write_adapter.action(collapsed, frame)\n    " + boundary
+    line = "drive = block.reader(source)"
+    write = "drive, frame = block.write_adapter.gauged(source, drive)" if gauge else "drive = block.write_adapter(source, drive)"
+    substitutions = [(boundary, after)] if gauge else []
+    if lift:
+        substitutions.append((boundary, "collapsed = block.interference(block.pole_scan, drive, collapsed)\n    " + boundary))
+    return adapted(fn, line, line + "\n    " + write, *substitutions)
+
+
 def build_model(variant, classes=100):
     if variant not in VARIANTS:
         raise ValueError(variant)
     model = build_nano(classes, 501)
     if variant == "base":
         return model
-    drop_rate = DROP_PATH.get(variant, 0)
-    residual_rates = [drop_rate * index / 10 for index in range(11)]
-    generator = torch.Generator().manual_seed(501)
     with torch.random.fork_rng(devices=[]):
-        banks = {}
-        if variant == HEADS64:
-            donor = build_nano(classes, 1501)
-            torch.manual_seed(1501)
-            banks = {tag: SecondPolarBank(block) for tag, block in late_blocks(donor) if tag.startswith("S3.")}
-            del donor
         torch.manual_seed(501)
-        early_rates = {"S1": residual_rates[0], "S2": residual_rates[1]}
-        for tag, block, transition, heads in early_blocks(model):
-            add_early_phasors(block, transition, heads * 4, early_rates.get(tag, 0))
+        for _, block, transition, heads in early_blocks(model):
+            reader = block.pole_input_projection if transition else block.reader
+            modes = heads * 4
+            if not isinstance(reader, FactorizedMemoryReader) or reader.output_modes != modes:
+                raise RuntimeError("Unexpected early reader")
+            block.write_adapter = (CoherentSelfPolar(modes, late=False) if variant == CCSP
+                                   else Phasor(reader.input_channels, modes))
+            forward = adapter_forward("transition" if transition else "early", gauge=variant == GAUGE)
+            block._forward_packed = MethodType(forward, block)
         torch.manual_seed(501)
-        for index, (tag, block) in enumerate(late_blocks(model)):
-            collapse = block.path_collapse
-            if (collapse.order, collapse.adjoint_precision, collapse.backend) != ("pre_adjoint", "bf16", "cuda"):
-                raise RuntimeError("Unexpected certified readout configuration")
-            width = block.reader.input_channels
-            block.polar_write = Polar(width)
-            block.polar_read = Polar(width)
-            block.dir_gate = block.soft_chc = None
-            block.drop_path = DropPath(residual_rates[index + 2])
-            block.second_bank = banks.get(tag)
-            if block.second_bank is not None:
-                block.bank_fusion = BankFusion()
-            with torch.random.fork_rng(devices=[]):
-                torch.manual_seed(503 + index)
-                if variant in (SOFT_CHC, FULL_STACK):
-                    block.soft_chc = SoftCHC(width, generator)
-                if variant == FULL_STACK:
-                    block.dir_gate = DirGate(width)
-            block._forward_packed = MethodType(late_forward, block)
-    if variant in TRAIN_VARIANTS:
+        for _, block in late_blocks(model):
+            reader = block.reader
+            block.write_adapter = (CoherentSelfPolar(reader.output_modes, late=True) if variant == CCSP
+                                   else Polar(reader.input_channels))
+            forward = adapter_forward("late", gauge=variant == GAUGE, lift=variant == LIFT)
+            if variant == LIFT:
+                block.interference = InterferenceLift()
+            block._forward_packed = MethodType(forward, block)
+    if variant == SCALED:
         model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))
+        model.terminal_log_scale_raw = nn.Parameter(torch.zeros(model.delta_re.shape[-1]))
         del model.delta_re, model.delta_im
         forward = adapted(terminal_forward, "mixing=(model.delta_re, model.delta_im)",
-                          "mixing=cayley_mixing(model.terminal_cayley_raw)")
-        forward.__globals__["cayley_mixing"] = cayley_mixing
+                          "mixing=scaled_mixing(model.terminal_cayley_raw, model.terminal_log_scale_raw)")
+        forward.__globals__["scaled_mixing"] = scaled_mixing
         model.forward = MethodType(forward, model)
     return model

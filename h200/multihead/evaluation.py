@@ -13,7 +13,7 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import cayley_mixing, coefficients, early_blocks, late_blocks
+from architecture import coefficients, early_blocks, late_blocks, scaled_mixing
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 
@@ -77,10 +77,14 @@ def freeze_full_dataset_rms(model, root, device, check_stop, batch_size):
 
 
 def spectral_matrices(model):
-    mixing = cayley_mixing(model.terminal_cayley_raw)
+    if not hasattr(model, "terminal_cayley_raw"):
+        return golden.spectral_matrices(model)
+    mixing = scaled_mixing(model.terminal_cayley_raw, model.terminal_log_scale_raw)
     terminal = torch.complex(*mixing) + torch.eye(64)
+    scales = (1.5 * model.terminal_log_scale_raw.tanh()).exp()
     stats = golden.spectral_matrices(model, terminal_mixing=mixing)
-    stats["terminal_g_gram_error"] = float((terminal.mH @ terminal - torch.eye(64)).abs().max())
+    stats.update(scaled_g_min=float(scales.min()), scaled_g_max=float(scales.max()),
+                 scaled_g_spectrum_error=float((torch.linalg.svdvals(terminal) - scales.sort(descending=True).values).abs().max()))
     return stats
 
 
@@ -121,47 +125,21 @@ def spectral_audit(model, dataset_root, check_stop):
             record(tag, f"{path}_gram", torch.linalg.matrix_norm(unitary.mH @ unitary - eye), peak=True)
         return hook
 
-    def direction_hook(tag):
-        def hook(_module, _inputs, logits):
-            for index, values in enumerate(logits.reshape(-1, 4, 32).unbind(1)):
-                gate(tag, f"dir{index}", 2 * values.sigmoid())
+    def visibility_hook(tag):
+        def hook(_module, _inputs, values):
+            record(tag, "visibility_mean", values)
+            record(tag, "visibility_ms", values.square())
+            record(tag, "visibility_destructive", values < 0)
+            record(tag, "visibility_constructive", values > 0)
+            record(tag, "visibility_abs_max", values.abs(), peak=True)
         return hook
 
-    def chc_gate_hook(tag):
-        def hook(_module, _inputs, logits):
-            gate(tag, "chc", 2 * logits.sigmoid())
-        return hook
-
-    def residual_hook(tag):
-        def hook(_module, inputs, output):
-            record(tag, "chc_residual_ms", (output - inputs[2]).square())
-        return hook
-
-    def fusion_hook(tag):
-        def hook(_module, inputs, _output):
-            first, second = (value.double().flatten(1) for value in inputs)
-            record(tag, "bank_a_ms", first.square())
-            record(tag, "bank_b_ms", second.square())
-            record(tag, "bank_cos", torch.nn.functional.cosine_similarity(first, second, dim=1))
-        return hook
-
-    for tag, block, transition, _ in early_blocks(model):
+    for tag, block, _, _ in early_blocks(model):
         hooks.append(block.write_adapter.up.register_forward_hook(adapter_hook(tag, "write", False)))
-        if not transition:
-            hooks.append(block.read_adapter.up.register_forward_hook(adapter_hook(tag, "read", False)))
     for tag, block in late_blocks(model):
-        hooks.append(block.polar_write.up.register_forward_hook(adapter_hook(tag, "write", True)))
-        hooks.append(block.polar_read.up.register_forward_hook(adapter_hook(tag, "read", True)))
-        if block.second_bank is not None:
-            bank = block.second_bank
-            hooks.append(bank.polar_write.up.register_forward_hook(adapter_hook(tag, "bank_b_write", True)))
-            hooks.append(bank.polar_read.up.register_forward_hook(adapter_hook(tag, "bank_b_read", True)))
-            hooks.append(block.bank_fusion.register_forward_hook(fusion_hook(tag)))
-        if block.dir_gate is not None:
-            hooks.append(block.dir_gate.up.register_forward_hook(direction_hook(tag)))
-        if block.soft_chc is not None:
-            hooks.append(block.soft_chc.gate.up.register_forward_hook(chc_gate_hook(tag)))
-            hooks.append(block.soft_chc.register_forward_hook(residual_hook(tag)))
+        hooks.append(block.write_adapter.up.register_forward_hook(adapter_hook(tag, "write", True)))
+        if hasattr(block, "interference"):
+            hooks.append(block.interference.observe.register_forward_hook(visibility_hook(tag)))
     try:
         audit = golden.spectral_audit(model, dataset_root, check_stop, matrices=spectral_matrices)
     finally:
@@ -180,6 +158,9 @@ def spectral_audit(model, dataset_root, check_stop):
                 variance = row.pop(name) - row.get(mean_name, 0)**2
                 suffix = "_std" if mean_name in row else "_rms"
                 row[name.removesuffix("_ms") + suffix] = max(0, variance)**0.5
+    for tag, block in late_blocks(model):
+        if hasattr(block, "interference"):
+            rows[tag]["visibility_scale"] = float(block.interference.scale)
     audit["blocks"] = rows
     audit["adapter_nonfinite"] = nonfinite
     return audit
