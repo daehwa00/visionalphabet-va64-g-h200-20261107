@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v32-gauge-writeonly-suite-20261209"
+RUN_ID = "v40-pure2x2-carrier-suite-20261209"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -55,7 +55,10 @@ def build_optimizer(model):
     for name, parameter in named.items():
         if name in grouped:
             continue
-        if not any(f".{branch}." in name for branch in ("write_adapter", "interference")):
+        if name.rsplit(".", 1)[-1].startswith("pair_"):
+            manifest["pole_geometry"].append(name)
+            continue
+        if ".write_adapter." not in name:
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
         manifest["standard" if parameter.ndim >= 2 and not name.endswith(".bias") else "bias_norm"].append(name)
     if set().union(*manifest.values()) != set(named) or sum(map(len, manifest.values())) != len(named):

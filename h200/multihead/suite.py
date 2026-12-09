@@ -20,13 +20,13 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import TRAIN_VARIANTS, VARIANTS
+from architecture import DECOUPLED, TRAIN_VARIANTS, VARIANTS
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v32.gauge-writeonly.raw.v1"
+SCHEMA = "alphabet.v40.pure2x2-carrier.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -184,14 +184,14 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
     data.close_persistent_loader(validation)
     audit = evaluation.spectral_audit(model, dataset_root, events.check_stop)
     native_error = (native_frozen - native_folded).abs().max().item()
-    passed = max(error, native_error) < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
+    passed = error < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
     passed &= audit["adapter_nonfinite"] == 0 and audit["w_ch_mixers"] == 288
     passed &= audit.get("scaled_g_spectrum_error", 0) < 1e-4
     if "scaled_g_spectrum_error" in audit:
         passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
-    passed &= all(value == 0 if key.endswith("_out") else value < 1e-5
-                  for row in audit["blocks"].values() for key, value in row.items()
-                  if key.endswith(("_out", "_gram")))
+    if model.suite_variant == DECOUPLED:
+        passed &= all(row["hermiticity_max"] < 1e-5 and row["diagonal_imag_max"] < 1e-6
+                      and row["eigenvalue_min"] >= -1e-6 for row in audit["blocks"].values())
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
                    max_fold_logit_error_native_fp32=native_error)

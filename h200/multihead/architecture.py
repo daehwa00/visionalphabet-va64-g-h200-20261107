@@ -1,11 +1,9 @@
-"""Build the depth-8 Nano and install optional pre/post scan adapters."""
+"""Build the archived Nano champion and its three relation scan variants."""
 from __future__ import annotations
 from functools import lru_cache
 import inspect
 from textwrap import dedent
 from types import MethodType
-
-import math
 
 import torch
 from torch import nn
@@ -17,17 +15,18 @@ from alphabet.softball_lindblad_unified import _forward_packed as native_late_fo
 from alphabet.terminal_coherent_g_fast import _forward as terminal_forward
 from v3_even42 import _early_forward, build_v3_even42
 
-from alphabet.complex_layers import ComplexLinear, semi_orthogonal_complex_linear_
-from interference import InterferenceLift
-from observables import ContextEncoder
+from observables import ContextEncoder, identity_depthwise, zero_projection
+from pure_relation import (
+    add_half_pole_parameters, early_pure_forward, late_pure_forward, transition_pure_forward,
+)
 
-FREE = "V3.2-PhasorPolar-FreeG"
-GAUGE = "V3.2-GaugePolar-FreeG"
-SCALED = "V3.2-PhasorPolar-ScaledUG"
-CCSP = "V3.2-CCSP-K8"
-LIFT = "V3.2-PhasorPolar-InterfLift"
-TRAIN_VARIANTS = (GAUGE, SCALED, LIFT)
-VARIANTS = ("base", FREE, GAUGE, SCALED, CCSP, LIFT)
+SCALED = "V3.2-Polar-ScaledUG"
+LATE = "V4.0-Late-Pure2x2"
+ALL = "V4.0-AllStage-Pure2x2"
+DECOUPLED = "V4.0-CarrierDecoupled-3x3"
+TRAIN_VARIANTS = (LATE, ALL, DECOUPLED)
+VARIANTS = ("base", SCALED, *TRAIN_VARIANTS)
+
 
 @lru_cache
 def adapted(function, original, replacement, *additional):
@@ -124,10 +123,21 @@ def build_nano(classes, seed):
         MemoryBackbone.__init__ = original
 
 
-def phasor_action(drive, frame):
-    c, s = frame
-    re, im = drive.float().chunk(2, -1)
-    return torch.cat((c * re - s * im, c * im + s * re), -1)
+class WriteGate(nn.Module):
+    def __init__(self, width, heads, modes):
+        super().__init__()
+        self.width, self.heads, self.modes = width, heads, modes
+        self.dwconv = nn.Conv2d(width, width, 3, padding=1, groups=width, bias=False)
+        self.projection = nn.Linear(width, heads)
+        identity_depthwise(self.dwconv)
+        zero_projection(self.projection)
+
+    def forward(self, source, drive):
+        source = F.rms_norm(source.float(), (self.width,), eps=1e-6)
+        context = self.dwconv(source.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        amplitude = 2 * self.projection(context).float().sigmoid()
+        parts = drive.unflatten(-1, (2, self.heads, self.modes))
+        return (parts * amplitude.unsqueeze(-2).unsqueeze(-1)).to(drive.dtype).flatten(-3)
 
 
 def polar_action(drive, frame):
@@ -145,36 +155,6 @@ def polar_action(drive, frame):
     return torch.stack((real, imag), -4).flatten(-4)
 
 
-def adjoint(frame):
-    a, b, c, d = frame
-    return tuple((re, -im) for re, im in (a, c, b, d))
-
-
-class Phasor(ContextEncoder):
-    def __init__(self, width, modes):
-        super().__init__(width, 32, 2 * modes)
-
-    def frame(self, source):
-        amplitude, phase = self.encode(source).unflatten(-1, (-1, 2)).unbind(-1)
-        return 2 * amplitude.sigmoid(), (phase.cos(), phase.sin())
-
-    @staticmethod
-    def action(drive, frame, *, inverse=False):
-        c, s = frame
-        return phasor_action(drive, (c, -s if inverse else s)).to(drive.dtype)
-
-    def gauged(self, source, drive):
-        gain, frame = self.frame(source)
-        return self._write(drive, gain, (frame[0], -frame[1])), frame
-
-    @staticmethod
-    def _write(drive, gain, frame):
-        return (phasor_action(drive, frame) * torch.cat((gain, gain), -1)).to(drive.dtype)
-
-    def forward(self, source, drive):
-        return self._write(drive, *self.frame(source))
-
-
 class Polar(ContextEncoder):
     def __init__(self, width):
         super().__init__(width, 32, 160)
@@ -187,10 +167,6 @@ class Polar(ContextEncoder):
     def action(drive, frame):
         return polar_action(drive, frame).to(drive.dtype)
 
-    def gauged(self, source, drive):
-        gain, frame = self.frame(source)
-        return self._write(drive, gain, adjoint(frame)), frame
-
     @staticmethod
     def _write(drive, gain, frame):
         pair_count = drive.shape[-1] // 128
@@ -201,59 +177,6 @@ class Polar(ContextEncoder):
         return self._write(drive, *self.frame(source))
 
 
-def cayley_2x2(angles):
-    center, diagonal, cross_re, cross_im = angles.unbind(-1)
-    a, d = center + diagonal, center - diagonal
-    denominator_re = 1 - a * d + cross_re.square() + cross_im.square()
-    denominator_im = -(a + d)
-    norm = denominator_re.square() + denominator_im.square()
-    inv_re, inv_im = (2 * denominator_re) / norm, (-2 * denominator_im) / norm
-
-    def multiply(re, im):
-        return re * inv_re - im * inv_im, re * inv_im + im * inv_re
-
-    ar, ai = multiply(1, -d)
-    dr, di = multiply(1, -a)
-    return (ar - 1, ai), multiply(-cross_im, cross_re), multiply(cross_im, cross_re), (dr - 1, di)
-
-
-class CoherentSelfPolar(nn.Module):
-    def __init__(self, modes, *, late):
-        super().__init__()
-        self.late = late
-        self.units, features, outputs = (32, 4, 5) if late else (modes, 2, 2)
-        self.context = ComplexLinear(modes, 8)
-        semi_orthogonal_complex_linear_(self.context)
-        self.self_weight = nn.Parameter(torch.zeros(self.units, outputs, features))
-        self.context_weight = nn.Parameter(torch.zeros(self.units * outputs, 8))
-        self.bias = nn.Parameter(torch.zeros(self.units, outputs))
-
-    def forward(self, source, drive):
-        with torch.autocast(drive.device.type, enabled=False):
-            re, im = drive.float().chunk(2, -1)
-            vr, vi = self.context(re, im)
-            context = (vr.square() + vi.square()).log1p()
-            energy = re.square() + im.square()
-            if self.late:
-                e0, e1 = energy.unflatten(-1, (32, 2)).unbind(-1)
-                ur, vr = re.unflatten(-1, (32, 2)).unbind(-1)
-                ui, vi = im.unflatten(-1, (32, 2)).unbind(-1)
-                total = e0 + e1
-                norm = 1 + total
-                features = torch.stack((total.log1p(), (e0 - e1) / norm,
-                                        2 * (ur * vr + ui * vi) / norm, 2 * (ui * vr - ur * vi) / norm), -1)
-            else:
-                features = torch.stack((energy.log1p(), energy / (1 + energy)), -1)
-            local = (features.unsqueeze(-2) * self.self_weight).sum(-1)
-            contextual = F.linear(context, self.context_weight).unflatten(-1, (self.units, -1))
-            params = local + contextual + self.bias
-            gain = 2 * params[..., 0].sigmoid()
-            if self.late:
-                return Polar._write(drive, gain, cayley_2x2(params[..., 1:]))
-            phase = math.pi * params[..., 1].tanh()
-            return Phasor._write(drive, gain, (phase.cos(), phase.sin()))
-
-
 def scaled_mixing(raw, log_scale):
     with torch.autocast(raw.device.type, enabled=False):
         vr, vi = cayley_mixing(raw)
@@ -262,24 +185,20 @@ def scaled_mixing(raw, log_scale):
 
 
 @lru_cache
-def adapter_forward(kind, gauge=False, lift=False):
+def adapter_forward(kind, decoupled=False):
     if kind == "transition":
-        line = "drive = self.pole_input_projection(source)"
-        return adapted(ComplexScanStage._forward_packed, line, line + "\n    drive = self.write_adapter(source, drive)")
-    if kind == "early":
-        fn = _early_forward
-        boundary = "if block.memory_projection is not None:"
-        after = "memory = block.write_adapter.action(memory, frame)\n    " + boundary
+        function = ComplexScanStage._forward_packed
+        reader = "drive = self.pole_input_projection(source)"
+        write = "drive = self.write_adapter(source, drive)"
     else:
-        fn = native_late_forward
-        boundary = "memory = block.memory_projection(collapsed.to(drive.dtype))"
-        after = "collapsed = block.write_adapter.action(collapsed, frame)\n    " + boundary
-    line = "drive = block.reader(source)"
-    write = "drive, frame = block.write_adapter.gauged(source, drive)" if gauge else "drive = block.write_adapter(source, drive)"
-    substitutions = [(boundary, after)] if gauge else []
-    if lift:
-        substitutions.append((boundary, "collapsed = block.interference(block.pole_scan, drive, collapsed)\n    " + boundary))
-    return adapted(fn, line, line + "\n    " + write, *substitutions)
+        function = _early_forward if kind == "early" else native_late_forward
+        reader = "drive = block.reader(source)"
+        write = "drive = block.write_adapter(source, drive)"
+    substitutions = ()
+    if decoupled:
+        lookup = "block_coefficients(block.pole_scan, (*drive.shape[:-1], 256))"
+        substitutions = ((lookup, lookup[:-1] + ", decouple_carrier=True)"),)
+    return adapted(function, reader, reader + "\n    " + write, *substitutions)
 
 
 def build_model(variant, classes=100):
@@ -292,28 +211,30 @@ def build_model(variant, classes=100):
         torch.manual_seed(501)
         for _, block, transition, heads in early_blocks(model):
             reader = block.pole_input_projection if transition else block.reader
-            modes = heads * 4
-            if not isinstance(reader, FactorizedMemoryReader) or reader.output_modes != modes:
-                raise RuntimeError("Unexpected early reader")
-            block.write_adapter = (CoherentSelfPolar(modes, late=False) if variant == CCSP
-                                   else Phasor(reader.input_channels, modes))
-            forward = adapter_forward("transition" if transition else "early", gauge=variant == GAUGE)
+            if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4 or reader.output_modes != heads * 4:
+                raise RuntimeError("Unexpected packed Early reader")
+            block.write_adapter = WriteGate(reader.input_channels, heads, 4)
+            if variant == ALL:
+                add_half_pole_parameters(block if transition else block.pole_scan)
+                forward = transition_pure_forward if transition else early_pure_forward
+            else:
+                forward = adapter_forward("transition" if transition else "early")
             block._forward_packed = MethodType(forward, block)
+
         torch.manual_seed(501)
         for _, block in late_blocks(model):
             reader = block.reader
-            block.write_adapter = (CoherentSelfPolar(reader.output_modes, late=True) if variant == CCSP
-                                   else Polar(reader.input_channels))
-            forward = adapter_forward("late", gauge=variant == GAUGE, lift=variant == LIFT)
-            if variant == LIFT:
-                block.interference = InterferenceLift()
+            if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4:
+                raise RuntimeError("Unexpected packed Late reader")
+            block.write_adapter = Polar(reader.input_channels)
+            forward = late_pure_forward if variant in (LATE, ALL) else adapter_forward("late", variant == DECOUPLED)
             block._forward_packed = MethodType(forward, block)
-    if variant == SCALED:
-        model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))
-        model.terminal_log_scale_raw = nn.Parameter(torch.zeros(model.delta_re.shape[-1]))
-        del model.delta_re, model.delta_im
-        forward = adapted(terminal_forward, "mixing=(model.delta_re, model.delta_im)",
-                          "mixing=scaled_mixing(model.terminal_cayley_raw, model.terminal_log_scale_raw)")
-        forward.__globals__["scaled_mixing"] = scaled_mixing
-        model.forward = MethodType(forward, model)
+    model.suite_variant = variant
+    model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))
+    model.terminal_log_scale_raw = nn.Parameter(torch.zeros_like(model.delta_re[0]))
+    del model.delta_re, model.delta_im
+    forward = adapted(terminal_forward, "mixing=(model.delta_re, model.delta_im)",
+                      "mixing=scaled_mixing(model.terminal_cayley_raw, model.terminal_log_scale_raw)")
+    forward.__globals__["scaled_mixing"] = scaled_mixing
+    model.forward = MethodType(forward, model)
     return model

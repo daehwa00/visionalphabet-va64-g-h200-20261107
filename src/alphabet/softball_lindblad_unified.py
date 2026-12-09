@@ -57,6 +57,8 @@ def axis_coefficients(
     eta_raw: Tensor,
     dephase_raw: Tensor | None = None,
     jump_raw: Tensor | None = None,
+    *,
+    decouple_carrier: bool = False,
 ) -> Tensor:
     """Return [..., 9, 2] Cartesian transfers, with the 11↔22 edge last."""
     a, b, k, d1, d2 = _rates(sigma, eta_raw, dephase_raw, jump_raw)
@@ -73,6 +75,11 @@ def axis_coefficients(
     gain = torch.stack((x, y, x, m11, w, y, w, m22, m12), -1)
     c, s = phase.cos(), phase.sin()
     re, im = base_real[..., None], base_imag[..., None]
+    if decouple_carrier:
+        density = torch.tensor((False, False, False, True, True, False, True, True, True),
+                               device=sigma.device)
+        re = torch.where(density, (-sigma).exp()[..., None], re)
+        im = torch.where(density, 0.0, im)
     return torch.stack((gain * (re * c - im * s), gain * (re * s + im * c)), -1)
 
 
@@ -316,7 +323,7 @@ class UnifiedObservable(AnchoredFullRankObservableCollapse):
             return self._adjoint(result) if self.order == "post_adjoint" else result
 
 
-def block_coefficients(scan, shape):
+def block_coefficients(scan, shape, *, decouple_carrier=False):
     axes = scan.pole_coefficients(shape)
     damping = scan._damping_fields()
     return tuple(
@@ -333,6 +340,7 @@ def block_coefficients(scan, shape):
                     getattr(scan, f"jump_raw_{suffix}", None),
                 )
             ),
+            decouple_carrier=decouple_carrier,
         )
         for axis, sigma, suffix in zip(axes, damping, ("h", "v"), strict=True)
     )

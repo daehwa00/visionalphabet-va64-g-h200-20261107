@@ -1,4 +1,5 @@
 """Deterministic clean input and validation passes with architecture audits."""
+import math
 import time
 
 import torch
@@ -13,7 +14,8 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import coefficients, early_blocks, late_blocks, scaled_mixing
+from architecture import ALL, DECOUPLED, early_blocks, late_blocks, scaled_mixing
+from relation_audit import carrier_statistics, pure_statistics, rate_statistics
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 
@@ -89,78 +91,48 @@ def spectral_matrices(model):
 
 
 def spectral_audit(model, dataset_root, check_stop):
-    totals, peaks, counts, hooks = {}, {}, {}, []
+    rows, aggregates, hooks = {}, {}, []
     nonfinite = 0
 
-    def record(tag, name, values, *, peak=False):
-        nonlocal nonfinite
-        values = values.double()
-        nonfinite += int((~values.isfinite()).sum())
-        key = tag, name
-        if peak:
-            peaks[key] = max(peaks.get(key, 0.0), values.max().item())
-        else:
-            totals[key] = totals.get(key, 0.0) + values.sum().item()
-            counts[key] = counts.get(key, 0) + values.numel()
-
-    def gate(tag, path, gain):
-        record(tag, f"{path}_mean", gain)
-        record(tag, f"{path}_ms", gain.square())
-        record(tag, f"{path}_out", ((gain <= 0) | (gain >= 2)).sum())
-
-    def adapter_hook(tag, path, polar):
-        def hook(_module, _inputs, logits):
-            gain, *angles = logits.float().unflatten(-1, (-1, 5 if polar else 2)).unbind(-1)
-            gate(tag, path, 2 * gain.sigmoid())
-            if not polar:
-                phase, = angles
-                record(tag, f"{path}_phase_ms", phase.square())
-                record(tag, f"{path}_gram", (phase.cos().square() + phase.sin().square() - 1).abs(), peak=True)
-                return
-            record(tag, f"{path}_sin2_theta", angles[1].sin().square())
-            entries = [torch.complex(re, im) for re, im in coefficients(torch.stack(angles, -1))]
-            unitary = torch.stack(entries, -1).unflatten(-1, (2, 2))
-            eye = torch.eye(2, dtype=unitary.dtype)
-            record(tag, f"{path}_delta", torch.linalg.matrix_norm(unitary - eye))
-            record(tag, f"{path}_gram", torch.linalg.matrix_norm(unitary.mH @ unitary - eye), peak=True)
+    def observe(tag, scan, *, early, coarse):
+        def hook(_module, _inputs, drive):
+            nonlocal nonfinite
+            batch = drive.shape[0]
+            measured = (carrier_statistics(scan, drive) if model.suite_variant == DECOUPLED
+                        else pure_statistics(scan, drive, early=early, coarse=coarse))
+            row = rows.setdefault(tag, {})
+            weights = aggregates.setdefault(tag, {})
+            for name, value in measured.items():
+                if not math.isfinite(value):
+                    nonfinite += 1
+                if name.endswith(("_max", "_error")):
+                    row[name] = max(row.get(name, -math.inf), value)
+                elif name.endswith("_min"):
+                    row[name] = min(row.get(name, math.inf), value)
+                else:
+                    total, count = weights.get(name, (0., 0))
+                    weights[name] = (total + batch * (value**2 if name.endswith("_rms") else value), count + batch)
         return hook
 
-    def visibility_hook(tag):
-        def hook(_module, _inputs, values):
-            record(tag, "visibility_mean", values)
-            record(tag, "visibility_ms", values.square())
-            record(tag, "visibility_destructive", values < 0)
-            record(tag, "visibility_constructive", values > 0)
-            record(tag, "visibility_abs_max", values.abs(), peak=True)
-        return hook
-
-    for tag, block, _, _ in early_blocks(model):
-        hooks.append(block.write_adapter.up.register_forward_hook(adapter_hook(tag, "write", False)))
-    for tag, block in late_blocks(model):
-        hooks.append(block.write_adapter.up.register_forward_hook(adapter_hook(tag, "write", True)))
-        if hasattr(block, "interference"):
-            hooks.append(block.interference.observe.register_forward_hook(visibility_hook(tag)))
+    blocks = [(tag, block, block.pole_scan, False, False) for tag, block in late_blocks(model)]
+    if model.suite_variant == ALL:
+        blocks.extend((tag, block, block if coarse else block.pole_scan, True, coarse)
+                      for tag, block, coarse, _ in early_blocks(model))
+    model.cpu().float().eval()
+    for tag, block, scan, early, coarse in blocks:
+        hooks.append(block.write_adapter.register_forward_hook(observe(tag, scan, early=early, coarse=coarse)))
     try:
         audit = golden.spectral_audit(model, dataset_root, check_stop, matrices=spectral_matrices)
     finally:
         for hook in hooks:
             hook.remove()
-
-    rows = {}
-    for (tag, name), total in totals.items():
-        rows.setdefault(tag, {})[name] = total if name.endswith("_out") else total / counts[tag, name]
-    for (tag, name), value in peaks.items():
-        rows[tag][name] = value
-    for row in rows.values():
-        for name in tuple(row):
-            if name.endswith("_ms"):
-                mean_name = name.removesuffix("_ms") + "_mean"
-                variance = row.pop(name) - row.get(mean_name, 0)**2
-                suffix = "_std" if mean_name in row else "_rms"
-                row[name.removesuffix("_ms") + suffix] = max(0, variance)**0.5
-    for tag, block in late_blocks(model):
-        if hasattr(block, "interference"):
-            rows[tag]["visibility_scale"] = float(block.interference.scale)
+    with torch.no_grad():
+        for tag, _, scan, early, _ in blocks:
+            row = rows[tag]
+            for name, (total, count) in aggregates[tag].items():
+                value = total / count
+                row[name] = value**.5 if name.endswith("_rms") else value
+            row.update(rate_statistics(scan, early=early))
     audit["blocks"] = rows
     audit["adapter_nonfinite"] = nonfinite
     return audit
