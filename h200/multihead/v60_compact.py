@@ -17,7 +17,7 @@ from transport import add, conj, matrix_product, mul
 from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
 
 ADJOINT_BATCH = 8
-NATIVE_ADJOINT_BATCH = 64
+NATIVE_ADJOINT_BATCH = 32
 SCRATCH = {(56, False): 7168, (56, True): 7168, (28, False): 3584, (28, True): 3584}
 
 

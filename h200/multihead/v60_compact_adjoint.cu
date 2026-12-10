@@ -12,22 +12,43 @@ struct Pullback {
     Controls factors;
 };
 
-__device__ __forceinline__ Pullback step_backward(
-    const Parameters& p, Controls c, int axis, bool reverse, int h, int heads,
-    Matrix previous, Matrix input, Matrix incoming) {
-    Pullback out{};
-    float sign = reverse ? -1.f : 1.f;
+struct Transfer { Matrix pole, weight; float sign; };
+
+__device__ __forceinline__ Transfer axis_transfer(const Parameters& p, int axis, bool reverse,
+                                                  int h, int heads) {
+    Transfer out{};
+    out.sign = reverse ? -1.f : 1.f;
     int stride = heads * 4;
     const float* weights = p.poles + axis * 4 * stride + h * 4;
     #pragma unroll
     for (int lane = 0; lane < 4; ++lane) {
         const float* w = weights + lane;
-        Complex pole = {w[0], sign * w[stride]};
-        Complex weight = {w[2 * stride], sign * w[3 * stride]};
-        Complex factor = {
-            lane == 0 ? c.exp : lane == 3 ? c.inv : c.cosine,
-            lane == 1 ? -sign * c.sine : lane == 2 ? sign * c.sine : 0.f,
-        };
+        out.pole.e[lane] = {w[0], out.sign * w[stride]};
+        out.weight.e[lane] = {w[2 * stride], out.sign * w[3 * stride]};
+    }
+    return out;
+}
+
+__device__ __forceinline__ Complex factor_for(Controls c, float sign, int lane) {
+    return {lane == 0 ? c.exp : lane == 3 ? c.inv : c.cosine,
+            lane == 1 ? -sign * c.sine : lane == 2 ? sign * c.sine : 0.f};
+}
+
+__device__ __forceinline__ Complex replay_step(const Transfer& transfer, Controls c,
+                                              int lane, Complex state, Complex source) {
+    return (transfer.pole.e[lane] * factor_for(c, transfer.sign, lane)) * state
+           + transfer.weight.e[lane] * source;
+}
+
+__device__ __forceinline__ Pullback step_backward(
+    const Transfer& transfer, Controls c, Matrix previous, Matrix input, Matrix incoming) {
+    Pullback out{};
+    float sign = transfer.sign;
+    #pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+        Complex pole = transfer.pole.e[lane];
+        Complex weight = transfer.weight.e[lane];
+        Complex factor = factor_for(c, sign, lane);
         StepGradient g = advance_adjoint(pole, weight, factor, previous.e[lane],
                                          input.e[lane], incoming.e[lane]);
         out.previous.e[lane] = g.state;
@@ -77,6 +98,7 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
 
     const int xrev = blockIdx.z;
     for (int yrev = 0; yrev < 2; ++yrev) {
+        const Transfer transfer = axis_transfer(p, 1, yrev, h, Heads);
         Matrix state{};
         for (int t = 0; t < L; ++t) {
             if (t % Tile == 0)
@@ -87,8 +109,8 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
             Matrix source = horizontal[2 * site + xrev];
             #pragma unroll
             for (int lane = 0; lane < 4; ++lane)
-                state.e[lane] = advance(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h, Heads,
-                                        lane, state.e[lane], source.e[lane]);
+                state.e[lane] = replay_step(transfer, {f[0], f[1], f[2], f[3]},
+                                            lane, state.e[lane], source.e[lane]);
         }
         Matrix carry{};
         for (int section = Sections - 1; section >= 0; --section) {
@@ -102,8 +124,7 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                 tile[i * Heads + h] = state;
                 #pragma unroll
                 for (int lane = 0; lane < 4; ++lane)
-                    state.e[lane] = advance(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h, Heads,
-                                            lane, state.e[lane], source.e[lane]);
+                    state.e[lane] = replay_step(transfer, {f[0], f[1], f[2], f[3]}, lane, state.e[lane], source.e[lane]);
             }
             for (int i = Tile - 1; i >= 0; --i) {
                 int t = section * Tile + i;
@@ -121,8 +142,7 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                     carry = carry + q.state;
                     d_basis = d_basis + q.basis;
                 }
-                Pullback g = step_backward(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h,
-                                           Heads, previous, source, carry);
+                Pullback g = step_backward(transfer, {f[0], f[1], f[2], f[3]}, previous, source, carry);
                 carry = g.previous;
                 int index = 2 * site + xrev;
                 dh[index] = yrev ? dh[index] + g.source : g.source;
@@ -165,6 +185,7 @@ template<int L, int Heads>
 __device__ void horizontal_replay(const Parameters& p, Matrix* horizontal) {
     int b = blockIdx.x, y = blockIdx.y, h = threadIdx.x % Heads, reverse = threadIdx.x / Heads;
     const Matrix basis = load_basis(p, h);
+    const Transfer transfer = axis_transfer(p, 0, reverse, h, Heads);
     Matrix carry{};
     for (int t = 0; t < L; ++t) {
         int x = reverse ? L - 1 - t : t;
@@ -172,8 +193,7 @@ __device__ void horizontal_replay(const Parameters& p, Matrix* horizontal) {
         Site local = prepare(p, pixel, h, Heads, basis);
         #pragma unroll
         for (int lane = 0; lane < 4; ++lane)
-            carry.e[lane] = advance(p, local.axis[0], 0, reverse, h, Heads, lane,
-                                    carry.e[lane], local.write.e[lane]);
+            carry.e[lane] = replay_step(transfer, local.axis[0], lane, carry.e[lane], local.write.e[lane]);
         horizontal[2 * site + reverse] = carry;
     }
 }
@@ -185,6 +205,7 @@ __device__ void horizontal_backward(const Parameters& p, const Matrix* horizonta
     const Matrix basis = load_basis(p, h);
     Matrix d_basis{}, d_pole{}, d_weight{};
     for (int reverse = 0; reverse < 2; ++reverse) {
+        const Transfer transfer = axis_transfer(p, 0, reverse, h, Heads);
         Matrix carry{};
         for (int t = L - 1; t >= 0; --t) {
             int x = reverse ? L - 1 - t : t;
@@ -192,7 +213,7 @@ __device__ void horizontal_backward(const Parameters& p, const Matrix* horizonta
             int offset = reverse ? Heads : -Heads;
             Matrix previous = t ? horizontal[2 * (site + offset) + reverse] : Matrix{};
             Site local = prepare(p, pixel, h, Heads, basis);
-            Pullback g = step_backward(p, local.axis[0], 0, reverse, h, Heads, previous,
+            Pullback g = step_backward(transfer, local.axis[0], previous,
                                        local.write, carry + dh[2 * site + reverse]);
             WriteGradient write = pull_write(p, basis, pixel, h, Heads, g.source);
             carry = g.previous;
