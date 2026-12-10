@@ -14,7 +14,6 @@ from alphabet.fused_stem_ops import _compile_source
 from alphabet.nambu_cuda import SOURCE as NAMBU_SOURCE
 from alphabet.nambu_readout import coefficients, components
 from transport import add, conj, matrix_product, mul
-from v60_compact_readout import packed_input_adjoint
 from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
 
 ADJOINT_BATCH = 8
@@ -103,6 +102,12 @@ def packed_readout(packed, weights, eps):
         (weights[50:54], weights[54:58], weights[58:62]), eps, False,
     )
     return torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
+
+
+@torch.compile(fullgraph=True, dynamic=False, options={"emulate_precision_casts": True})
+def packed_readout_adjoint(packed, weights, grad, eps):
+    _, pullback = vjp(partial(packed_readout, weights=weights, eps=eps), packed)
+    return pullback(grad)[0]
 
 
 def reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, dtype):
@@ -269,7 +274,7 @@ def native_adjoint_slab(drive, positive, gain, factors, basis, poles, weights, p
         launch("nambu_reduce_fp32", (weights.numel() // 32, 1, 1), 128, 0, (pieces,),
                (ct.c_int(tiles), ct.c_int(weights.numel()), ct.c_void_p(dw.data_ptr())))
         del pieces
-        projected_gradient = packed_input_adjoint(projection, weights, dy, eps)
+        projected_gradient = packed_readout_adjoint(projection, weights, dy, eps).contiguous()
         del dy
         del projection
         dh = torch.empty_like(history)
