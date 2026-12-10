@@ -38,7 +38,7 @@ INLINE Complex operator*(Complex a, float b) { return {a.r * b, a.i * b}; }
 INLINE Complex conj(Complex a) { return {a.r, -a.i}; }
 INLINE float dot(Complex a, Complex b) { return a.r * b.r + a.i * b.i; }
 
-struct Matrix { Complex e[4]; };
+struct alignas(16) Matrix { Complex e[4]; };
 INLINE Matrix operator+(Matrix a, Matrix b) {
     return {{a.e[0] + b.e[0], a.e[1] + b.e[1], a.e[2] + b.e[2], a.e[3] + b.e[3]}};
 }
@@ -54,7 +54,7 @@ INLINE Matrix adjoint(Matrix m) {
     return {{conj(m.e[0]), conj(m.e[2]), conj(m.e[1]), conj(m.e[3])}};
 }
 
-struct Controls { float exp, inv, cosine, sine; };
+struct alignas(16) Controls { float exp, inv, cosine, sine; };
 struct Site { Matrix write; Controls axis[2]; };
 struct Samples { Packed entry[4]; };
 struct Projected { float entry[4]; };
@@ -69,6 +69,10 @@ struct Parameters {
     const float* poles;
     const float* observable;
 };
+
+INLINE Controls load_controls(const Parameters& p, int site, int axis) {
+    return reinterpret_cast<const Controls*>(p.factors)[2 * site + axis];
+}
 
 INLINE Matrix load_basis(const Parameters& p, int head) {
     const float* w = p.basis + 8 * head;
@@ -85,8 +89,7 @@ INLINE Site prepare(const Parameters& p, int pixel, int head, int heads, Matrix 
     float h2 = (b * b + c * c) + d * d;
     Site site;
     for (int axis = 0; axis < 2; ++axis) {
-        const float* v = p.factors + 8 * site_index + 4 * axis;
-        site.axis[axis] = {v[0], v[1], v[2], v[3]};
+        site.axis[axis] = load_controls(p, site_index, axis);
     }
     float gain = p.gain[site_index];
     float amplitude = .5f * gain;

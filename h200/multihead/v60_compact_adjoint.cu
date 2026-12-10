@@ -127,11 +127,11 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                 stash<32>(history, t / Tile, tid, state);
             int y = yrev ? L - 1 - t : t;
             int site = ((b * L + y) * L + x) * Heads + h;
-            const float* f = p.factors + site * 8 + 4;
+            const Controls f = load_controls(p, site, 1);
             Matrix source = horizontal[2 * site + xrev];
             #pragma unroll
             for (int lane = 0; lane < 4; ++lane)
-                state.e[lane] = replay_step(transfer, {f[0], f[1], f[2], f[3]},
+                state.e[lane] = replay_step(transfer, f,
                                             lane, state.e[lane], source.e[lane]);
         }
         Matrix carry{};
@@ -141,18 +141,18 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                 int t = section * Tile + i;
                 int y = yrev ? L - 1 - t : t;
                 int site = ((b * L + y) * L + x) * Heads + h;
-                const float* f = p.factors + site * 8 + 4;
+                const Controls f = load_controls(p, site, 1);
                 Matrix source = horizontal[2 * site + xrev];
                 stash<32>(tile, i, tid, state);
                 #pragma unroll
                 for (int lane = 0; lane < 4; ++lane)
-                    state.e[lane] = replay_step(transfer, {f[0], f[1], f[2], f[3]}, lane, state.e[lane], source.e[lane]);
+                    state.e[lane] = replay_step(transfer, f, lane, state.e[lane], source.e[lane]);
             }
             for (int i = Tile - 1; i >= 0; --i) {
                 int t = section * Tile + i;
                 int y = yrev ? L - 1 - t : t;
                 int site = ((b * L + y) * L + x) * Heads + h;
-                const float* f = p.factors + site * 8 + 4;
+                const Controls f = load_controls(p, site, 1);
                 Matrix previous = restore<32>(tile, i, tid);
                 Matrix source = horizontal[2 * site + xrev];
                 if (!Coarse || (y % 2 == 1 - yrev && x % 2 == 1 - xrev)) {
@@ -164,7 +164,7 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                     carry = carry + q.state;
                     d_basis = d_basis + q.basis;
                 }
-                Pullback g = step_backward(transfer, {f[0], f[1], f[2], f[3]}, previous, source, carry);
+                Pullback g = step_backward(transfer, f, previous, source, carry);
                 carry = g.previous;
                 int index = 2 * site + xrev;
                 dh[index] = yrev ? dh[index] + g.source : g.source;
