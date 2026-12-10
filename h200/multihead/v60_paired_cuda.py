@@ -112,17 +112,21 @@ def _scan_fake(ar, ai, ur, ui, axis, coarse):
     return _outputs(ur, coarse, 2)
 
 
+def adjoint_with_states(ar, ai, states, gr, gi, axis, coarse):
+    output = _outputs(states[0], False, 4)
+    _launch(_backward, (ar, ai, *states, gr, gi), output, states[0], axis, coarse)
+    if axis == 2:
+        return output
+    dar, dai, dur, dui = output
+    return (dar[::2] + dar[1::2], dai[::2] + dai[1::2], dur, dui)
+
+
 @custom_op("alphabet::v60_paired_diag_backward", mutates_args={}, device_types="cuda")
 def _adjoint(ar: Tensor, ai: Tensor, ur: Tensor, ui: Tensor, gr: Tensor, gi: Tensor,
              axis: int, coarse: bool) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     states = _outputs(ur, False, 2)
     _launch(_forward, (ar, ai, ur, ui), states, ur, axis, False)
-    output = _outputs(ur, False, 4)
-    _launch(_backward, (ar, ai, *states, gr, gi), output, ur, axis, coarse)
-    if axis == 2:
-        return output
-    dar, dai, dur, dui = output
-    return (dar[::2] + dar[1::2], dai[::2] + dai[1::2], dur, dui)
+    return adjoint_with_states(ar, ai, states, gr, gi, axis, coarse)
 
 
 @_adjoint.register_fake

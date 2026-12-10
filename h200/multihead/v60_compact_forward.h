@@ -6,7 +6,6 @@
 using Packed = __nv_bfloat16;
 INLINE float widen(Packed x) { return __bfloat162float(x); }
 INLINE Packed narrow(float x) { return __float2bfloat16_rn(x); }
-INLINE unsigned packed_index(Packed x) { return __bfloat16_as_ushort(x); }
 INLINE float reciprocal_sqrt(float x) { return rsqrtf(x); }
 #else
 #include <cmath>
@@ -14,7 +13,6 @@ INLINE float reciprocal_sqrt(float x) { return rsqrtf(x); }
 #include <cstring>
 #define INLINE inline
 using Packed = uint16_t;
-INLINE unsigned packed_index(Packed x) { return x; }
 INLINE float reciprocal_sqrt(float x) { return 1.f / sqrtf(x); }
 INLINE float widen(Packed x) {
     uint32_t bits = uint32_t(x) << 16;
@@ -65,10 +63,8 @@ struct Partial { Complex linear, quadratic; float power; };
 struct Parameters {
     const Packed* drive;
     const float* gain;
-    const float* positive_table;
-    const float* controller;
-    const float* bias;
-    const float* cap;
+    const float* positive;
+    const float* factors;
     const float* basis;
     const float* poles;
     const float* observable;
@@ -81,30 +77,18 @@ INLINE Matrix load_basis(const Parameters& p, int head) {
 
 INLINE Site prepare(const Parameters& p, int pixel, int head, int heads, Matrix basis) {
     const Packed* input = p.drive + pixel * 4 * heads + 2 * head;
-    float positive = p.positive_table[packed_index(input[0])];
+    const int site_index = pixel * heads + head;
+    float positive = p.positive[site_index];
     float b = widen(input[2 * heads]);
     float c = widen(input[1]);
     float d = widen(input[2 * heads + 1]);
     float h2 = (b * b + c * c) + d * d;
-    float norm = reciprocal_sqrt(1.f + h2);
-    float scalar = positive * reciprocal_sqrt(1.f + positive * positive);
-    const float features[] = {scalar, b * norm, c * norm, d * norm};
-    constexpr float pi = 3.14159265358979323846f;
     Site site;
     for (int axis = 0; axis < 2; ++axis) {
-        float values[2];
-        for (int out = 0; out < 2; ++out) {
-            const int index = (head * 4 + axis * 2 + out);
-            const float* w = p.controller + index * 4;
-            float l = features[0] * w[0] + features[1] * w[1];
-            float r = features[2] * w[2] + features[3] * w[3];
-            values[out] = (l + r) + p.bias[index];
-        }
-        float xi = p.cap[axis * heads + head] * tanhf(values[0]);
-        float rotation = pi * tanhf(values[1] / pi);
-        site.axis[axis] = {expf(xi), expf(-xi), cosf(rotation), sinf(rotation)};
+        const float* v = p.factors + 8 * site_index + 4 * axis;
+        site.axis[axis] = {v[0], v[1], v[2], v[3]};
     }
-    float gain = p.gain[pixel * heads + head];
+    float gain = p.gain[site_index];
     float amplitude = .5f * gain;
     float midpoint = .5f * (gain * sqrtf(positive * positive + h2 + 1.e-12f) - 1.f);
     float x = b * amplitude, y = c * amplitude, z = d * amplitude;

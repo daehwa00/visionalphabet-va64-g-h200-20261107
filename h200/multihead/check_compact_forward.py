@@ -1,7 +1,6 @@
 """Exercise the compact forward arithmetic and all four output quadrants on Mac CPU."""
 
 import ctypes
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -9,18 +8,15 @@ from tempfile import TemporaryDirectory
 
 import torch
 
-from alphabet.nambu_readout import EarlyBogoliubovNambuReadout, apply, coefficients
-from lorentz import CENTER, source_entries
-from v60_transport import (Controller, _packed_diagonal_early, bounded_source, controls,
-                           scan_coefficients, unitary)
+from alphabet.nambu_readout import EarlyBogoliubovNambuReadout, apply
+from lorentz import source_entries
+from v60_transport import Controller, _packed_diagonal_early, compact_inputs
 
 
 @torch.no_grad()
 def check(run):
     rng = torch.Generator().manual_seed(501)
     torch.set_num_threads(2)
-    codes = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
-    positive_table = torch.nn.functional.softplus(codes.float() + CENTER)
     peak_output_error = 0.
     for length, heads in ((56, 16), (28, 32)):
         modes = 2 * heads
@@ -33,27 +29,19 @@ def check(run):
             .12 * torch.randn(heads, 4, generator=rng), None, None,
         ) for _ in range(2))
 
-        def invoke(coarse, ctrl, reference_controls=None):
-            poles, weight = scan_coefficients(axes)
-            poles = torch.stack(tuple(torch.stack((*a, *w)) for a, w in zip(poles, weight, strict=True)))
-            basis = unitary(.5 * ctrl.axis, global_phase=False, reverse=False)
-            basis = torch.stack(tuple(v for entry in basis for v in entry), -1)
-            cap = torch.stack(tuple((math.log(.995) - a[..., :2].amax(-1)).clamp(0, 1.5)
-                                    for a, *_ in axes))
-            ar, ai, ore, oim = layer.observable_parameters()
-            weights = torch.cat((ar, ai, layer.conj_anchor_re, layer.conj_anchor_im,
-                layer.vacuum_re[None], layer.vacuum_im[None], ore.flatten(1).T, oim.flatten(1).T,
-                *coefficients(layer.bogoliubov_re, layer.bogoliubov_im)))
+        def invoke(coarse, ctrl):
+            _, positive, gain_fp32, factors, basis, poles, weights = compact_inputs(
+                ctrl, drive, gain, axes, layer,
+            )
             width = length // 2 if coarse else length
             packed = torch.empty(1, width, width, 4, 2 * modes, dtype=torch.bfloat16)
             projection = torch.empty_like(packed, dtype=torch.float32)
             output = torch.empty(1, width, width, 2 * modes)
-            args = (drive, gain, positive_table, ctrl.weight, ctrl.bias, cap, basis, poles, weights,
-                    packed, projection, output)
+            args = tuple(t.contiguous() for t in (drive, gain_fp32, positive, factors, basis, poles, weights,
+                                                  packed, projection, output))
             assert all(value.is_contiguous() for value in args)
             pointers = tuple(ctypes.c_void_p(value.data_ptr()) for value in args)
-            override = reference_controls.data_ptr() if reference_controls is not None else None
-            run(length, heads, coarse, *pointers[:-3], override, layer.channel_rms_epsilon, *pointers[-3:])
+            run(length, heads, coarse, *pointers[:-3], layer.channel_rms_epsilon, *pointers[-3:])
             return packed, projection, output
 
         for origin in (True, False):
@@ -74,24 +62,21 @@ def check(run):
                 fp32_error = float((pre_round - want).abs().max())
                 readout = float((output - same_input).abs().max())
                 end_to_end = float((output - expected).abs().max())
+                result_error = end_to_end
+                if not coarse:
+                    returned, pinned = (x.bfloat16() for x in (output, expected))
+                    difference = (returned.float() - pinned.float()).abs()
+                    magnitude = pinned.abs().contiguous()
+                    next_value = (magnitude.view(torch.int16) + 1).view(torch.bfloat16)
+                    assert (difference <= (next_value.float() - magnitude.float())).all()
+                    result_error = float(difference.max())
                 if origin:
                     assert torch.equal(projected.view(torch.int16), projected_reference.view(torch.int16))
                     assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
                 peak_output_error = max(peak_output_error, end_to_end)
                 print(f"L={length} coarse={coarse} origin={origin} fp32={fp32_error:.8g} packed={mismatch:.8g} "
-                      f"observable={readout:.8g} end_to_end={end_to_end:.8g}", flush=True)
+                      f"observable={readout:.8g} end_to_end={end_to_end:.8g} returned={result_error:.8g}", flush=True)
                 assert fp32_error < 1e-5 and readout < 1e-5
-                if end_to_end >= 1e-5:
-                    _, positive, direction = reference_source(drive, gain)
-                    features, _ = bounded_source(positive, direction)
-                    h, v = controller(features).unflatten(-1, (2, 2)).unbind(-2)
-                    compact = []
-                    for raw, axis in zip((h, v), axes, strict=True):
-                        xi, angle, _ = controls(raw, axis[0])
-                        compact.extend((xi.exp(), (-xi).exp(), angle.cos(), angle.sin()))
-                    _, shadow, shadow_output = invoke(coarse, controller, torch.stack(compact, -1))
-                    print(f"  with reference controls: fp32={float((shadow - want).abs().max()):.8g} "
-                          f"end_to_end={float((shadow_output - expected).abs().max()):.8g}", flush=True)
     if peak_output_error >= 1e-5:
         raise SystemExit(f"Compact BF16 end-to-end parity failed: maximum error {peak_output_error:.8g}")
 
@@ -178,7 +163,7 @@ def main():
         observable_adjoint(observable)
         run = module.compact_host
         ptr = ctypes.c_void_p
-        run.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_bool, *([ptr] * 10), ctypes.c_float, ptr, ptr, ptr]
+        run.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_bool, *([ptr] * 7), ctypes.c_float, ptr, ptr, ptr]
         run.restype = None
         check(run)
 

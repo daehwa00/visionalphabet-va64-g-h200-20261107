@@ -299,7 +299,7 @@ def _compile_ptx(
     return _compile_source(capability, source)
 
 
-def _compile_source(capability: tuple[int, int], source: str) -> ct.Array:
+def _compile_source(capability: tuple[int, int], source: str, *, fmad: bool = True) -> ct.Array:
     nvrtc = _nvrtc()
     program = ct.c_void_p()
     _check_nvrtc(
@@ -318,6 +318,7 @@ def _compile_source(capability: tuple[int, int], source: str) -> ct.Array:
         (b"--gpu-architecture=compute_90a" if capability == (9, 0) else
          f"--gpu-architecture=compute_{capability[0]}{capability[1]}".encode()),
         b"--std=c++17",
+        *([] if fmad else [b"--fmad=false"]),
         *(f"--include-path={path}".encode() for path in _include_dirs()),
     ]
     options = (ct.c_char_p * len(flags))(*flags)

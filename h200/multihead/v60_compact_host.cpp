@@ -68,12 +68,11 @@ extern "C" void compact_observable_adjoint(int modes, float epsilon, const Packe
 
 // Host-only indexing and arithmetic oracle for the tiled CUDA forward.
 extern "C" void compact_host(
-    int length, int heads, bool coarse, const Packed* drive, const float* gain, const float* positive_table,
-    const float* controller, const float* bias, const float* cap, const float* basis_values,
-    const float* poles, const float* weights, const float* reference_controls, float eps,
+    int length, int heads, bool coarse, const Packed* drive, const float* gain, const float* positive,
+    const float* factors, const float* basis_values, const float* poles, const float* weights, float eps,
     Packed* samples, float* projection,
     float* result) {
-    const Parameters params{drive, gain, positive_table, controller, bias, cap, basis_values, poles, weights};
+    const Parameters params{drive, gain, positive, factors, basis_values, poles, weights};
     const int width = coarse ? length / 2 : length;
     const int pixels = width * width;
     const int modes = 2 * heads;
@@ -89,16 +88,8 @@ extern "C" void compact_host(
                 state = {};
             for (int t = 0; t < length; ++t) {
                 int y = yrev ? length - 1 - t : t;
-                for (int x = 0; x < length; ++x) {
+                for (int x = 0; x < length; ++x)
                     row[x] = prepare(params, y * length + x, head, heads, basis);
-                    if (reference_controls) {
-                        const float* control = reference_controls + ((y * length + x) * heads + head) * 8;
-                        for (int axis = 0; axis < 2; ++axis) {
-                            const float* c = control + axis * 4;
-                            row[x].axis[axis] = {c[0], c[1], c[2], c[3]};
-                        }
-                    }
-                }
                 for (int xrev = 0; xrev < 2; ++xrev) {
                     Matrix state{};
                     for (int s = 0; s < length; ++s) {

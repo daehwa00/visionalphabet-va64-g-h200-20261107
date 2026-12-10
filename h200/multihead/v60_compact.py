@@ -1,0 +1,239 @@
+"""Packed diagonal Early transport and ordered batch-slab adjoints."""
+
+import ctypes as ct
+from functools import cache, partial
+from pathlib import Path
+
+import torch
+from torch import Tensor
+from torch.func import vjp
+from torch.library import custom_op
+
+from alphabet.cuda_nvrtc import _CudaModule
+from alphabet.fused_stem_ops import _compile_source
+from alphabet.nambu_readout import coefficients, components
+from transport import add, conj, matrix_product, mul
+from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
+
+ADJOINT_BATCH = 8
+SCRATCH = {(56, False): 58240, (56, True): 20160, (28, False): 16576, (28, True): 6944}
+
+
+def pack_observable(layer):
+    ar, ai, ore, oim = layer.observable_parameters()
+    return torch.cat((ar, ai, layer.conj_anchor_re, layer.conj_anchor_im,
+                      layer.vacuum_re[None], layer.vacuum_im[None],
+                      ore.flatten(1).T, oim.flatten(1).T,
+                      *coefficients(layer.bogoliubov_re, layer.bogoliubov_im)))
+
+
+def polar_factors(xi, phase):
+    return xi.exp(), (-xi).exp(), phase.cos(), phase.sin()
+
+
+def write_source(direction, positive, gain):
+    radius = (positive.square() + direction.square().sum(-1) + 1e-12).sqrt()
+    midpoint = .5 * (gain * radius - 1)
+    x, y, z = (direction * (.5 * gain).unsqueeze(-1)).unbind(-1)
+    zero = torch.zeros_like(x)
+    return (midpoint + z, zero), (x, -y), (x, y), (midpoint - z, zero)
+
+
+def basis_entries(basis):
+    return tuple(zip(*(part.unbind(-1) for part in basis.unflatten(-1, (4, 2)).unbind(-1)),
+                     strict=True))
+
+
+def hermitian(frame):
+    return tuple(conj(frame[i]) for i in (0, 2, 1, 3))
+
+
+def coefficient_planes(factors, pole):
+    exp, inv, cosine, sine = factors.unbind(-1)
+    zero = torch.zeros_like(sine)
+    real = torch.stack((exp, cosine, cosine, inv), -1)
+    imag = torch.stack((zero, -sine, sine, zero), -1)
+    forward = mul(pole, (real, imag))
+    reverse = mul(conj(pole), (real, torch.stack((zero, sine, -sine, zero), -1)))
+    return tuple(torch.stack(p) for p in zip(forward, reverse, strict=True))
+
+
+def horizontal_operands(direction, positive, gain, factors, basis, poles):
+    frame = basis_entries(basis)
+    rotated = matrix_product(matrix_product(hermitian(frame), write_source(direction, positive, gain), 2), frame, 2)
+    real, imag = (torch.stack(p, -1) for p in zip(*rotated, strict=True))
+    ar, ai, br, bi = poles.unbind(0)
+    u = mul((br, bi), (real, imag)), mul((br, -bi), (real, imag))
+    return *coefficient_planes(factors, (ar, ai)), *(torch.stack(p) for p in zip(*u, strict=True))
+
+
+def vertical_operands(hr, hi, factors, poles):
+    ar, ai, br, bi = poles.unbind(0)
+    u = tuple(mul((br, -bi if d >= 2 else bi), (hr[d % 2], hi[d % 2])) for d in range(4))
+    return *coefficient_planes(factors, (ar, ai)), *(torch.stack(p) for p in zip(*u, strict=True))
+
+
+def project_readout(vr, vi, basis, weights, eps, coarse, dtype):
+    basis = basis_entries(basis)
+    entries = tuple(zip(*((v.movedim(0, 3)).unbind(-1) for v in (vr, vi)), strict=True))
+    left = matrix_product(basis, entries, 2)
+    right = hermitian(basis)
+
+    def entry(row, column):
+        return add(mul(left[2 * row], right[column]), mul(left[2 * row + 1], right[column + 2]))
+
+    upper, cross, lower = entry(0, 0), entry(0, 1), entry(1, 1)
+    packed = torch.cat((torch.stack((upper[0], cross[0]), -1).flatten(-2),
+                        torch.stack((lower[0], cross[1]), -1).flatten(-2)), -1).to(dtype).float()
+    modes = weights.size(-1)
+    ore = weights[18:34].T.reshape(modes, 4, 4)
+    oim = weights[34:50].T.reshape(modes, 4, 4)
+    vacuum = tuple(weights[16:18].unbind(0))
+    _, _, _, (lr, li), (qr, qi) = components(
+        packed, (), (weights[:4], weights[4:8], ore, oim),
+        (weights[8:12], weights[12:16]), vacuum,
+        (weights[50:54], weights[54:58], weights[58:62]), eps, False,
+    )
+    result = torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
+    return result if coarse else result.to(dtype)
+
+
+def reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, dtype):
+    x, y = factors.unbind(-2)
+    px, py = poles.unbind(0)
+    hr, hi = paired_scan(*horizontal_operands(direction, positive, gain, x, basis, px), 2)
+    vr, vi = paired_scan(*vertical_operands(hr, hi, y, py), 1, coarse)
+    return project_readout(vr, vi, basis, weights, eps, coarse, dtype)
+
+
+def scan_pullback(args, states, incoming, axis, coarse):
+    if args[0].is_cuda:
+        return adjoint_with_states(*args[:2], states, *incoming, axis, coarse)
+    _, pullback = vjp(partial(paired_reference, axis=axis, coarse=coarse), *args)
+    return pullback(incoming)
+
+
+def coarse_quadrants(fields):
+    return tuple(torch.stack(tuple(plane[d, :, 1 - d // 2::2, 1 - d % 2::2]
+                                   for d in range(4))) for plane in fields)
+
+
+def slab_adjoint(direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, dtype):
+    x, y = factors.unbind(-2)
+    px, py = poles.unbind(0)
+    horizontal, source_vjp = vjp(horizontal_operands, direction, positive, gain, x, basis, px)
+    hr, hi = h_states = paired_scan(*horizontal, 2)
+    vertical, h_vjp = vjp(vertical_operands, hr, hi, y, py)
+    v_states = paired_scan(*vertical, 1)
+    vr, vi = coarse_quadrants(v_states) if coarse else v_states
+    _, readout_vjp = vjp(partial(project_readout, eps=eps, coarse=coarse, dtype=dtype),
+                         vr, vi, basis, weights)
+    dvr, dvi, read_basis, dw = readout_vjp(grad)
+    dhr, dhi, dy, dpy = h_vjp(scan_pullback(vertical, v_states, (dvr, dvi), 1, coarse))
+    dr, dp, dg, dx, source_basis, dpx = source_vjp(scan_pullback(horizontal, h_states, (dhr, dhi), 2, False))
+    return dr, dp, dg, torch.stack((dx, dy), -2), source_basis + read_basis, torch.stack((dpx, dpy)), dw
+
+
+def rematerialized_adjoint(direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, dtype,
+                           batch=ADJOINT_BATCH):
+    site_gradients = []
+    db, dp, dw = torch.zeros_like(basis), torch.zeros_like(poles), torch.zeros_like(weights)
+    for inputs in zip(*(value.split(batch) for value in (direction, positive, gain, factors, grad)), strict=True):
+        r, a, g, f, d = inputs
+        sr, sa, sg, sf, cb, cp, cw = slab_adjoint(r, a, g, f, basis, poles, weights, d, eps, coarse, dtype)
+        site_gradients.append((sr, sa, sg, sf))
+        db, dp, dw = db + cb, dp + cp, dw + cw
+    return *(torch.cat(values) for values in zip(*site_gradients, strict=True)), db, dp, dw
+
+
+@custom_op("alphabet::v60_compact_early_backward", mutates_args={}, device_types=("cpu", "cuda"))
+def _backward(direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
+              poles: Tensor, weights: Tensor, grad: Tensor, eps: float, coarse: bool,
+              packed: bool) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    dtype = torch.bfloat16 if packed else torch.float32
+    result = rematerialized_adjoint(direction, positive, gain, factors, basis,
+                                    poles, weights, grad, eps, coarse, dtype)
+    return tuple(t.contiguous() for t in result)
+
+
+@_backward.register_fake
+def _fake_backward(direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, packed):
+    return tuple(torch.empty_like(t, memory_format=torch.contiguous_format)
+                 for t in (direction, positive, gain, factors, basis, poles, weights))
+
+
+@cache
+def _module(device):
+    folder = Path(__file__).parent
+    header = (folder / "v60_compact_forward.h").read_text()
+    body = (folder / "v60_compact_forward.cu").read_text().split("\n", 1)[1]
+    image = _compile_source(torch.cuda.get_device_capability(device), header + "\n" + body, fmad=False)
+    return _CudaModule(image, device)
+
+
+def _layout(drive, coarse):
+    b, h, w, channels = drive.shape
+    scale = 2 if coarse else 1
+    return b, h // scale, w // scale, channels // 2
+
+
+def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, coarse):
+    b, oh, ow, modes = _layout(drive, coarse)
+    length = drive.size(1)
+    scratch = SCRATCH[length, coarse]
+    result = drive.new_empty((b, oh, ow, 2 * modes), dtype=torch.float32 if coarse else drive.dtype)
+    pixels = b * oh * ow
+    partials = weights.new_empty((pixels, modes, 5))
+    device = drive.get_device()
+    with torch.cuda.device(device):
+        module = _module(device)
+        stream = torch.cuda.current_stream(device).cuda_stream
+        suffix = "fp32" if coarse else "bf16"
+        scan, finish = f"compact_scan_{length}_{int(coarse)}", f"compact_finish_{modes}_{suffix}"
+        if scan not in module.functions:
+            module.load_function(scan, scratch)
+        if finish not in module.functions:
+            module.load_function(finish, 0)
+        packed = tuple(t.contiguous() for t in (drive, gain, positive, factors, basis, poles, weights))
+        ptrs = [ct.c_void_p(t.data_ptr()) for t in (*packed, partials)]
+        module.launch(scan, (b, modes // 2, 1), (64, 1, 1), scratch, stream, ptrs)
+        module.launch(finish, (pixels, 1, 1), (modes, 1, 1), 0, stream,
+                      [ct.c_void_p(partials.data_ptr()), ct.c_float(eps), ct.c_void_p(result.data_ptr())])
+    return result
+
+
+@custom_op("alphabet::v60_compact_early", mutates_args={}, device_types="cuda")
+def _compact(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
+             poles: Tensor, weights: Tensor, eps: float, coarse: bool) -> Tensor:
+    return launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, coarse)
+
+
+@_compact.register_fake
+def _fake(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
+    b, oh, ow, modes = _layout(drive, coarse)
+    return drive.new_empty((b, oh, ow, 2 * modes), dtype=torch.float32 if coarse else drive.dtype)
+
+
+@_compact.register_kernel("cpu")
+def _cpu(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
+    return reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, drive.dtype)
+
+
+def _save(ctx, inputs, output):
+    drive, direction, positive, gain, factors, basis, poles, weights, ctx.eps, ctx.coarse = inputs
+    ctx.packed = drive.dtype == torch.bfloat16
+    ctx.save_for_backward(direction, positive, gain, factors, basis, poles, weights)
+
+
+def _grad(ctx, grad):
+    return (None, *_backward(*ctx.saved_tensors, grad, ctx.eps, ctx.coarse, ctx.packed), None, None)
+
+
+_compact.register_autograd(_grad, setup_context=_save)
+
+
+def compact(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
+    supported = (drive.size(1), drive.size(-1)) in ((56, 64), (28, 128))
+    if drive.is_cuda and drive.dtype == torch.bfloat16 and drive.size(1) == drive.size(2) and supported:
+        return _compact(drive.detach(), direction, positive, gain, factors, basis, poles, weights, eps, coarse)
+    return reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, drive.dtype)

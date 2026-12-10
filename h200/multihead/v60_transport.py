@@ -9,10 +9,11 @@ from torch.utils.checkpoint import checkpoint
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
 from alphabet.nambu_readout import apply as nambu_readout
 from alphabet.packed_execution import weighted_s2d_packed
-from lorentz import (collapse_lanes, generators, late_lanes, packed_early, permute_entries,
+from lorentz import (CENTER, collapse_lanes, generators, late_lanes, packed_early, permute_entries,
                      source_entries, states, zoh)
 from pure_relation import DIRECTIONS
 from transport import add, conj, congruence, lorentz, matrix_product, mul, pair, pauli, unitary
+from v60_compact import compact, pack_observable, polar_factors
 from v60_matrix_cuda import matrix_affine
 from v60_paired_cuda import paired_scan
 from v60_scalar_cuda import scalar_affine
@@ -178,8 +179,7 @@ def diagonal_sweep(inputs, pole, weights, raw, decay, dim, reverse):
 def paired_diagonal(inputs, poles, weights, raw, axes, *, coarse):
     def coefficients(axis):
         xi, rotation, _ = controls(raw[axis], axes[axis][0])
-        cosine, sine = rotation.cos(), rotation.sin()
-        exp, inv = xi.exp(), (-xi).exp()
+        exp, inv, cosine, sine = polar_factors(xi, rotation)
         zero = torch.zeros_like(exp)
         real = torch.stack((exp, cosine, cosine, inv), -1)
         plus = torch.stack((zero, -sine, sine, zero), -1)
@@ -319,14 +319,34 @@ def early_memory(block, scan, drive, gain, coarse):
     return _early_memory(block, scan, drive, gain, coarse, readout)
 
 
+def compact_inputs(controller, drive, gain, axes, readout):
+    raw = drive.float()
+    re, im = (plane.unflatten(-1, (-1, 2)) for plane in raw.chunk(2, -1))
+    a, c = re.unbind(-1)
+    b, d = im.unbind(-1)
+    positive = torch.nn.functional.softplus(a + CENTER)
+    direction = torch.stack((b, c, d), -1)
+    features, _ = bounded_source(positive, direction)
+    coordinates = controller(features).unflatten(-1, (2, 2)).unbind(-2)
+    packed_factors = []
+    for coords, axis in zip(coordinates, axes, strict=True):
+        xi, phase, _ = controls(coords, axis[0])
+        packed_factors.append(torch.stack(polar_factors(xi, phase), -1))
+    factors = torch.stack(packed_factors, -2)
+    basis = unitary(.5 * controller.axis, global_phase=False, reverse=False)
+    basis = torch.stack(tuple(x for entry in basis for x in entry), -1)
+    poles, weights = scan_coefficients(axes)
+    packed_poles = torch.stack(tuple(torch.stack((*p, *w)) for p, w in zip(poles, weights, strict=True)))
+    return direction, positive, gain, factors, basis, packed_poles, pack_observable(readout)
+
+
 def _early_memory(block, scan, drive, gain, coarse, readout):
-    centered, (positive, _, _, direction), _ = source_entries(drive, gain, None)
     axes = generators(scan, early=True, full_carrier=True)
     controller = getattr(block, "v60_transport", None)
     if controller is not None and controller.kind == "diagonal":
-        fields = _packed_diagonal_early(controller, centered, positive, direction, axes, coarse)
-        # Keep the basis and observable in the same compiler region.
-        return nambu_readout(readout, fields.to(drive.dtype), fuse_with_producer=True)
+        args = compact_inputs(controller, drive, gain, axes, readout)
+        return compact(drive, *args, readout.channel_rms_epsilon, coarse)
+    centered, (positive, _, _, direction), _ = source_entries(drive, gain, None)
     fields = allstage_fields(controller, centered, positive, direction, axes,
                              early=True, coarse=coarse)
     return nambu_readout(readout, packed_early(fields).to(drive.dtype), fuse_with_producer=True)

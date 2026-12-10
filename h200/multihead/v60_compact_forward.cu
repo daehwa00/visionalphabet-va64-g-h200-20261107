@@ -12,6 +12,12 @@ template<int L, bool Coarse> struct Scratch {
     Samples north_row[width][2];
 };
 
+static_assert(sizeof(Scratch<56, false>) == 58240);
+static_assert(sizeof(Scratch<56, true>) == 20160);
+static_assert(sizeof(Scratch<28, false>) == 16576);
+static_assert(sizeof(Scratch<28, true>) == 6944);
+static_assert(sizeof(Partial) == 5 * sizeof(float));
+
 template<int L, int Heads, bool Coarse>
 __device__ void scan(const Parameters& params, Partial* partials,
                      Scratch<L, Coarse>& scratch) {
@@ -108,11 +114,11 @@ __device__ void reduce(const Partial* partials, float eps, Output* output) {
 // and compile with contraction disabled to preserve recurrence arithmetic.
 #define FORWARD(L, H, C) \
 extern "C" __global__ void compact_scan_##L##_##C( \
-    const Packed* drive, const float* gain, const float* positive_table, const float* controller, const float* bias, \
-    const float* cap, const float* basis, const float* poles, const float* weights, Partial* partials) { \
+    const Packed* drive, const float* gain, const float* positive, const float* factors, \
+    const float* basis, const float* poles, const float* weights, Partial* partials) { \
     extern __shared__ __align__(16) unsigned char shared[]; \
     auto& scratch = *reinterpret_cast<Scratch<L, C>*>(shared); \
-    scan<L, H, C>({drive, gain, positive_table, controller, bias, cap, basis, poles, weights}, partials, scratch); \
+    scan<L, H, C>({drive, gain, positive, factors, basis, poles, weights}, partials, scratch); \
 }
 FORWARD(56, 16, 0)
 FORWARD(56, 16, 1)
