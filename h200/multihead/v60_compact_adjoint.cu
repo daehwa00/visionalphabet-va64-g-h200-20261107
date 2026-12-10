@@ -150,6 +150,23 @@ __device__ __forceinline__ WriteGradient pull_write(
 }
 
 template<int L, int Heads>
+__device__ void horizontal_replay(const Parameters& p, Matrix* horizontal) {
+    int b = blockIdx.x, y = blockIdx.y, h = threadIdx.x % Heads, reverse = threadIdx.x / Heads;
+    const Matrix basis = load_basis(p, h);
+    Matrix carry{};
+    for (int t = 0; t < L; ++t) {
+        int x = reverse ? L - 1 - t : t;
+        int pixel = (b * L + y) * L + x, site = pixel * Heads + h;
+        Site local = prepare(p, pixel, h, Heads, basis);
+        #pragma unroll
+        for (int lane = 0; lane < 4; ++lane)
+            carry.e[lane] = advance(p, local.axis[0], 0, reverse, h, Heads, lane,
+                                    carry.e[lane], local.write.e[lane]);
+        horizontal[2 * site + reverse] = carry;
+    }
+}
+
+template<int L, int Heads>
 __device__ void horizontal_backward(const Parameters& p, const Matrix* horizontal, const Matrix* dh,
     float* direction, float* positive, float* gain, float* df, float* parameters) {
     int b = blockIdx.x, y = blockIdx.y, h = threadIdx.x;
@@ -196,6 +213,16 @@ VERTICAL(56, 16, 1)
 VERTICAL(28, 32, 0)
 VERTICAL(28, 32, 1)
 #undef VERTICAL
+
+#define REPLAY(L, H) \
+extern "C" __global__ void compact_horizontal_replay_##L( \
+    const Packed* drive, const float* gain, const float* positive, const float* factors, \
+    const float* basis, const float* poles, Matrix* horizontal) { \
+    horizontal_replay<L, H>({drive, gain, positive, factors, basis, poles, nullptr}, horizontal); \
+}
+REPLAY(56, 16)
+REPLAY(28, 32)
+#undef REPLAY
 
 #define HORIZONTAL(L, H) \
 extern "C" __global__ void compact_horizontal_backward_##L( \

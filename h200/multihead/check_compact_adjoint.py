@@ -86,7 +86,7 @@ def check_launch_contract():
         width = length // 2 if coarse else length
         modes = 2 * heads
         expected = [
-            (f"compact_scan_{length}_{int(coarse)}", (b, heads, 1), (64, 1, 1), scratch, 8),
+            (f"compact_scan_{length}_{int(coarse)}", (b, heads, 1), (64, 1, 1), scratch, 9),
             (f"compact_finish_{modes}_{'fp32' if coarse else 'bf16'}",
              (b * width * width, 1, 1), (modes, 1, 1), 0, 3),
         ]
@@ -102,9 +102,10 @@ def check_launch_contract():
               patch.object(v60_compact, "_ensure_context"),
               patch.object(torch.cuda, "device", return_value=nullcontext()),
               patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=17))):
-            out = v60_compact.launch_compact(*args, 1e-6, coarse)
+            out, projection = v60_compact.launch_compact(*args, 1e-6, coarse)
         assert calls == expected and out.shape == (b, width, width, 2 * modes)
         assert out.dtype == (torch.float32 if coarse else torch.bfloat16)
+        assert projection.shape == (b, width, width, 4, 2 * modes)
     print("All four mocked launch shapes, pointer counts, shared-memory sizes and output dtypes passed")
 
 

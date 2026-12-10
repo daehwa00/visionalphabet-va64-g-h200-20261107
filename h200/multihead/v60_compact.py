@@ -149,10 +149,11 @@ def rematerialized_adjoint(direction, positive, gain, factors, basis, poles, wei
 
 @custom_op("alphabet::v60_compact_early_backward", mutates_args={}, device_types=("cpu", "cuda"))
 def _backward(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
-              poles: Tensor, weights: Tensor, grad: Tensor, eps: float, coarse: bool,
+              poles: Tensor, weights: Tensor, projection: Tensor, grad: Tensor, eps: float, coarse: bool,
               packed: bool) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
     if drive.is_cuda:
-        return native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse)
+        return native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights,
+                              projection, grad, eps, coarse)
     dtype = torch.bfloat16 if packed else torch.float32
     result = rematerialized_adjoint(direction, positive, gain, factors, basis,
                                     poles, weights, grad, eps, coarse, dtype)
@@ -160,7 +161,8 @@ def _backward(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, 
 
 
 @_backward.register_fake
-def _fake_backward(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, packed):
+def _fake_backward(drive, direction, positive, gain, factors, basis, poles, weights, projection, grad,
+                   eps, coarse, packed):
     return tuple(torch.empty_like(t, memory_format=torch.contiguous_format)
                  for t in (direction, positive, gain, factors, basis, poles, weights))
 
@@ -186,6 +188,7 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
     length = drive.size(1)
     scratch = SCRATCH[length, coarse]
     result = drive.new_empty((b, oh, ow, 2 * modes), dtype=torch.float32 if coarse else drive.dtype)
+    projection = drive.new_empty((b, oh, ow, 4, 2 * modes))
     pixels = b * oh * ow
     partials = weights.new_empty((pixels, modes, 5))
     device = drive.get_device()
@@ -200,22 +203,20 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
         if finish not in module.functions:
             module.load_function(finish, 0)
         packed = tuple(t.contiguous() for t in (drive, gain, positive, factors, basis, poles, weights))
-        ptrs = [ct.c_void_p(t.data_ptr()) for t in (*packed, partials)]
+        ptrs = [ct.c_void_p(t.data_ptr()) for t in (*packed, partials, projection)]
         module.launch(scan, (b, modes // 2, 1), (64, 1, 1), scratch, stream, ptrs)
         module.launch(finish, (pixels, 1, 1), (modes, 1, 1), 0, stream,
                       [ct.c_void_p(partials.data_ptr()), ct.c_float(eps), ct.c_void_p(result.data_ptr())])
-    return result
+    return result, projection
 
 
-def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse):
+def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, projection, grad, eps, coarse):
     b, oh, ow, modes = _layout(drive, coarse)
     length, heads = drive.size(1), modes // 2
-    scratch = SCRATCH[length, coarse]
     drive, gain, positive, factors, basis, poles, weights = (
         tensor.contiguous() for tensor in (drive, gain, positive, factors, basis, poles, weights)
     )
     history = factors.new_empty((b, length, length, heads, 2, 8))
-    projection = drive.new_empty((b, oh, ow, 4, 2 * modes))
     device = drive.get_device()
     with torch.cuda.device(device):
         module = _module(device)
@@ -228,8 +229,8 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
             module.launch(name, grid, (threads, 1, 1), shared, stream,
                           [ct.c_void_p(t.data_ptr()) for t in tensors])
 
-        launch(f"compact_replay_{length}_{int(coarse)}", (b, heads, 1), 64, scratch,
-               (drive, gain, positive, factors, basis, poles, projection, history))
+        launch(f"compact_horizontal_replay_{length}", (b, length, 1), 2 * heads, 0,
+               (drive, gain, positive, factors, basis, poles, history))
         projected_gradient, dw = readout_backward(projection, weights, grad.float(), modes, eps, False)
         del projection
         dh = torch.empty_like(history)
@@ -251,37 +252,50 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
 
 
 @custom_op("alphabet::v60_compact_early", mutates_args={}, device_types="cuda")
-def _compact(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
-             poles: Tensor, weights: Tensor, eps: float, coarse: bool) -> Tensor:
+def _compact_op(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
+                poles: Tensor, weights: Tensor, eps: float, coarse: bool) -> tuple[Tensor, Tensor]:
     return launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, coarse)
 
 
-@_compact.register_fake
+@_compact_op.register_fake
 def _fake(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
     b, oh, ow, modes = _layout(drive, coarse)
-    return drive.new_empty((b, oh, ow, 2 * modes), dtype=torch.float32 if coarse else drive.dtype)
+    return (drive.new_empty((b, oh, ow, 2 * modes), dtype=torch.float32 if coarse else drive.dtype),
+            drive.new_empty((b, oh, ow, 4, 2 * modes)))
 
 
-@_compact.register_kernel("cpu")
+@_compact_op.register_kernel("cpu")
 def _cpu(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
-    return reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, drive.dtype)
+    _, projection = _fake(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse)
+    output = reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, drive.dtype)
+    return output, projection
 
 
 def _save(ctx, inputs, output):
     drive, direction, positive, gain, factors, basis, poles, weights, ctx.eps, ctx.coarse = inputs
     ctx.packed = drive.dtype == torch.bfloat16
-    ctx.save_for_backward(drive, direction, positive, gain, factors, basis, poles, weights)
+    ctx.mark_non_differentiable(output[1])
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(drive, direction, positive, gain, factors, basis, poles, weights, output[1])
 
 
-def _grad(ctx, grad):
+def _grad(ctx, grad, _projection_grad):
     return (None, *_backward(*ctx.saved_tensors, grad, ctx.eps, ctx.coarse, ctx.packed), None, None)
 
 
-_compact.register_autograd(_grad, setup_context=_save)
+_compact_op.register_autograd(_grad, setup_context=_save)
+
+
+def _compact(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
+    return _compact_op(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse)[0]
+
+
+def supports_compact(drive):
+    supported = (drive.size(1), drive.size(-1)) in ((56, 64), (28, 128))
+    return drive.is_cuda and drive.dtype == torch.bfloat16 and drive.size(1) == drive.size(2) and supported
 
 
 def compact(drive, direction, positive, gain, factors, basis, poles, weights, eps, coarse):
-    supported = (drive.size(1), drive.size(-1)) in ((56, 64), (28, 128))
-    if drive.is_cuda and drive.dtype == torch.bfloat16 and drive.size(1) == drive.size(2) and supported:
+    if supports_compact(drive):
         return _compact(drive.detach(), direction, positive, gain, factors, basis, poles, weights, eps, coarse)
     return reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, drive.dtype)

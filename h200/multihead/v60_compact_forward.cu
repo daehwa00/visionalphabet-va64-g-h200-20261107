@@ -18,9 +18,9 @@ static_assert(sizeof(Scratch<28, false>) == 16576);
 static_assert(sizeof(Scratch<28, true>) == 6944);
 static_assert(sizeof(Partial) == 5 * sizeof(float));
 
-template<int L, int Heads, bool Coarse, bool Replay = false>
+template<int L, int Heads, bool Coarse>
 __device__ void scan(const Parameters& params, Partial* partials,
-                     Scratch<L, Coarse>& scratch, Packed* packed = nullptr, Matrix* history = nullptr) {
+                     Scratch<L, Coarse>& scratch, Packed* packed) {
     constexpr int out = Scratch<L, Coarse>::width;
     const int b = blockIdx.x, head = blockIdx.y, x = threadIdx.x;
     const Matrix basis = load_basis(params, head);
@@ -43,14 +43,6 @@ __device__ void scan(const Parameters& params, Partial* partials,
                 }
             }
             __syncthreads();
-            if constexpr (Replay) {
-                if (!reverse_y && x < L) {
-                    int site = ((b * L + y) * L + x) * Heads + head;
-                    history[2 * site] = scratch.horizontal[0][x];
-                    history[2 * site + 1] = scratch.horizontal[1][x];
-                }
-            }
-
             Samples fields[4];
             bool row_selected = !Coarse || y % 2 == 1 - reverse_y;
             if (x < L) {
@@ -81,19 +73,16 @@ __device__ void scan(const Parameters& params, Partial* partials,
                     if (Coarse)
                         fields[d + 2] = scratch.north_row[x][d];
                 }
-                if constexpr (Replay) {
-                    for (int d = 0; d < 4; ++d) {
-                        Packed* target = packed + (pixel * 4 + d) * 4 * Heads + 2 * head;
-                        target[0] = fields[d].entry[0];
-                        target[1] = fields[d].entry[1];
-                        target[2 * Heads] = fields[d].entry[2];
-                        target[2 * Heads + 1] = fields[d].entry[3];
-                    }
-                } else {
-                    for (int lane = 0; lane < 2; ++lane) {
-                        int mode = head * 2 + lane;
-                        partials[pixel * 2 * Heads + mode] = observable(params, fields, mode, 2 * Heads);
-                    }
+                for (int d = 0; d < 4; ++d) {
+                    Packed* target = packed + (pixel * 4 + d) * 4 * Heads + 2 * head;
+                    target[0] = fields[d].entry[0];
+                    target[1] = fields[d].entry[1];
+                    target[2 * Heads] = fields[d].entry[2];
+                    target[2 * Heads + 1] = fields[d].entry[3];
+                }
+                for (int lane = 0; lane < 2; ++lane) {
+                    int mode = head * 2 + lane;
+                    partials[pixel * 2 * Heads + mode] = observable(params, fields, mode, 2 * Heads);
                 }
             }
             __syncthreads();
@@ -132,10 +121,10 @@ __device__ void reduce(const Partial* partials, float eps, Output* output) {
 #define FORWARD(L, H, C) \
 extern "C" __global__ void compact_scan_##L##_##C( \
     const Packed* drive, const float* gain, const float* positive, const float* factors, \
-    const float* basis, const float* poles, const float* weights, Partial* partials) { \
+    const float* basis, const float* poles, const float* weights, Partial* partials, Packed* projected) { \
     extern __shared__ __align__(16) unsigned char shared[]; \
     auto& scratch = *reinterpret_cast<Scratch<L, C>*>(shared); \
-    scan<L, H, C>({drive, gain, positive, factors, basis, poles, weights}, partials, scratch); \
+    scan<L, H, C>({drive, gain, positive, factors, basis, poles, weights}, partials, scratch, projected); \
 }
 FORWARD(56, 16, 0)
 FORWARD(56, 16, 1)
@@ -155,17 +144,3 @@ extern "C" __global__ void compact_finish_##M##_fp32(const Partial* p, float eps
 FINISH(32)
 FINISH(64)
 #undef FINISH
-
-#define REPLAY(L, H, C) \
-extern "C" __global__ void compact_replay_##L##_##C( \
-    const Packed* drive, const float* gain, const float* positive, const float* factors, \
-    const float* basis, const float* poles, Packed* packed, Matrix* history) { \
-    extern __shared__ __align__(16) unsigned char shared[]; \
-    auto& scratch = *reinterpret_cast<Scratch<L, C>*>(shared); \
-    scan<L, H, C, true>({drive, gain, positive, factors, basis, poles, nullptr}, nullptr, scratch, packed, history); \
-}
-REPLAY(56, 16, 0)
-REPLAY(56, 16, 1)
-REPLAY(28, 32, 0)
-REPLAY(28, 32, 1)
-#undef REPLAY

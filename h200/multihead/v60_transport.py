@@ -13,7 +13,7 @@ from lorentz import (CENTER, collapse_lanes, generators, late_lanes, packed_earl
                      source_entries, states, zoh)
 from pure_relation import DIRECTIONS
 from transport import add, conj, congruence, lorentz, matrix_product, mul, pair, pauli, unitary
-from v60_compact import compact, pack_observable, polar_factors
+from v60_compact import compact, pack_observable, polar_factors, supports_compact
 from v60_matrix_cuda import matrix_affine
 from v60_paired_cuda import paired_scan
 from v60_scalar_cuda import scalar_affine
@@ -313,7 +313,8 @@ def early_memory(block, scan, drive, gain, coarse):
         return torch.cat([checkpoint(_early_memory, block, scan, d, g, coarse, readout,
                                      use_reentrant=False, preserve_rng_state=False)
                           for d, g in zip(drive.split(128), gain.split(128), strict=True)])
-    if getattr(block, "v60_transport", None) is not None:
+    controller = getattr(block, "v60_transport", None)
+    if controller is not None and not (controller.kind == "diagonal" and supports_compact(drive)):
         return checkpoint(_early_memory, block, scan, drive, gain, coarse, readout,
                           use_reentrant=False, preserve_rng_state=False)
     return _early_memory(block, scan, drive, gain, coarse, readout)
