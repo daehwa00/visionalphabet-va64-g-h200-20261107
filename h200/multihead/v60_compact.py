@@ -194,6 +194,11 @@ def _readout_stream(device):
     return torch.cuda.Stream(device=device)
 
 
+@cache
+def _transport_stream(device):
+    return torch.cuda.Stream(device=device)
+
+
 def _layout(drive, coarse):
     b, h, w, channels = drive.shape
     scale = 2 if coarse else 1
@@ -241,7 +246,9 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
         _ensure_context(module.driver, device)
         main = torch.cuda.current_stream(device)
         readout = _readout_stream(device)
+        alternate = _transport_stream(device)
         readout.wait_stream(main)
+        alternate.wait_stream(main)
 
         def launch(name, grid, threads, tensors, scalar_args=()):
             if name not in module.functions:
@@ -258,15 +265,22 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
             return dx, d_weights, ready
 
         pending = read_projection(slabs[0][4], slabs[0][5])
+        parameter_gradients = []
         for index, slab in enumerate(slabs):
             x, a, g, f, _, _, dr, da, dg, df = slab
             dx, cw, ready = pending
             if index + 1 < len(slabs):
                 following = slabs[index + 1]
                 pending = read_projection(following[4], following[5])
-            cb, cp = native_transport_adjoint(launch, main, ready, x, a, g, f, basis, poles,
-                                              dx, coarse, dr, da, dg, df)
-            cw.record_stream(main)
+            stream = alternate if index % 2 else main
+            with torch.cuda.stream(stream):
+                cb, cp = native_transport_adjoint(launch, stream, ready, x, a, g, f, basis, poles,
+                                                  dx, coarse, dr, da, dg, df)
+            parameter_gradients.append((cb, cp, cw))
+        main.wait_stream(alternate)
+        for cb, cp, cw in parameter_gradients:
+            for value in (cb, cp, cw):
+                value.record_stream(main)
             db, dp, dw = db + cb, dp + cp, dw + cw
     return *sites, db, dp, dw
 
