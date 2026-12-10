@@ -52,7 +52,7 @@ def components(source, channel, obs, anti, vacuum, squeeze, eps, grouped):
     return (u,v), (x,y), power, (lr,li), (qr,qi)
 
 
-def apply(layer, source, grouped=False):
+def apply(layer, source, grouped=False, *, fuse_with_producer=False):
     modes = layer.vacuum_re.numel()
     if grouped:
         if modes != 128 or source.ndim < 4 or source.shape[0] != 4 or source.shape[-2:] != (4,64):
@@ -66,7 +66,7 @@ def apply(layer, source, grouped=False):
         squeeze = coefficients(layer.bogoliubov_re, layer.bogoliubov_im)
         eps = layer.channel_rms_epsilon
         channel = (layer.channel_delta_re, layer.channel_delta_im) if hasattr(layer, "channel_delta_re") else ()
-        if (source.is_cuda and source.is_contiguous() and source.dtype in nambu_cuda.TYPES
+        if (not fuse_with_producer and source.is_cuda and source.is_contiguous() and source.dtype in nambu_cuda.TYPES
                 and vacuum[0].dtype == torch.float32 and modes in (32, 64, 128)
                 and 0 < source.numel() < 2**31):
             if channel:

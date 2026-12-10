@@ -7,11 +7,13 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
+from alphabet.nambu_readout import apply as nambu_readout
 from alphabet.packed_execution import weighted_s2d_packed
 from lorentz import (collapse_lanes, generators, late_lanes, packed_early, source_entries, states, zoh)
 from pure_relation import DIRECTIONS
-from transport import add, conj, congruence, lorentz, mul, pair, pauli, unitary
+from transport import add, conj, congruence, lorentz, matrix_product, mul, pair, pauli, unitary
 from v60_matrix_cuda import matrix_affine
+from v60_paired_cuda import paired_scan
 from v60_scalar_cuda import scalar_affine
 
 
@@ -172,6 +174,29 @@ def diagonal_sweep(inputs, pole, weights, raw, decay, dim, reverse):
     return scalar_affine(*coefficients, *weighted, dim, reverse)
 
 
+def paired_diagonal(inputs, poles, weights, raw, axes, *, coarse):
+    def coefficients(axis):
+        xi, rotation, _ = controls(raw[axis], axes[axis][0])
+        cosine, sine = rotation.cos(), rotation.sin()
+        exp, inv = xi.exp(), (-xi).exp()
+        zero = torch.zeros_like(exp)
+        real = torch.stack((exp, cosine, cosine, inv), -1)
+        plus = torch.stack((zero, -sine, sine, zero), -1)
+        minus = torch.stack((zero, sine, -sine, zero), -1)
+        forward = mul(poles[axis], (real, plus))
+        reverse = mul(conj(poles[axis]), (real, minus))
+        return tuple(torch.stack(pair) for pair in zip(forward, reverse, strict=True))
+
+    def sources(axis, paths):
+        rows = tuple(mul(conj(weights[axis]) if reverse else weights[axis], path)
+                     for reverse, path in paths)
+        return tuple(torch.stack(plane) for plane in zip(*rows, strict=True))
+
+    h = paired_scan(*coefficients(0), *sources(0, ((False, inputs), (True, inputs))), 2)
+    paths = [(y, tuple(plane[int(x)] for plane in h)) for x, y in DIRECTIONS]
+    return paired_scan(*coefficients(1), *sources(1, paths), 1, coarse)
+
+
 def static_sweep(inputs, pole, weights, dim, reverse):
     if reverse:
         pole, weights = conj(pole), conj(weights)
@@ -202,6 +227,33 @@ def vertical_memory_sweep(source, weights, frame, axis, reverse):
     return matrix_affine(carrier, transfer, mul(weights, source), 1, reverse, post=True)
 
 
+def _diagonal_fields(controller, inputs, features, poles, weights, axes, *, coarse, early):
+    h, v = controller(features).unflatten(-1, (2, 2)).unbind(-2)
+    basis = unitary(.5 * controller.axis, global_phase=False, reverse=False)
+    inputs = rotate_fields(inputs, adjoint(basis))
+    fields = paired_diagonal(inputs, poles, weights, (h, v), axes, coarse=coarse)
+    if not early:
+        fields = tuple(plane[list(SCAN_TO_PAULI)] for plane in fields)
+    return tuple(plane.movedim(0, 3) for plane in fields), basis
+
+
+def _packed_diagonal_early(controller, centered, positive, direction, axes, coarse):
+    poles, weights = scan_coefficients(axes)
+    features, _ = bounded_source(positive, direction)
+    fields, basis = _diagonal_fields(controller, in_scan_order(centered), features, poles, weights,
+                                     axes, coarse=coarse, early=True)
+    state = tuple(zip(*(value.unbind(-1) for value in fields), strict=True))
+    left = matrix_product(basis, state, 2)
+    right = adjoint(basis)
+
+    def entry(row, column):
+        return add(mul(left[2 * row], right[column]), mul(left[2 * row + 1], right[column + 2]))
+
+    upper, cross, lower = entry(0, 0), entry(0, 1), entry(1, 1)
+    return torch.cat((torch.stack((upper[0], cross[0]), -1).flatten(-2),
+                      torch.stack((lower[0], cross[1]), -1).flatten(-2)), -1)
+
+
 def allstage_fields(controller, centered, positive, direction, axes, *, coarse=False, early=False):
     inputs = in_scan_order(centered)
     poles, weights = scan_coefficients(axes)
@@ -210,12 +262,9 @@ def allstage_fields(controller, centered, positive, direction, axes, *, coarse=F
         def run(source, axis, dim, reverse):
             return static_sweep(source, poles[axis], weights[axis], dim, reverse)
     elif controller.kind == "diagonal":
-        h, v = controller(features).unflatten(-1, (2, 2)).unbind(-2)
-        basis = unitary(.5 * controller.axis, global_phase=False, reverse=False)
-        inputs = rotate_fields(inputs, adjoint(basis))
-
-        def run(source, axis, dim, reverse):
-            return diagonal_sweep(source, poles[axis], weights[axis], (h, v)[axis], axes[axis][0], dim, reverse)
+        fields, basis = _diagonal_fields(controller, inputs, features, poles, weights, axes,
+                                         coarse=coarse, early=early)
+        return in_read_order(rotate_fields(fields, basis))
     else:
         raw = controller(features).unflatten(-1, (2, 2)).unbind(-2)
         frames = tuple(input_frame(coords, axis[0], direction) for coords, axis in zip(raw, axes, strict=True))
@@ -226,8 +275,6 @@ def allstage_fields(controller, centered, positive, direction, axes, *, coarse=F
 
     fields = directional(lambda x: run(inputs, 0, 2, x), lambda source, _, y: run(source, 1, 1, y),
                          coarse=coarse, early=early)
-    if controller is not None and controller.kind == "diagonal":
-        fields = rotate_fields(fields, basis)
     return in_read_order(fields)
 
 
@@ -258,22 +305,35 @@ def memory_fields(block, centered, baseline, axes, positive, direction):
     return tuple(a + (b - c) for a, b, c in zip(baseline, in_read_order(transported), in_read_order(reference), strict=True))
 
 
-def early_fields(block, scan, drive, gain, coarse):
+def early_memory(block, scan, drive, gain, coarse):
+    readout = block.quadrant_path_mode_combiner if coarse else block.path_collapse
     # Limit the live working set at full ImageNet benchmark batch sizes.
     if drive.is_cuda and drive.size(0) > 128:
-        return torch.cat([checkpoint(early_fields, block, scan, d, g, coarse, use_reentrant=False)
+        return torch.cat([checkpoint(_early_memory, block, scan, d, g, coarse, readout,
+                                     use_reentrant=False, preserve_rng_state=False)
                           for d, g in zip(drive.split(128), gain.split(128), strict=True)])
+    if getattr(block, "v60_transport", None) is not None:
+        return checkpoint(_early_memory, block, scan, drive, gain, coarse, readout,
+                          use_reentrant=False, preserve_rng_state=False)
+    return _early_memory(block, scan, drive, gain, coarse, readout)
+
+
+def _early_memory(block, scan, drive, gain, coarse, readout):
     centered, (positive, _, _, direction), _ = source_entries(drive, gain, None)
     axes = generators(scan, early=True, full_carrier=True)
-    fields = allstage_fields(getattr(block, "v60_transport", None), centered, positive, direction, axes,
+    controller = getattr(block, "v60_transport", None)
+    if controller is not None and controller.kind == "diagonal":
+        fields = _packed_diagonal_early(controller, centered, positive, direction, axes, coarse)
+        # Keep the basis and observable in the same compiler region.
+        return nambu_readout(readout, fields.to(drive.dtype), fuse_with_producer=True)
+    fields = allstage_fields(controller, centered, positive, direction, axes,
                              early=True, coarse=coarse)
-    return packed_early(fields).to(drive.dtype)
+    return nambu_readout(readout, packed_early(fields).to(drive.dtype), fuse_with_producer=True)
 
 
 def early_forward(block, source):
     drive = block.reader(source)
-    fields = early_fields(block, block.pole_scan, drive, block.write_adapter(source), False)
-    memory = block.path_collapse(fields).to(drive.dtype)
+    memory = early_memory(block, block.pole_scan, drive, block.write_adapter(source), False).to(drive.dtype)
     if block.memory_projection is not None:
         memory = block.memory_projection.forward_packed(memory)
     return block.post_fusion.forward_residual_packed(source, memory)
@@ -281,11 +341,15 @@ def early_forward(block, source):
 
 def transition_forward(block, source, *, emit_descriptor):
     drive = block.pole_input_projection(source)
-    fields = early_fields(block, block, drive, block.write_adapter(source), True)
-    memory = block.quadrant_path_mode_combiner(fields)
+    memory = early_memory(block, block, drive, block.write_adapter(source), True)
     transition = block.augmented
     carry = weighted_s2d_packed(source, transition.carry_weight)
     return transition(memory, carry_real=carry, memory_planar=False), drive.new_empty(0)
+
+
+def _late_diagonal_lanes(controller, centered, positive, direction, query, axes):
+    fields = allstage_fields(controller, centered, positive, direction, axes)
+    return late_lanes(fields, centered, query, True)
 
 
 def late_forward(block, source):
@@ -294,11 +358,24 @@ def late_forward(block, source):
     centered, (positive, _, _, direction), query = source_entries(drive, gain, axis)
     scan = block.pole_scan
     axes = generators(scan, early=False)
+    controller = getattr(block, "v60_transport", None)
+    if controller is not None and controller.kind == "diagonal":
+        if drive.is_cuda and drive.size(0) > 128:
+            chunks = zip(*(value.split(128) for value in (*centered, positive, direction, *query)), strict=True)
+            results = [
+                checkpoint(_late_diagonal_lanes, controller, (real, imag), a, h, (qr, qi), axes,
+                           use_reentrant=False, preserve_rng_state=False)
+                for real, imag, a, h, qr, qi in chunks
+            ]
+            lanes = tuple(torch.cat(plane) for plane in zip(*results, strict=True))
+        else:
+            lanes = checkpoint(_late_diagonal_lanes, controller, centered, positive, direction, query, axes,
+                               use_reentrant=False, preserve_rng_state=False)
+        return collapse_lanes(block, source, drive, lanes)
     if hasattr(block, "memory_transport"):
         baseline, _ = states(centered, axes, coarse=False, early=False, scan=scan)
         fields = memory_fields(block, centered, baseline, axes, positive, direction)
     else:
-        controller = getattr(block, "v60_transport", None)
         if drive.is_cuda and drive.size(0) > 128:
             chunks = zip(*(value.split(128) for value in (*centered, positive, direction)), strict=True)
             scanned = [checkpoint(allstage_fields, controller, (real, imag), a, h, axes, use_reentrant=False)
