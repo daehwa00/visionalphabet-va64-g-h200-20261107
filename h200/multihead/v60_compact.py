@@ -11,12 +11,13 @@ from torch.library import custom_op
 
 from alphabet.cuda_nvrtc import _CudaModule, _ensure_context
 from alphabet.fused_stem_ops import _compile_source
+from alphabet.nambu_cuda import SOURCE as NAMBU_SOURCE
 from alphabet.nambu_readout import coefficients, components
 from transport import add, conj, matrix_product, mul
 from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
 
 ADJOINT_BATCH = 8
-NATIVE_ADJOINT_BATCH = 32
+NATIVE_ADJOINT_BATCH = 64
 SCRATCH = {(56, False): 7168, (56, True): 7168, (28, False): 3584, (28, True): 3584}
 
 
@@ -105,8 +106,8 @@ def packed_readout(packed, weights, eps):
 
 @torch.compile(fullgraph=True, dynamic=False, options={"emulate_precision_casts": True})
 def packed_readout_adjoint(packed, weights, grad, eps):
-    _, pullback = vjp(partial(packed_readout, eps=eps), packed, weights)
-    return pullback(grad)
+    _, pullback = vjp(partial(packed_readout, weights=weights, eps=eps), packed)
+    return pullback(grad)[0]
 
 
 def reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, dtype):
@@ -183,7 +184,7 @@ def _module(device):
     header = (folder / "v60_compact_forward.h").read_text()
     body = (folder / "v60_compact_forward.cu").read_text().split("\n", 1)[1]
     adjoint = (folder / "v60_compact_adjoint.cu").read_text().split("\n", 1)[1]
-    source = "\n".join((header, body, adjoint))
+    source = "\n".join((header, body, adjoint, NAMBU_SOURCE.read_text()))
     image = _compile_source(torch.cuda.get_device_capability(device), source, fmad=False)
     return _CudaModule(image, device)
 
@@ -222,22 +223,23 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
 
 
 def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, projection, grad, eps, coarse):
-    site = []
+    sites = tuple(torch.empty_like(t, memory_format=torch.contiguous_format)
+                  for t in (direction, positive, gain, factors))
     db = torch.zeros_like(basis)
     dp = torch.zeros_like(poles)
     dw = torch.zeros_like(weights)
-    inputs = drive, direction, positive, gain, factors, projection, grad
+    inputs = drive, positive, gain, factors, projection, grad, *sites
     for slab in zip(*(value.split(NATIVE_ADJOINT_BATCH) for value in inputs), strict=True):
-        x, d, a, g, f, proj, incoming = slab
-        dr, da, dg, df, cb, cp, cw = native_adjoint_slab(
-            x, d, a, g, f, basis, poles, weights, proj, incoming, eps, coarse,
+        x, a, g, f, proj, incoming, dr, da, dg, df = slab
+        cb, cp, cw = native_adjoint_slab(
+            x, a, g, f, basis, poles, weights, proj, incoming, eps, coarse, dr, da, dg, df,
         )
-        site.append((dr, da, dg, df))
         db, dp, dw = db + cb, dp + cp, dw + cw
-    return *(torch.cat(parts) for parts in zip(*site, strict=True)), db, dp, dw
+    return *sites, db, dp, dw
 
 
-def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles, weights, projection, grad, eps, coarse):
+def native_adjoint_slab(drive, positive, gain, factors, basis, poles, weights, projection, grad,
+                        eps, coarse, dr, da, dg, df):
     b = drive.size(0)
     modes = drive.size(-1) // 2
     length, heads = drive.size(1), modes // 2
@@ -251,25 +253,35 @@ def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles,
         _ensure_context(module.driver, device)
         stream = torch.cuda.current_stream(device).cuda_stream
 
-        def launch(name, grid, threads, shared, tensors):
+        def launch(name, grid, threads, shared, tensors, scalar_args=()):
             if name not in module.functions:
                 module.load_function(name, shared)
-            module.launch(name, grid, (threads, 1, 1), shared, stream,
-                          [ct.c_void_p(t.data_ptr()) for t in tensors])
+            args = [ct.c_void_p(t.data_ptr()) for t in tensors]
+            module.launch(name, grid, (threads, 1, 1), shared, stream, [*args, *scalar_args])
 
         launch(f"compact_horizontal_replay_{length}", (b, length, 1), 2 * heads, 0,
                (drive, gain, positive, factors, basis, poles, history))
-        projected_gradient, dw = packed_readout_adjoint(projection, weights, grad.float(), eps)
-        projected_gradient = projected_gradient.contiguous()
+        dy = grad.float().contiguous()
+        pixels = projection.numel() // (8 * modes)
+        per_cta = 128 // modes
+        stride = 16 * per_cta
+        blocks = (pixels + stride - 1) // stride
+        tiles = blocks * per_cta
+        pieces = weights.new_empty((tiles, weights.numel()))
+        dw = torch.empty_like(weights)
+        launch(f"nambu_backward_{modes}_bf16", (blocks, 1, 1), 128, 0, (projection, weights, dy),
+               (ct.c_int(pixels), ct.c_int(0), ct.c_float(eps), ct.c_void_p(0), ct.c_void_p(pieces.data_ptr())))
+        launch("nambu_reduce_fp32", (weights.numel() // 32, 1, 1), 128, 0, (pieces,),
+               (ct.c_int(tiles), ct.c_int(weights.numel()), ct.c_void_p(dw.data_ptr())))
+        del pieces
+        projected_gradient = packed_readout_adjoint(projection, weights, dy, eps).contiguous()
+        del dy
         del projection
         dh = torch.empty_like(history)
-        df = torch.empty_like(factors)
         vertical = factors.new_empty((2 * b * length, heads, 24))
         launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length, 2), heads, 0,
                (factors, basis, poles, history, projected_gradient, dh, df, vertical))
         del projected_gradient
-        dr, da, dg = (torch.empty_like(t, memory_format=torch.contiguous_format)
-                      for t in (direction, positive, gain))
         horizontal = factors.new_empty((b * length, heads, 24))
         launch(f"compact_horizontal_backward_{length}", (b, length, 1), heads, 0,
                (drive, gain, positive, factors, basis, poles, history, dh, dr, da, dg, df, horizontal))
@@ -277,7 +289,7 @@ def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles,
     vertical = vertical.sum(0)
     db = (horizontal[:, :8] + vertical[:, :8]).contiguous()
     dp = torch.stack(tuple(t[:, 8:].unflatten(-1, (4, 4)).transpose(0, 1) for t in (horizontal, vertical)))
-    return dr, da, dg, df, db, dp, dw
+    return db, dp, dw
 
 
 @custom_op("alphabet::v60_compact_early", mutates_args={}, device_types="cuda")

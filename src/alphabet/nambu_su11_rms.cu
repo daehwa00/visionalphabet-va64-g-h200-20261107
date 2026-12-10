@@ -213,7 +213,7 @@ template<int M,class T,class R> __device__ __forceinline__ void backward(
             }
             __syncthreads();
         }
-        if(pixel<pixels) {
+        if(dx && pixel<pixels) {
             #pragma unroll
             for(int d=0;d<4;++d) {
                 auto i=g.offset(pixel,pixels,d,grouped);
