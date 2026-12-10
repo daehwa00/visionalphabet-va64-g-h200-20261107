@@ -5,7 +5,7 @@ import math
 import torch
 
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
-from lorentz import generators, packed_early, source_entries, zoh
+from lorentz import generators, packed_early, permute_entries, source_entries, zoh
 from pure_relation import DIRECTIONS
 from transport import unitary
 from transport_audit import dense, dense_frame, hermitian_congruence, readout_error
@@ -50,7 +50,7 @@ def dense_scan(block, inputs, positive, direction, axes, *, early, coarse, physi
         carrier = torch.polar(torch.ones_like(frequency[..., 0]), frequency[..., 0])
         diagonal = torch.polar((.5 * decay[..., :2]).exp(), angles)
         _, _, br, bi = zoh(decay, frequency)
-        injection = dense((br[..., [0, 2, 3, 1]], bi[..., [0, 2, 3, 1]]), 2)
+        injection = dense(tuple(permute_entries(value, (0, 2, 3, 1)) for value in (br, bi)), 2)
         frame = frames[index]
         if frame is None:
             source_planes = source.real.flatten(-2), source.imag.flatten(-2)
@@ -138,8 +138,8 @@ def measure(block, drive, write, *, early=False, coarse=False, check_scan=False)
         rows["scan_error"] = float((actual - expected).abs().max())
         if early:
             def coordinates(state):
-                return packed_early((state.real.flatten(-2)[..., [0, 3, 1, 2]],
-                                     state.imag.flatten(-2)[..., [0, 3, 1, 2]]))
+                return packed_early(tuple(permute_entries(value.flatten(-2), (0, 3, 1, 2))
+                                          for value in (state.real, state.imag)))
             rows["readout_error"] = float((coordinates(actual) - coordinates(expected)).abs().max())
         else:
             rows["readout_error"] = readout_error("sl2", actual, expected, inputs, drive, write)

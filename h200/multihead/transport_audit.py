@@ -5,7 +5,7 @@ import torch
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
 from alphabet.softball_lindblad_unified import _rates, block_coefficients
 from alphabet.softball_ref3x3_fast import normalize
-from lorentz import generators, late_lanes, source_entries, zoh
+from lorentz import generators, late_lanes, permute_entries, source_entries, zoh
 from pure_relation import DIRECTIONS
 from s4_runtime import bipolar_lanes, gibbs_entries, gibbs_lanes, lorentz_frames, unitary_frames
 from transport import paths
@@ -128,7 +128,7 @@ def stage_inputs(block, drive, write, *, carrier_free, centered):
     weights = (None, None)
     if kind == "sl2":
         fields, (positive, _, _, direction), _ = source_entries(drive, *write)
-        inputs = dense(tuple(value[..., [0, 2, 3, 1]] for value in fields), 2)
+        inputs = dense(tuple(permute_entries(value, (0, 2, 3, 1)) for value in fields), 2)
         if not centered:
             inputs = inputs + .5 * torch.eye(2, device=drive.device)
         axes = generators(scan, early=False, carrier_free=carrier_free)

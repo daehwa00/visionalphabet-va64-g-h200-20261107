@@ -9,7 +9,8 @@ from torch.utils.checkpoint import checkpoint
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
 from alphabet.nambu_readout import apply as nambu_readout
 from alphabet.packed_execution import weighted_s2d_packed
-from lorentz import (collapse_lanes, generators, late_lanes, packed_early, source_entries, states, zoh)
+from lorentz import (collapse_lanes, generators, late_lanes, packed_early, permute_entries,
+                     source_entries, states, zoh)
 from pure_relation import DIRECTIONS
 from transport import add, conj, congruence, lorentz, matrix_product, mul, pair, pauli, unitary
 from v60_matrix_cuda import matrix_affine
@@ -107,11 +108,11 @@ def horizontal_frame(controller, features, direction, decay):
 
 
 def in_scan_order(fields):
-    return tuple(value[..., [0, 2, 3, 1]] for value in fields)
+    return tuple(permute_entries(value, (0, 2, 3, 1)) for value in fields)
 
 
 def in_read_order(fields):
-    return tuple(value[..., [0, 3, 1, 2]] for value in fields)
+    return tuple(permute_entries(value, (0, 3, 1, 2)) for value in fields)
 
 
 def rotate_fields(fields, frame):
@@ -233,7 +234,7 @@ def _diagonal_fields(controller, inputs, features, poles, weights, axes, *, coar
     inputs = rotate_fields(inputs, adjoint(basis))
     fields = paired_diagonal(inputs, poles, weights, (h, v), axes, coarse=coarse)
     if not early:
-        fields = tuple(plane[list(SCAN_TO_PAULI)] for plane in fields)
+        fields = tuple(permute_entries(plane, SCAN_TO_PAULI, dim=0) for plane in fields)
     return tuple(plane.movedim(0, 3) for plane in fields), basis
 
 

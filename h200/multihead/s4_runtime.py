@@ -6,7 +6,7 @@ from torch.nn import functional as F
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
 from alphabet.softball_lindblad_unified import _sweep, block_coefficients
 from alphabet.softball_ref3x3_fast import _grouped_paths, entries, normalize
-from lorentz import collapse_lanes, zoh
+from lorentz import collapse_lanes, permute_entries, zoh
 from pure_relation import DIRECTIONS, fast_states, reference_states, split_query
 from transport import identity_paths, lorentz, paths, unitary
 
@@ -29,12 +29,13 @@ def lorentz_frames(controller, positive, direction, axes):
 def lorentz_fields(controller, centered, baseline, axes, positive, direction):
     frames = lorentz_frames(controller, positive, direction, axes)
     factors = [zoh(decay, frequency) for decay, frequency, _, _ in axes]
-    order = [0, 2, 3, 1]
-    poles = tuple(tuple(value[:, order] for value in axis[:2]) for axis in factors)
-    weights = tuple(tuple(value[:, order] for value in axis[2:]) for axis in factors)
-    result = correct(tuple(p[..., order] for p in baseline), tuple(p[..., order] for p in centered),
+    order = (0, 2, 3, 1)
+    poles = tuple(tuple(permute_entries(value, order) for value in axis[:2]) for axis in factors)
+    weights = tuple(tuple(permute_entries(value, order) for value in axis[2:]) for axis in factors)
+    result = correct(tuple(permute_entries(p, order) for p in baseline),
+                     tuple(permute_entries(p, order) for p in centered),
                      poles, frames, weights)
-    return tuple(p[..., [0, 3, 1, 2]] for p in result)
+    return tuple(permute_entries(p, (0, 3, 1, 2)) for p in result)
 
 
 def unitary_frames(controller, drive):

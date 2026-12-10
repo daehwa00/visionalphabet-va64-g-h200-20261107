@@ -132,13 +132,18 @@ class EarlyBogoliubovNambuReadout(nn.Module):
 
         ar, ai, ore, oim = self.observable_parameters()
         # Coarse memory groups quadrants in a different order from full-grid scan fields.
-        indices = [0, 2, 1, 3] if coarse else [0, 1, 2, 3]
+        def reorder(tensor, dim=0):
+            if not coarse:
+                return tensor
+            first, second, third, fourth = tensor.unbind(dim)
+            return torch.stack((first, third, second, fourth), dim)
+
         c, sr, si = coefficients(self.bogoliubov_re, self.bogoliubov_im)
-        extra = torch.cat((self.conj_anchor_re[indices], self.conj_anchor_im[indices],
+        extra = torch.cat((reorder(self.conj_anchor_re), reorder(self.conj_anchor_im),
                            self.vacuum_re[None], self.vacuum_im[None],
-                           c[indices], sr[indices], si[indices]))
-        weights = [ar[indices], ai[indices], ore[:, indices][:, :, indices],
-                   oim[:, indices][:, :, indices], extra]
+                           reorder(c), reorder(sr), reorder(si)))
+        weights = [reorder(ar), reorder(ai), reorder(reorder(ore, 1), 2),
+                   reorder(reorder(oim, 1), 2), extra]
         # The two trained linear anchors act on the original directional fields.
         # The quadratic observable alone uses the squeezed fields.
         out, _ = scan([*px, *py, drive], weights, gain_kind(gain_normalization),

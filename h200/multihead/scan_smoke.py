@@ -3,7 +3,7 @@ import torch
 
 from architecture import ALL, build_model, early_blocks, late_blocks
 from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
-from lorentz import generators, late_lanes, source_entries, states, zoh
+from lorentz import generators, late_lanes, permute_entries, source_entries, states, zoh
 
 torch.set_num_threads(2)
 model = build_model(ALL)
@@ -55,7 +55,7 @@ for tag, block, early, coarse in [
         trace, g1, g2, contrast = torch.complex(*late_lanes((real, imag), source, query, True)).unbind(-1)
         q = torch.complex(*query)
         q = (q * (1 + q.abs().square().sum(-1, keepdim=True)).rsqrt()).unsqueeze(3)
-        kernel = (2 * actual - grid.unsqueeze(3))[..., [0, 2, 3, 1]].unflatten(-1, (2, 2))
+        kernel = permute_entries(2 * actual - grid.unsqueeze(3), (0, 2, 3, 1)).unflatten(-1, (2, 2))
         expected_g = (kernel @ q.unsqueeze(-1)).squeeze(-1)
         assert (torch.stack((g1, g2), -1) - expected_g).abs().max() < 1e-5
     print(tag, "sequential ZOH recurrence maximum error", error)

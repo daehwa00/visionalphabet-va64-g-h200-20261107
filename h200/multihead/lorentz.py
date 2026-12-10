@@ -116,6 +116,11 @@ def states(inputs, axes, *, coarse, early, scan, emit_descriptor=False):
     return fields, descriptor
 
 
+def permute_entries(value, order, dim=-1):
+    entries = value.unbind(dim)
+    return torch.stack(tuple(entries[i] for i in order), dim)
+
+
 def late_lanes(fields, centered, query, relational):
     real, imag = fields
     sr11, sr22, sr12, sr21 = real.unbind(-1)
@@ -130,17 +135,18 @@ def late_lanes(fields, centered, query, relational):
     inv = torch.rsqrt(1 + (qr.square() + qi.square()).sum(-1, keepdim=True))
     qr, qi = (value.unsqueeze(3) for value in (qr * inv, qi * inv))
     ur, ui = (value.unsqueeze(3) for value in centered)
-    rr = (2 * real - ur)[..., [0, 2, 3, 1]].unflatten(-1, (2, 2))
-    ri = (2 * imag - ui)[..., [0, 2, 3, 1]].unflatten(-1, (2, 2))
+    rr = permute_entries(2 * real - ur, (0, 2, 3, 1)).unflatten(-1, (2, 2))
+    ri = permute_entries(2 * imag - ui, (0, 2, 3, 1)).unflatten(-1, (2, 2))
     gr = (rr * qr.unsqueeze(-2) - ri * qi.unsqueeze(-2)).sum(-1)
     gi = (rr * qi.unsqueeze(-2) + ri * qr.unsqueeze(-2)).sum(-1)
     return torch.cat((rt.unsqueeze(-1), gr, rz.unsqueeze(-1)), -1), torch.cat((it.unsqueeze(-1), gi, iz.unsqueeze(-1)), -1)
 
 
 def packed_early(fields):
-    real, imag = fields
-    return torch.cat((real[..., [0, 2]].flatten(-2),
-                      torch.stack((real[..., 1], imag[..., 2]), -1).flatten(-2)), -1)
+    r11, r22, r12, _ = fields[0].unbind(-1)
+    i12 = fields[1].select(-1, 2)
+    return torch.cat((torch.stack((r11, r12), -1).flatten(-2),
+                      torch.stack((r22, i12), -1).flatten(-2)), -1)
 
 
 def late_forward(block, source):
