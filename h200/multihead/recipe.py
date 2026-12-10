@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v46-v51-grand-unified-suite-20261210"
+RUN_ID = "v8-wavefront-bornwrite-suite-20261210"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -61,7 +61,7 @@ def build_optimizer(model):
         if name.endswith(".beta_raw"):
             manifest["pole_geometry"].append(name)
             continue
-        if not any(field in name for field in (".write_adapter.", ".read_adapter.", ".transport.")):
+        if not any(field in name for field in (".write_adapter.", ".read_adapter.", ".transport.", ".v8_controls.")):
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
         manifest["standard" if parameter.ndim >= 2 and not name.endswith(".bias") else "bias_norm"].append(name)
     if set().union(*manifest.values()) != set(named) or sum(map(len, manifest.values())) != len(named):
@@ -95,7 +95,7 @@ def phase(epoch):
 
 
 def validate_at(epoch):
-    return epoch == 1 or epoch >= 85 or (epoch <= 80 and epoch % 10 == 0)
+    return epoch == 1 or epoch >= COOLDOWN or (epoch <= 90 and epoch % 10 == 0)
 
 
 def milestone_at(epoch):

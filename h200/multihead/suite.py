@@ -1,4 +1,4 @@
-"""Run three independent RAW trainings and the B2048 CUDA Graph comparison."""
+"""Gate and run the three V8 RAW variants on a Whole H200 NVL."""
 import gc
 import json
 import math
@@ -20,16 +20,22 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import BENCH_VARIANTS, SCALED, TRAIN_VARIANTS
+from architecture import WAVEFRONT_VARIANTS
+from v8_gate import run_gate
+from v8_deep_audit import audit
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v46-v51.grand-unified-s4.raw.v1"
+SCHEMA = "alphabet.v8.wavefront.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
+MIN_STAGE1_E1_THROUGHPUT = 1400
+POD_TIMEOUT_SECONDS = 21600
+MIN_NEXT_STAGE_SECONDS = 4800
+TRAIN_ORDER = (WAVEFRONT_VARIANTS[1], WAVEFRONT_VARIANTS[2], WAVEFRONT_VARIANTS[0])
 
 
 class StageEvents:
@@ -151,8 +157,23 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             else:
                 row["validation_raw"] = None
             events.report("epoch", dict(**context(epoch, total_step), **row))
-            if epoch % 5 == 0 or r.milestone_at(epoch) or events.observer.stop:
+            speed_failed = (
+                events.stage == 1 and epoch == 1
+                and row["throughput_img_s"] < MIN_STAGE1_E1_THROUGHPUT
+            )
+            if epoch % 5 == 0 or r.milestone_at(epoch) or events.observer.stop or speed_failed:
                 save_boundary(root, model, optimizer, epoch, row, commit)
+            if speed_failed:
+                events.report("throughput_gate_failed", dict(
+                    **context(epoch, total_step), throughput_img_s=row["throughput_img_s"],
+                    min_throughput_img_s=MIN_STAGE1_E1_THROUGHPUT,
+                ))
+                raise AuditStopped("Stage 1 epoch 1 throughput below deployment threshold")
+            if events.stage == 1 and epoch == 1:
+                events.report("throughput_gate_passed", dict(
+                    **context(epoch, total_step), throughput_img_s=row["throughput_img_s"],
+                    min_throughput_img_s=MIN_STAGE1_E1_THROUGHPUT,
+                ))
             events.check_stop()
     finally:
         if batches is not None:
@@ -163,37 +184,53 @@ def train(model, optimizer, training, validation, start, device, events, root, c
         optimizer.zero_grad(set_to_none=True)
 
 
-def finalize(model, validation, dataset_root, device, root, events, commit):
+def finalize(model, dataset_root, device, root, events, commit):
     milestone = context(r.EPOCHS, r.EPOCHS * r.STEPS)
+    raw = {name: value.detach().cpu() for name, value in model.state_dict().items()}
+    model.cpu()
     clean_batch = safe_chunk(256, evaluation.CLEAN_WORKERS)
-    events.report("clean_rms_start", dict(**milestone, workers=evaluation.CLEAN_WORKERS, batch_size=clean_batch))
-    rms = evaluation.freeze_full_dataset_rms(model, dataset_root, device, events.check_stop, clean_batch)
-    events.report("clean_rms_complete", dict(**milestone, **rms))
-    metadata = dict(**milestone, commit=commit, clean_rms=rms)
-    atomic_save(dict(**metadata, folded=False, model=model.state_dict()), root / "frozen-raw.pt")
-    frozen_logits, frozen_labels, native_frozen = evaluation.precise_validation(model, validation, device, events.check_stop)
-    frozen = evaluation.scores(frozen_logits, frozen_labels, calibration=True)
-    fold_terminal_rms_for_inference(model)
-    folded_logits, folded_labels, native_folded = evaluation.precise_validation(model, validation, device, events.check_stop)
-    if not torch.equal(frozen_labels, folded_labels):
-        raise RuntimeError("Frozen and folded validation labels differ")
-    error = (frozen_logits - folded_logits).abs().max().item()
-    folded = evaluation.scores(folded_logits, folded_labels, calibration=True)
-    atomic_save(dict(**metadata, folded=True, max_fold_logit_error=error, model=model.state_dict()),
-                root / "folded-raw.pt")
-    data.close_persistent_loader(validation)
-    audit = evaluation.spectral_audit(model, dataset_root, events.check_stop)
-    native_error = (native_frozen - native_folded).abs().max().item()
-    passed = error < 2e-6 and not any(audit[key] for key in ("nan", "inf", "dead_gates"))
-    passed &= audit["adapter_nonfinite"] == 0 and audit["w_ch_mixers"] == 288
-    passed &= audit.get("scaled_g_spectrum_error", 0) < 1e-4
-    if "scaled_g_spectrum_error" in audit:
-        passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
-    passed &= all(row["physical_hermiticity_max"] < 1e-6 and row["physical_eigenvalue_min"] >= -1e-6
-                  for row in audit["blocks"].values() if "physical_hermiticity_max" in row)
-    summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
-                   frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
-                   max_fold_logit_error_native_fp32=native_error)
+    validation = evaluation.sequential_loader(dataset_root, "val", workers=0, batch_size=256)
+    evaluations = {}
+    for precision in ("fp32", "bf16"):
+        current = r.build(model.suite_variant, device)
+        current.load_state_dict(raw, strict=True)
+        events.report("clean_rms_start", dict(**milestone, descriptor_precision=precision,
+                      workers=evaluation.CLEAN_WORKERS, batch_size=clean_batch))
+        with evaluation.descriptor_precision(current, precision):
+            rms = evaluation.freeze_full_dataset_rms(current, dataset_root, device, events.check_stop, clean_batch)
+            events.report("clean_rms_complete", dict(**milestone, descriptor_precision=precision, **rms))
+            descriptor, labels = evaluation.validation_descriptors(current, validation, device, events.check_stop, precision)
+        metadata = dict(**milestone, commit=commit, clean_rms=rms, descriptor_precision=precision)
+        atomic_save(dict(**metadata, folded=False, model=current.state_dict()), root / f"frozen-{precision}-raw.pt")
+        precise_frozen, native_frozen = evaluation.score_affines(current, descriptor)
+        fold_terminal_rms_for_inference(current)
+        precise_folded, native_folded = evaluation.score_affines(current, descriptor)
+        error = float((precise_frozen - precise_folded).abs().max())
+        native_error = float((native_frozen - native_folded).abs().max())
+        atomic_save(dict(**metadata, folded=True, max_fold_logit_error=error, model=current.state_dict()),
+                    root / f"folded-{precision}-raw.pt")
+        evaluations[precision] = dict(
+            clean_rms=rms, max_fold_logit_error=error, max_fold_logit_error_native_fp32=native_error,
+            frozen_raw=evaluation.scores(native_frozen, labels, calibration=True),
+            folded_raw=evaluation.scores(native_folded, labels, calibration=True),
+            frozen_fp64_affine=evaluation.scores(precise_frozen, labels, calibration=True),
+            folded_fp64_affine=evaluation.scores(precise_folded, labels, calibration=True),
+        )
+        if precision == "fp32":
+            audit_row = audit(current, dataset_root, events.check_stop)
+        del current
+    passed = all(max(row["max_fold_logit_error"], row["max_fold_logit_error_native_fp32"]) <= 1e-5
+                 for row in evaluations.values())
+    passed &= audit_row["samples"] == 128 and len(audit_row["blocks"]) == 14
+    passed &= not any(audit_row[key] for key in ("nan", "inf", "dead_gates"))
+    passed &= audit_row["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
+    passed &= audit_row["scaled_g_spectrum_error"] <= 1e-4
+    blocks = audit_row.pop("blocks")
+    (root / "deep-audit.json").write_bytes(encode(dict(**audit_row, blocks=blocks)) + b"\n")
+    for tag, row in blocks.items():
+        events.report("deep_audit_block", dict(**milestone, block=tag, **row))
+    summary = dict(**milestone, commit=commit, spectral_audit=audit_row, fold_audit_passed=passed,
+                   evaluations=evaluations, validation_affine_accumulation="float64", native_batch_size=256)
     if len(encode(summary)) + 512 > TELEMETRY_MAX_BODY:
         raise RuntimeError("Final summary exceeds the single-event telemetry limit")
     temporary = root / "final-summary.tmp"
@@ -228,7 +265,8 @@ def train_variant(variant, root, dataset_root, device, events, commit):
         torch._dynamo.reset()
         gc.collect()
         torch.cuda.empty_cache()
-        return finalize(model, validation, dataset_root, device, root, events, commit)
+        data.close_persistent_loader(validation)
+        return finalize(model, dataset_root, device, root, events, commit)
     finally:
         data.close_persistent_loader(validation)
 
@@ -256,8 +294,9 @@ def benchmark(variant, device, batch_size):
             raise FloatingPointError("Nonfinite benchmark loss or grad norm")
         step_ms = median(start.elapsed_time(end) for start, end in clock)
         return dict(params_1k=sum(p.numel() for p in model.parameters()), batch_size=batch_size,
-                    graph_breaks=0, cuda_graph_captured=True, compile_sec=compile_sec, median_ms_per_step=step_ms,
-                    img_per_sec=batch_size * 1000 / step_ms, peak_allocated_gib=torch.cuda.max_memory_allocated() / GIB)
+                    graph_breaks=0, cuda_graph_captured=True, compile_sec=compile_sec, median_ms=step_ms,
+                    img_s=batch_size * 1000 / step_ms, peak_alloc_gib=torch.cuda.max_memory_allocated() / GIB,
+                    peak_reserved_gib=torch.cuda.max_memory_reserved() / GIB)
     finally:
         graph.graph.reset()
         optimizer.zero_grad(set_to_none=True)
@@ -281,7 +320,16 @@ def configure_runtime():
 def benchmark_child(variant, result_path, batch_size):
     device = configure_runtime()
     torch.cuda.reset_peak_memory_stats()
-    row = benchmark(variant, device, batch_size)
+    try:
+        row = benchmark(variant, device, batch_size)
+    except Exception as error:
+        cause = error
+        while cause is not None:
+            if isinstance(cause, torch.cuda.OutOfMemoryError):
+                print("CUDA out of memory during graph benchmark", flush=True)
+                raise SystemExit(42) from error
+            cause = cause.__cause__ or cause.__context__
+        raise
     Path(result_path).write_bytes(encode(row) + b"\n")
 
 
@@ -294,7 +342,7 @@ def isolated_benchmark(variant, root, batch_size=BENCH_BATCH):
     if run.stdout:
         print(run.stdout, end="", flush=True)
     if run.returncode:
-        if "OutOfMemoryError" in run.stdout:
+        if run.returncode == 42:
             raise torch.cuda.OutOfMemoryError(run.stdout.splitlines()[-1])
         raise RuntimeError(f"Benchmark process exited {run.returncode}: {run.stdout[-1100:]}")
     row = json.loads(result_path.read_bytes())
@@ -320,10 +368,29 @@ def main():
         hardware = torch.cuda.get_device_properties(device)
         observer.report("started", dict(schema=SCHEMA, commit=commit, torch_version=torch.__version__,
                         cuda_version=torch.version.cuda, device_memory_gib=hardware.total_memory / GIB,
-                        compute_capability=[hardware.major, hardware.minor]))
+                        device_name=hardware.name, compute_capability=[hardware.major, hardware.minor]))
+        if ((hardware.major, hardware.minor) != (9, 0) or hardware.total_memory / GIB < 130
+                or "H200 NVL" not in hardware.name):
+            raise RuntimeError(f"Expected Whole H200 NVL, received {hardware.name}")
         dataset_root = prepare_subset(root)
-        observer.report("dataset_verified", dict(schema=SCHEMA, root=str(dataset_root), train_images=r.TRAIN_IMAGES,
-                                                 val_images=r.VAL_IMAGES, labels=100))
+        observer.report("dataset_verified", dict(schema=SCHEMA, train_images=r.TRAIN_IMAGES,
+                                                  val_images=r.VAL_IMAGES, labels=100))
+        run_gate(dataset_root, observer, SCHEMA)
+        observer.report("gate1_complete", dict(schema=SCHEMA, passed=True))
+        rows = {}
+        for variant in WAVEFRONT_VARIANTS:
+            observer.check_stop()
+            events = StageEvents(observer, 0, variant)
+            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
+            try:
+                row = isolated_benchmark(variant, root)
+            except torch.cuda.OutOfMemoryError:
+                events.report("benchmark_oom_fallback", dict(batch_size=BENCH_BATCH, fallback_batch_size=1024))
+                row = isolated_benchmark(variant, root, 1024)
+            events.report("benchmark_complete", row)
+            rows[variant] = row
+        (root / "benchmarks.json").write_bytes(encode(rows) + b"\n")
+        observer.report("stage0_complete", dict(schema=SCHEMA, benchmarks_completed=len(rows)))
         warmup_start = time.monotonic()
         try:
             run = subprocess.run(
@@ -334,42 +401,23 @@ def main():
         except (subprocess.SubprocessError, ValueError):
             warmed = dict(files=None, status="incomplete")
         observer.report("dataset_cache_warmup", dict(seconds=time.monotonic() - warmup_start, **warmed))
-        for stage, variant in enumerate(TRAIN_VARIANTS, 1):
+        completed = 0
+        deadline = float(os.environ["H200_SUITE_STARTED"]) + POD_TIMEOUT_SECONDS
+        for stage, variant in enumerate(TRAIN_ORDER, 1):
+            observer.check_stop()
+            remaining = deadline - time.time()
+            if stage > 1 and remaining < MIN_NEXT_STAGE_SECONDS:
+                observer.report("time_budget_guard", dict(schema=SCHEMA, next_stage=stage,
+                                remaining_seconds=remaining, minimum_seconds=MIN_NEXT_STAGE_SECONDS))
+                break
             reset_runtime()
             events = StageEvents(observer, stage, variant)
-            try:
-                if not train_variant(variant, root / variant, dataset_root, device, events, commit):
-                    failures.append(variant)
-            except AuditStopped:
-                raise
-            except Exception as error:
+            if not train_variant(variant, root / variant, dataset_root, device, events, commit):
                 failures.append(variant)
-                events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
-        reference = None
-        rows = {}
-        reset_runtime()
-        for variant in BENCH_VARIANTS:
-            observer.check_stop()
-            events = StageEvents(observer, 4, variant)
-            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
-            try:
-                try:
-                    row = isolated_benchmark(variant, root)
-                except torch.cuda.OutOfMemoryError:
-                    events.report("benchmark_oom_fallback", dict(batch_size=BENCH_BATCH, fallback_batch_size=1024))
-                    row = isolated_benchmark(variant, root, 1024)
-            except Exception as error:
-                failures.append(f"benchmark/{variant}")
-                events.report("stage_error", dict(error_type=type(error).__name__, message=redact(str(error))[:1400]))
-                continue
-            if variant == SCALED:
-                reference = row["img_per_sec"]
-            row["delta_img_s_pct_vs_base"] = None if reference is None else 100 * (row["img_per_sec"] / reference - 1)
-            events.report("benchmark_complete", row)
-            rows[variant] = row
-        (root / "benchmarks.json").write_bytes(encode(rows) + b"\n")
+                break
+            completed += 1
         observer.report("suite_complete", dict(schema=SCHEMA, commit=commit, failures=failures,
-                        training_stages=len(TRAIN_VARIANTS), benchmarks_completed=len(rows)))
+                        training_stages=completed, benchmarks_completed=len(rows)))
         if failures:
             raise RuntimeError(f"One or more stages did not pass: {', '.join(failures)}")
     except AuditStopped:

@@ -21,6 +21,8 @@ from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, tran
 from s4_runtime import bipolar_transport_readout
 from transport import Transport
 
+from v8_backbone import VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
+
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
 REL = "V4.5-Late-LorentzPSD2x2-Carrier-RelRead"
@@ -32,7 +34,7 @@ SU2 = "V4.6-Late-Gibbs2x2-Carrier-RelRead-S4SU2Transport"
 U2 = "V4.6-BiPolar-S4U2Transport-ScaledUG"
 TRAIN_VARIANTS = (SL2, SU2, U2)
 BENCH_VARIANTS = (SCALED, GIBBS, *TRAIN_VARIANTS)
-VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS, *WAVEFRONT_VARIANTS)
 
 
 @lru_cache
@@ -232,6 +234,8 @@ def adapter_forward(kind):
 
 
 def build_model(variant, classes=100):
+    if variant in WAVEFRONT_VARIANTS:
+        return install_wavefront(build_model(SCALED, classes), variant)
     if variant not in VARIANTS:
         raise ValueError(variant)
     model = build_nano(classes, 501)
