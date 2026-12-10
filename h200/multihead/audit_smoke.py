@@ -6,7 +6,7 @@ from torch.nn.functional import linear
 from torch.utils.data import TensorDataset
 
 from alphabet.image_layers import fold_terminal_rms_for_inference
-from architecture import TRAIN_VARIANTS, build_model, late_blocks
+from architecture import MEMORY, TRAIN_VARIANTS, build_model, early_blocks, late_blocks
 import evaluation
 
 
@@ -19,10 +19,13 @@ def main():
     evaluation.golden.clean_dataset = lambda *_: TensorDataset(images, labels)
     for variant in TRAIN_VARIANTS:
         model = build_model(variant).to(memory_format=torch.channels_last).eval()
-        for _, block in late_blocks(model):
-            if hasattr(block, "transport"):
-                block.transport.weight.copy_(.01 * torch.randn(block.transport.weight.shape, generator=generator))
-                block.transport.bias.copy_(.01 * torch.randn(block.transport.bias.shape, generator=generator))
+        blocks = [block for _, block in late_blocks(model)] + [block for _, block, _, _ in early_blocks(model)]
+        for block in blocks:
+            for name in ("transport", "v60_transport", "memory_transport"):
+                controller = getattr(block, name, None)
+                if controller is not None:
+                    for parameter in controller.parameters():
+                        parameter.copy_(.01 * torch.randn(parameter.shape, generator=generator))
         head = model.classifier.affine
         standardizer = head.standardizer
         first = images[:8].contiguous(memory_format=torch.channels_last)
@@ -41,14 +44,13 @@ def main():
         audit = evaluation.spectral_audit(model, None, lambda: None)
         assert audit["samples"] == 128 and audit["w_ch_mixers"] == 288
         assert not any(audit[key] for key in ("nan", "inf", "dead_gates", "adapter_nonfinite"))
-        assert len(audit["blocks"]) == 9
-        assert all(audit["blocks"][tag]["wilson_curvature_rms"] > 0 for tag in ("S4.1", "S4.2"))
-        for tag in ("S4.1", "S4.2"):
-            row = audit["blocks"][tag]
-            if "static_contraction_error" in row:
-                assert row["static_contraction_error"] < 1e-6, (tag, row)
-            else:
-                assert row["contraction_max"] <= .995, (tag, row)
+        assert len(audit["blocks"]) == (9 if variant == MEMORY else 13)
+        for tag, row in audit["blocks"].items():
+            if "lyapunov_growth_rate_max" in row:
+                assert row["contraction_max"] <= .995 and row["lyapunov_growth_rate_max"] < 0, (tag, row)
+                assert row["wilson_curvature_rms"] > 0 and row["transport_group_error"] < 1e-6, (tag, row)
+            if variant == MEMORY and tag.startswith("S4."):
+                assert abs(row["alignment_effective_boost_correlation"]) <= 1
         for tag, row in audit["blocks"].items():
             if "physical_hermiticity_max" in row:
                 assert row["physical_hermiticity_max"] < 1e-6 and row["physical_eigenvalue_min"] >= -1e-6, (tag, row)

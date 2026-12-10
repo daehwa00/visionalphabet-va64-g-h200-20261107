@@ -26,7 +26,7 @@ import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v46-v51.grand-unified-s4.raw.v1"
+SCHEMA = "alphabet.v60.allstage-memoryaware.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -191,6 +191,11 @@ def finalize(model, validation, dataset_root, device, root, events, commit):
         passed &= audit["terminal_g_kappa"] <= math.exp(3.0) + 1e-4
     passed &= all(row["physical_hermiticity_max"] < 1e-6 and row["physical_eigenvalue_min"] >= -1e-6
                   for row in audit["blocks"].values() if "physical_hermiticity_max" in row)
+    transports = [row for row in audit["blocks"].values() if "lyapunov_growth_rate_max" in row]
+    passed &= len(transports) == (2 if model.suite_variant == TRAIN_VARIANTS[-1] else 13)
+    passed &= all(row["lyapunov_growth_rate_max"] < 0 and row["contraction_max"] <= .995
+                  and row["transport_group_error"] < 1e-6 and row["wilson_curvature_rms"] > 0
+                  for row in transports)
     summary = dict(**metadata, max_fold_logit_error=error, spectral_audit=audit, fold_audit_passed=passed,
                    frozen_raw=frozen, folded_raw=folded, validation_affine_accumulation="float64",
                    max_fold_logit_error_native_fp32=native_error)

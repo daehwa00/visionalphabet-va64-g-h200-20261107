@@ -20,6 +20,7 @@ from pure_relation import add_half_pole_parameters
 from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, transition_forward
 from s4_runtime import bipolar_transport_readout
 from transport import Transport
+import v60_transport as v60
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
@@ -30,9 +31,13 @@ GIBBS = "V4.5-Late-Gibbs2x2-Carrier-RelRead"
 SL2 = "V5.1-Late-Lorentz2x2-Carrier-RelRead-S4SL2C"
 SU2 = "V4.6-Late-Gibbs2x2-Carrier-RelRead-S4SU2Transport"
 U2 = "V4.6-BiPolar-S4U2Transport-ScaledUG"
-TRAIN_VARIANTS = (SL2, SU2, U2)
-BENCH_VARIANTS = (SCALED, GIBBS, *TRAIN_VARIANTS)
-VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS)
+DIAGONAL = "V6.0-AllStage-Lorentz2x2-Carrier-DiagSL2C"
+INPUT = "V6.1-AllStage-Lorentz2x2-Carrier-All9InputSL2C"
+MEMORY = "V6.2-Late-Lorentz2x2-Carrier-H2VMemoryAware-S4SL2C"
+STATIC_ALL = "all-stage-static-reference"
+TRAIN_VARIANTS = (DIAGONAL, INPUT, MEMORY)
+BENCH_VARIANTS = (SCALED, SL2, *TRAIN_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, GIBBS, SU2, U2, STATIC_ALL, *BENCH_VARIANTS)
 
 
 @lru_cache
@@ -237,6 +242,7 @@ def build_model(variant, classes=100):
     model = build_nano(classes, 501)
     if variant == "base":
         return model
+    all_stage = variant in (DIAGONAL, INPUT, STATIC_ALL)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(501)
         for tag, block, transition, heads in early_blocks(model):
@@ -244,15 +250,24 @@ def build_model(variant, classes=100):
             if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4 or reader.output_modes != heads * 4:
                 raise RuntimeError("Unexpected packed Early reader")
             block.write_adapter = WriteGate(reader.input_channels, heads, 4)
-            if variant == ALL and tag != "stage3":
+            if (variant == ALL or all_stage) and tag != "stage3":
                 scan = block if transition else block.pole_scan
                 add_half_pole_parameters(scan)
-                for name, parameter in scan.named_parameters(recurse=False):
-                    if name.startswith("phase_"):
-                        parameter.requires_grad_(False)
+                if all_stage:
+                    del scan.pair_dephase_raw_h, scan.pair_dephase_raw_v
+                    if scan.damping_min < .01:
+                        raise RuntimeError("Early scan damping floor is below the contraction margin")
+                    if variant != STATIC_ALL:
+                        block.v60_transport = v60.Controller(heads * 2, "diagonal")
+                else:
+                    for name, parameter in scan.named_parameters(recurse=False):
+                        if name.startswith("phase_"):
+                            parameter.requires_grad_(False)
                 with torch.random.fork_rng(devices=[]):
                     block.write_adapter = EarlyLorentzWrite(reader.input_channels, heads * 2, 2)
                 forward = transition_forward if transition else early_forward
+                if all_stage:
+                    forward = v60.transition_forward if transition else v60.early_forward
             else:
                 forward = adapter_forward("transition" if transition else "early")
             block._forward_packed = MethodType(forward, block)
@@ -279,12 +294,23 @@ def build_model(variant, classes=100):
                 if variant in (GIBBS, SU2):
                     block.gibbs_write = True
                     block.beta_raw = nn.Parameter(torch.full((32,), 0.54132485))
-                if tag.startswith("S4.") and variant in (SL2, SU2):
-                    block.transport = Transport("sl2" if variant == SL2 else "su2")
-                    if variant == SL2:
+                if tag.startswith("S4.") and variant in (SL2, SU2, MEMORY):
+                    block.transport = Transport("su2" if variant == SU2 else "sl2")
+                    if variant in (SL2, MEMORY):
                         block.pole_scan.transport_min_sigma = 0.010026
+                    if variant == MEMORY:
+                        block.transport = v60.Controller(32, "horizontal")
+                        block.memory_transport = v60.Controller(32, "memory")
                 block.relational_readout = variant in (REL, CLEAN_REL, SL2, GIBBS, SU2)
                 forward = late_forward
+                if all_stage:
+                    if variant != STATIC_ALL:
+                        block.v60_transport = v60.Controller(32, "diagonal" if variant == DIAGONAL else "input")
+                    forward = v60.late_forward
+                if variant == MEMORY:
+                    block.relational_readout = True
+                    if tag.startswith("S4."):
+                        forward = v60.late_forward
             block._forward_packed = MethodType(forward, block)
     model.suite_variant = variant
     model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))

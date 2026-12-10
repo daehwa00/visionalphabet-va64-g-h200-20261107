@@ -45,27 +45,31 @@ def source_entries(drive, gain, axis):
     return centered, (positive, h, x0, rotated), (re, im)
 
 
-def generators(scan, *, early, carrier_free=False):
+def generators(scan, *, early, carrier_free=False, full_carrier=False):
     result = []
     for suffix, damping, phase in zip(("h", "v"), scan._damping_fields(), scan._effective_phases(), strict=True):
         if early:
             sigma = damping.float().flatten().unflatten(-1, (-1, 2)).mean(-1)
             delta = getattr(scan, f"pair_delta_theta_{suffix}")
             eta = getattr(scan, f"pair_eta_raw_{suffix}")
-            relative = getattr(scan, f"pair_dephase_raw_{suffix}")
-            dephase = torch.stack((relative, torch.zeros_like(relative)), -1)
-            omega = torch.zeros_like(sigma)
+            if full_carrier:
+                dephase = None
+                omega = phase.float().flatten().unflatten(-1, (-1, 2)).mean(-1)
+            else:
+                relative = getattr(scan, f"pair_dephase_raw_{suffix}")
+                dephase = torch.stack((relative, torch.zeros_like(relative)), -1)
+                omega = torch.zeros_like(sigma)
         else:
             sigma = damping.float().flatten()
             if hasattr(scan, "transport_min_sigma"):
                 sigma = sigma.clamp_min(scan.transport_min_sigma)
             omega = phase.float().flatten()
-            if carrier_free:
-                omega = torch.zeros_like(omega)
             t1, t2 = getattr(scan, f"theta_{suffix}").unbind(-1)
             delta = t1 - t2
             eta = getattr(scan, f"eta_raw_{suffix}")
             dephase = getattr(scan, f"dephase_raw_{suffix}", None)
+        if carrier_free:
+            omega = torch.zeros_like(omega)
         eta1, eta2, _, d1, d2 = _rates(sigma, eta, dephase, None)
         gamma = .5 * sigma * (d1 - d2).square()
         cross = sigma + eta1 + eta2 + gamma

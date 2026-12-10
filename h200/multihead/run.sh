@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-run_id=v46-v51-grand-unified-suite-20261210
+run_id=v60-allstage-memoryaware-suite-20261210
 root="/app/output/$run_id"
 mkdir -p "$root/logs" "$root/cache/cuda"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
@@ -10,7 +10,7 @@ flock -n 9
 
 export H200_AUDIT_ROOT="$root" H200_RUN_ID="${H200_RUN_ID:-$run_id}"
 export H200_AUDIT_COMMIT="$(git rev-parse HEAD)"
-export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v46-v51-grand-unified-suite-20261210/h200/multihead/STOP}"
+export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v60-allstage-memoryaware-suite-20261210/h200/multihead/STOP}"
 export CUDA_CACHE_PATH="$root/cache/cuda"
 export TORCHINDUCTOR_CACHE_DIR="$root/cache/inductor" TRITON_CACHE_DIR="$root/cache/triton"
 export LNET_LAUNCH_CACHE="$root/cache/launch" ALPHABET_LAUNCH_CACHE="$root/cache/launch"

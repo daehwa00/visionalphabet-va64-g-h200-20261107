@@ -14,11 +14,12 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import ALL, REL, SL2, U2, early_blocks, late_blocks, scaled_mixing
+from architecture import ALL, DIAGONAL, INPUT, MEMORY, REL, SL2, U2, early_blocks, late_blocks, scaled_mixing
 from lorentz_audit import statistics
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 from transport_audit import gibbs_static, measure
+import v60_audit
 
 collect_validation = golden.collect_validation
 scores = golden.scores
@@ -105,7 +106,9 @@ def spectral_audit(model, dataset_root, check_stop):
             reader = block.pole_input_projection if coarse else block.reader
             drive = reader(inputs[0])
             batch = drive.shape[0]
-            if hasattr(block, "transport"):
+            if hasattr(block, "v60_transport") or hasattr(block, "memory_transport"):
+                measured = v60_audit.measure(block, drive, write, early=early, coarse=coarse)
+            elif hasattr(block, "transport"):
                 measured = measure(block, drive, write)
             elif getattr(block, "gibbs_write", False):
                 measured = gibbs_static(block, drive, write)
@@ -113,7 +116,7 @@ def spectral_audit(model, dataset_root, check_stop):
                 measured = {"write_output_rms": float(write.square().mean().sqrt())}
             else:
                 measured = statistics(scan, drive, write, early=early, coarse=coarse,
-                                      relational=model.suite_variant in (REL, SL2))
+                                      relational=model.suite_variant in (REL, SL2, MEMORY))
             row = rows.setdefault(tag, {})
             weights = aggregates.setdefault(tag, {})
             for name, value in measured.items():
@@ -129,7 +132,7 @@ def spectral_audit(model, dataset_root, check_stop):
         return hook
 
     blocks = [(tag, block, block.pole_scan, False, False) for tag, block in late_blocks(model)]
-    if model.suite_variant == ALL:
+    if model.suite_variant in (ALL, DIAGONAL, INPUT):
         blocks.extend((tag, block, block if coarse else block.pole_scan, True, coarse)
                       for tag, block, coarse, _ in early_blocks(model) if tag != "stage3")
     model.cpu().float().eval()
@@ -146,6 +149,13 @@ def spectral_audit(model, dataset_root, check_stop):
             for name, (total, count) in aggregates[tag].items():
                 value = total / count
                 row[name] = value**.5 if name.endswith("_rms") else value
+            if "alignment_boost_product" in row:
+                boost = row.pop("alignment_boost_mean")
+                boost_variance = max(0., row.pop("alignment_boost_rms")**2 - boost**2)
+                alignment_variance = max(0., row["alignment_rms"]**2 - row["alignment_mean"]**2)
+                covariance = row.pop("alignment_boost_product") - boost * row["alignment_mean"]
+                deviation = math.sqrt(alignment_variance * boost_variance)
+                row["alignment_effective_boost_correlation"] = covariance / max(deviation, 1e-15)
     audit["blocks"] = rows
     audit["adapter_nonfinite"] = nonfinite
     return audit
