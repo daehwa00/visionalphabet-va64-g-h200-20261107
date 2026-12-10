@@ -320,7 +320,7 @@ def early_memory(block, scan, drive, gain, coarse):
     return _early_memory(block, scan, drive, gain, coarse, readout)
 
 
-def compact_inputs(controller, drive, gain, axes, readout):
+def compact_spatial_inputs(drive, weight, bias, horizontal_decay, vertical_decay):
     raw = drive.float()
     re, im = (plane.unflatten(-1, (-1, 2)) for plane in raw.chunk(2, -1))
     a, c = re.unbind(-1)
@@ -328,12 +328,26 @@ def compact_inputs(controller, drive, gain, axes, readout):
     positive = torch.nn.functional.softplus(a + CENTER)
     direction = torch.stack((b, c, d), -1)
     features, _ = bounded_source(positive, direction)
-    coordinates = controller(features).unflatten(-1, (2, 2)).unbind(-2)
+    with torch.autocast(features.device.type, enabled=False):
+        values = (features.unsqueeze(-2) * weight).sum(-1) + bias
+    coordinates = values.unflatten(-1, (2, 2)).unbind(-2)
     packed_factors = []
-    for coords, axis in zip(coordinates, axes, strict=True):
-        xi, phase, _ = controls(coords, axis[0])
+    for coords, decay in zip(coordinates, (horizontal_decay, vertical_decay), strict=True):
+        xi, phase, _ = controls(coords, decay)
         packed_factors.append(torch.stack(polar_factors(xi, phase), -1))
     factors = torch.stack(packed_factors, -2)
+    return direction, positive, factors
+
+
+_compiled_spatial_inputs = torch.compile(compact_spatial_inputs, fullgraph=True, dynamic=False,
+                                         options={"emulate_precision_casts": True})
+
+
+def compact_inputs(controller, drive, gain, axes, readout):
+    prepare = compact_spatial_inputs
+    if drive.is_cuda and not torch.compiler.is_compiling():
+        prepare = _compiled_spatial_inputs
+    direction, positive, factors = prepare(drive, controller.weight, controller.bias, axes[0][0], axes[1][0])
     basis = unitary(.5 * controller.axis, global_phase=False, reverse=False)
     basis = torch.stack(tuple(x for entry in basis for x in entry), -1)
     poles, weights = scan_coefficients(axes)
