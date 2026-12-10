@@ -104,7 +104,9 @@ def packed_readout(packed, weights, eps):
     return torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
 
 
-@torch.compile(fullgraph=True, dynamic=False, options={"emulate_precision_casts": True})
+@torch.compile(fullgraph=True, dynamic=False,
+               options={"emulate_precision_casts": True, "max_autotune_pointwise": True,
+                        "coordinate_descent_tuning": True})
 def packed_readout_adjoint(packed, weights, grad, eps):
     _, pullback = vjp(partial(packed_readout, weights=weights, eps=eps), packed)
     return pullback(grad)[0]
