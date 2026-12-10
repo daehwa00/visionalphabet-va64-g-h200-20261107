@@ -84,17 +84,39 @@ __device__ __forceinline__ void write_parameters(float* dest, Matrix basis, Matr
     }
 }
 
+template<int Width>
+__device__ __forceinline__ void stash(float* memory, int row, int lane, Matrix matrix) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        memory[(8 * row + 2 * i) * Width + lane] = matrix.e[i].r;
+        memory[(8 * row + 2 * i + 1) * Width + lane] = matrix.e[i].i;
+    }
+}
+
+template<int Width>
+__device__ __forceinline__ Matrix restore(const float* memory, int row, int lane) {
+    Matrix matrix;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        matrix.e[i].r = memory[(8 * row + 2 * i) * Width + lane];
+        matrix.e[i].i = memory[(8 * row + 2 * i + 1) * Width + lane];
+    }
+    return matrix;
+}
+
 template<int L, int Heads, bool Coarse>
 __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
-    const Packed* projected, Matrix* dh, float* df, float* parameters, Matrix* history) {
-    const int b = blockIdx.x, x = blockIdx.y, h = threadIdx.x;
+    const Packed* projected, Matrix* dh, float* df, float* parameters, float* history) {
+    constexpr int Columns = 32 / Heads;
+    int tid = threadIdx.x;
+    const int b = blockIdx.x, x = blockIdx.y * Columns + tid / Heads, h = tid % Heads;
     const Matrix basis = load_basis(p, h);
     Matrix d_basis{}, d_pole{}, d_weight{};
     constexpr int W = Coarse ? L / 2 : L;
     constexpr int Tile = 7;
     constexpr int Sections = L / Tile;
     static_assert(L % Tile == 0);
-    Matrix* tile = history + Sections * Heads;
+    float* tile = history + Sections * 8 * 32;
 
     const int xrev = blockIdx.z;
     for (int yrev = 0; yrev < 2; ++yrev) {
@@ -102,7 +124,7 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
         Matrix state{};
         for (int t = 0; t < L; ++t) {
             if (t % Tile == 0)
-                history[(t / Tile) * Heads + h] = state;
+                stash<32>(history, t / Tile, tid, state);
             int y = yrev ? L - 1 - t : t;
             int site = ((b * L + y) * L + x) * Heads + h;
             const float* f = p.factors + site * 8 + 4;
@@ -114,14 +136,14 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
         }
         Matrix carry{};
         for (int section = Sections - 1; section >= 0; --section) {
-            state = history[section * Heads + h];
+            state = restore<32>(history, section, tid);
             for (int i = 0; i < Tile; ++i) {
                 int t = section * Tile + i;
                 int y = yrev ? L - 1 - t : t;
                 int site = ((b * L + y) * L + x) * Heads + h;
                 const float* f = p.factors + site * 8 + 4;
                 Matrix source = horizontal[2 * site + xrev];
-                tile[i * Heads + h] = state;
+                stash<32>(tile, i, tid, state);
                 #pragma unroll
                 for (int lane = 0; lane < 4; ++lane)
                     state.e[lane] = replay_step(transfer, {f[0], f[1], f[2], f[3]}, lane, state.e[lane], source.e[lane]);
@@ -131,13 +153,13 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
                 int y = yrev ? L - 1 - t : t;
                 int site = ((b * L + y) * L + x) * Heads + h;
                 const float* f = p.factors + site * 8 + 4;
-                Matrix previous = tile[i * Heads + h];
+                Matrix previous = restore<32>(tile, i, tid);
                 Matrix source = horizontal[2 * site + xrev];
                 if (!Coarse || (y % 2 == 1 - yrev && x % 2 == 1 - xrev)) {
                     const Packed* g = projected + (((b * W + (Coarse ? y / 2 : y)) * W
                                       + (Coarse ? x / 2 : x)) * 4 + 2 * yrev + xrev) * 4 * Heads + 2 * h;
                     Projected upstream{{widen(g[0]), widen(g[1]), widen(g[2 * Heads]), widen(g[2 * Heads + 1])}};
-                    Matrix current = i + 1 < Tile ? tile[(i + 1) * Heads + h] : state;
+                    Matrix current = i + 1 < Tile ? restore<32>(tile, i + 1, tid) : state;
                     ProjectGradient q = project_adjoint(basis, current, upstream);
                     carry = carry + q.state;
                     d_basis = d_basis + q.basis;
@@ -242,7 +264,7 @@ __device__ void horizontal_backward(const Parameters& p, const Matrix* horizonta
 extern "C" __global__ void compact_vertical_backward_##L##_##C( \
     const float* factors, const float* basis, const float* poles, const Matrix* horizontal, \
     const Packed* projected, Matrix* dh, float* df, float* parameters) { \
-    __shared__ Matrix history[(L / 7 + 7) * H]; \
+    __shared__ float history[(L / 7 + 7) * 8 * 32]; \
     vertical_backward<L, H, C>({nullptr, nullptr, nullptr, factors, basis, poles, nullptr}, \
                               horizontal, projected, dh, df, parameters, history); \
 }

@@ -189,6 +189,11 @@ def _module(device):
     return _CudaModule(image, device)
 
 
+@cache
+def _readout_stream(device):
+    return torch.cuda.Stream(device=device)
+
+
 def _layout(drive, coarse):
     b, h, w, channels = drive.shape
     scale = 2 if coarse else 1
@@ -251,35 +256,42 @@ def native_adjoint_slab(drive, positive, gain, factors, basis, poles, weights, p
     with torch.cuda.device(device):
         module = _module(device)
         _ensure_context(module.driver, device)
-        stream = torch.cuda.current_stream(device).cuda_stream
+        main = torch.cuda.current_stream(device)
+        readout = _readout_stream(device)
 
         def launch(name, grid, threads, shared, tensors, scalar_args=()):
             if name not in module.functions:
                 module.load_function(name, shared)
+            stream = torch.cuda.current_stream(device).cuda_stream
             args = [ct.c_void_p(t.data_ptr()) for t in tensors]
             module.launch(name, grid, (threads, 1, 1), shared, stream, [*args, *scalar_args])
 
+        readout.wait_stream(main)
         launch(f"compact_horizontal_replay_{length}", (b, length, 1), 2 * heads, 0,
                (drive, gain, positive, factors, basis, poles, history))
-        dy = grad.float().contiguous()
-        pixels = projection.numel() // (8 * modes)
-        per_cta = 128 // modes
-        stride = 16 * per_cta
-        blocks = (pixels + stride - 1) // stride
-        tiles = blocks * per_cta
-        pieces = weights.new_empty((tiles, weights.numel()))
-        dw = torch.empty_like(weights)
-        launch(f"nambu_backward_{modes}_bf16", (blocks, 1, 1), 128, 0, (projection, weights, dy),
-               (ct.c_int(pixels), ct.c_int(0), ct.c_float(eps), ct.c_void_p(0), ct.c_void_p(pieces.data_ptr())))
-        launch("nambu_reduce_fp32", (weights.numel() // 32, 1, 1), 128, 0, (pieces,),
-               (ct.c_int(tiles), ct.c_int(weights.numel()), ct.c_void_p(dw.data_ptr())))
-        del pieces
-        projected_gradient = packed_readout_adjoint(projection, weights, dy, eps).contiguous()
-        del dy
-        del projection
+        with torch.cuda.stream(readout):
+            dy = grad.float().contiguous()
+            pixels = projection.numel() // (8 * modes)
+            per_cta = 128 // modes
+            stride = 16 * per_cta
+            blocks = (pixels + stride - 1) // stride
+            tiles = blocks * per_cta
+            pieces = weights.new_empty((tiles, weights.numel()))
+            dw = torch.empty_like(weights)
+            launch(f"nambu_backward_{modes}_bf16", (blocks, 1, 1), 128, 0, (projection, weights, dy),
+                   (ct.c_int(pixels), ct.c_int(0), ct.c_float(eps), ct.c_void_p(0), ct.c_void_p(pieces.data_ptr())))
+            launch("nambu_reduce_fp32", (weights.numel() // 32, 1, 1), 128, 0, (pieces,),
+                   (ct.c_int(tiles), ct.c_int(weights.numel()), ct.c_void_p(dw.data_ptr())))
+            del pieces
+            projected_gradient = packed_readout_adjoint(projection, weights, dy, eps).contiguous()
+            del dy
+            del projection
+        main.wait_stream(readout)
+        projected_gradient.record_stream(main)
+        dw.record_stream(main)
         dh = torch.empty_like(history)
         vertical = factors.new_empty((2 * b * length, heads, 24))
-        launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length, 2), heads, 0,
+        launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length * heads // 32, 2), 32, 0,
                (factors, basis, poles, history, projected_gradient, dh, df, vertical))
         del projected_gradient
         horizontal = factors.new_empty((b * length, heads, 24))
