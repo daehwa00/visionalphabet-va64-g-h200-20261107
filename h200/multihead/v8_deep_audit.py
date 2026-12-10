@@ -63,7 +63,9 @@ def audit(model, dataset_root, check_stop):
         collapse = getattr(block, "path_collapse", None)
         if collapse is not None and hasattr(collapse, "delta_re"):
             pole = torch.complex(collapse.delta_re, collapse.delta_im)
-            row["w_pole_kappa"] = torch.linalg.cond(pole + torch.eye(pole.shape[-1])).item()
+            condition = torch.linalg.cond(pole + torch.eye(pole.shape[-1]))
+            row["w_pole_kappa"] = condition.max().item()
+            row["w_pole_kappa_by_direction"] = condition.tolist()
 
         def measure(_module, _inputs, drive):
             u, poles, lanes = operands(block, drive, early, transition, heads)

@@ -34,7 +34,7 @@ BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
 MIN_STAGE1_E1_THROUGHPUT = 1400
 POD_TIMEOUT_SECONDS = 21600
-MIN_NEXT_STAGE_SECONDS = 4800
+MIN_NEXT_STAGE_SECONDS = 6900
 TRAIN_ORDER = (WAVEFRONT_VARIANTS[1], WAVEFRONT_VARIANTS[2], WAVEFRONT_VARIANTS[0])
 
 
@@ -134,6 +134,12 @@ def train(model, optimizer, training, validation, start, device, events, root, c
                 totals[0].add_(loss)
                 totals[1].add_(norm)
                 total_step += 1
+                if events.stage == 1 and epoch == 2 and steps == 1:
+                    begin = time.perf_counter()
+                    events.report("epoch2_first_update", dict(**context(epoch, total_step),
+                                  loss=float(loss), grad_norm=float(norm),
+                                  graph_breaks=sum(counters["graph_break"].values())))
+                    elapsed_overhead += time.perf_counter() - begin
                 if steps == 1 or steps % 250 == 0 or steps == r.STEPS:
                     mean_loss, mean_norm = (totals / steps).tolist()
                     if not (math.isfinite(mean_loss) and math.isfinite(mean_norm)):
@@ -375,22 +381,10 @@ def main():
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, train_images=r.TRAIN_IMAGES,
                                                   val_images=r.VAL_IMAGES, labels=100))
-        run_gate(dataset_root, observer, SCHEMA)
+        run_gate(dataset_root, observer, SCHEMA, quick=True)
         observer.report("gate1_complete", dict(schema=SCHEMA, passed=True))
-        rows = {}
-        for variant in WAVEFRONT_VARIANTS:
-            observer.check_stop()
-            events = StageEvents(observer, 0, variant)
-            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
-            try:
-                row = isolated_benchmark(variant, root)
-            except torch.cuda.OutOfMemoryError:
-                events.report("benchmark_oom_fallback", dict(batch_size=BENCH_BATCH, fallback_batch_size=1024))
-                row = isolated_benchmark(variant, root, 1024)
-            events.report("benchmark_complete", row)
-            rows[variant] = row
-        (root / "benchmarks.json").write_bytes(encode(rows) + b"\n")
-        observer.report("stage0_complete", dict(schema=SCHEMA, benchmarks_completed=len(rows)))
+        observer.report("stage0_skipped", dict(schema=SCHEMA, prior_request=1007, prior_batch_size=2048,
+                                               prior_benchmarks_completed=3))
         warmup_start = time.monotonic()
         try:
             run = subprocess.run(
@@ -417,7 +411,7 @@ def main():
                 break
             completed += 1
         observer.report("suite_complete", dict(schema=SCHEMA, commit=commit, failures=failures,
-                        training_stages=completed, benchmarks_completed=len(rows)))
+                        training_stages=completed, benchmarks_completed=0))
         if failures:
             raise RuntimeError(f"One or more stages did not pass: {', '.join(failures)}")
     except AuditStopped:

@@ -3,7 +3,7 @@ set -euo pipefail
 export H200_SUITE_STARTED="${H200_SUITE_STARTED:-$(date +%s)}"
 cd "$(dirname "$0")"
 run_id=v8-wavefront-bornwrite-suite-20261210
-root="/app/output/$run_id"
+root="/app/output/${run_id}-audit-fix"
 mkdir -p "$root/logs" "$root/cache/cuda"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
 exec 9>"$root/training.lock"
