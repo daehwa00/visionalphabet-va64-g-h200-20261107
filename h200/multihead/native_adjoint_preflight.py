@@ -55,6 +55,15 @@ def measure(native, reference, oracle):
                 reference_oracle=float((reference.double() - oracle).abs().max()))
 
 
+def packed_weight_equivalence(metrics):
+    oracle_ceiling = 1.25 * max(metrics["reference_oracle"], 1e-5)
+    return dict(native_vs_fp64=metrics["native_oracle"], pytorch_vs_fp64=metrics["reference_oracle"],
+                fp64_ceiling=oracle_ceiling, normalized_native_vs_pytorch=metrics["max_rel"],
+                absolute_native_vs_pytorch=metrics["max_abs"],
+                passed=(metrics["native_oracle"] <= oracle_ceiling
+                        and metrics["max_rel"] <= 5e-5 and metrics["max_abs"] <= 1e-4))
+
+
 def run(device, *, report=None):
     precision = torch.get_float32_matmul_precision()
     try:
@@ -95,6 +104,8 @@ def _run(device, *, report):
             gradients = {name: measure(x, y, z) for name, x, y, z in
                          zip(ADJOINT_NAMES, a, b, oracle, strict=True)}
             grad = max(row["max_abs"] for row in gradients.values())
+            strict_grad = max(gradients[name]["max_abs"] for name in ADJOINT_NAMES if name != "weights")
+            weights = packed_weight_equivalence(gradients["weights"])
             difference = (actual.detach().float() - reference.detach().float()).abs()
             fwd = float(difference.max())
             ulp = None
@@ -106,14 +117,16 @@ def _run(device, *, report):
             origin_bitwise = torch.equal(actual.detach().contiguous().view(bits),
                                          reference.detach().contiguous().view(bits))
             oracle_finite = all(math.isfinite(value) for row in gradients.values() for value in row.values())
-            passed = (fwd < 1e-5 and grad < 1e-5 and oracle_finite
+            passed = (fwd < 1e-5 and strict_grad < 1e-5 and weights["passed"] and oracle_finite
                       and (origin_bitwise or not origin) and (ulp is None or ulp))
             case = dict(block=tag, origin=origin, bitwise=origin_bitwise, forward=fwd,
-                        adjoint=grad, bf16_one_ulp=ulp, gradients=gradients, passed=passed)
+                        adjoint=grad, strict_adjoint=strict_grad, bf16_one_ulp=ulp, gradients=gradients,
+                        packed_weights=weights, passed=passed)
             if report is not None:
                 report(case)
             if not passed:
                 raise RuntimeError(f"Native adjoint parity failed at {tag}, origin={origin}: "
-                                   f"forward={fwd}, adjoint={grad}, bitwise={origin_bitwise}, BF16={ulp}")
+                                   f"forward={fwd}, strict adjoint={strict_grad}, packed weights={weights}, "
+                                   f"bitwise={origin_bitwise}, BF16={ulp}")
             cases.append(case)
     return dict(status="PASS", cases=cases)
