@@ -321,8 +321,8 @@ DEVICE void backward(Input p,Gradient g,int item,const void* grad,Backward<L>& t
 }
 
 template<int L>
-constexpr bool fits() { return sizeof(Backward<L>)<=232448 && sizeof(Forward<L>)<=232448; }
-static_assert(fits<56>() && fits<28>() && fits<14>() && fits<7>());
+constexpr bool fits=sizeof(Backward<L>)<=232448 && sizeof(Forward<L>)<=232448;
+static_assert(fits<56> && fits<28> && fits<14> && fits<7>);
 
 #ifdef __CUDACC__
 #define TILE(T) extern __shared__ __align__(16) unsigned char bytes[]; auto& tile=*reinterpret_cast<T*>(bytes)
