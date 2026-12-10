@@ -75,65 +75,64 @@ __device__ void vertical_backward(const Parameters& p, const Matrix* horizontal,
     static_assert(L % Tile == 0);
     Matrix* tile = history + Sections * Heads;
 
-    for (int xrev = 0; xrev < 2; ++xrev) {
-        for (int yrev = 0; yrev < 2; ++yrev) {
-            Matrix state{};
-            for (int t = 0; t < L; ++t) {
-                if (t % Tile == 0)
-                    history[(t / Tile) * Heads + h] = state;
+    const int xrev = blockIdx.z;
+    for (int yrev = 0; yrev < 2; ++yrev) {
+        Matrix state{};
+        for (int t = 0; t < L; ++t) {
+            if (t % Tile == 0)
+                history[(t / Tile) * Heads + h] = state;
+            int y = yrev ? L - 1 - t : t;
+            int site = ((b * L + y) * L + x) * Heads + h;
+            const float* f = p.factors + site * 8 + 4;
+            Matrix source = horizontal[2 * site + xrev];
+            #pragma unroll
+            for (int lane = 0; lane < 4; ++lane)
+                state.e[lane] = advance(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h, Heads,
+                                        lane, state.e[lane], source.e[lane]);
+        }
+        Matrix carry{};
+        for (int section = Sections - 1; section >= 0; --section) {
+            state = history[section * Heads + h];
+            for (int i = 0; i < Tile; ++i) {
+                int t = section * Tile + i;
                 int y = yrev ? L - 1 - t : t;
                 int site = ((b * L + y) * L + x) * Heads + h;
                 const float* f = p.factors + site * 8 + 4;
                 Matrix source = horizontal[2 * site + xrev];
+                tile[i * Heads + h] = state;
                 #pragma unroll
                 for (int lane = 0; lane < 4; ++lane)
                     state.e[lane] = advance(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h, Heads,
                                             lane, state.e[lane], source.e[lane]);
             }
-            Matrix carry{};
-            for (int section = Sections - 1; section >= 0; --section) {
-                state = history[section * Heads + h];
-                for (int i = 0; i < Tile; ++i) {
-                    int t = section * Tile + i;
-                    int y = yrev ? L - 1 - t : t;
-                    int site = ((b * L + y) * L + x) * Heads + h;
-                    const float* f = p.factors + site * 8 + 4;
-                    Matrix source = horizontal[2 * site + xrev];
-                    tile[i * Heads + h] = state;
-                    #pragma unroll
-                    for (int lane = 0; lane < 4; ++lane)
-                        state.e[lane] = advance(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h, Heads,
-                                                lane, state.e[lane], source.e[lane]);
+            for (int i = Tile - 1; i >= 0; --i) {
+                int t = section * Tile + i;
+                int y = yrev ? L - 1 - t : t;
+                int site = ((b * L + y) * L + x) * Heads + h;
+                const float* f = p.factors + site * 8 + 4;
+                Matrix previous = tile[i * Heads + h];
+                Matrix source = horizontal[2 * site + xrev];
+                if (!Coarse || (y % 2 == 1 - yrev && x % 2 == 1 - xrev)) {
+                    const Packed* g = projected + (((b * W + (Coarse ? y / 2 : y)) * W
+                                      + (Coarse ? x / 2 : x)) * 4 + 2 * yrev + xrev) * 4 * Heads + 2 * h;
+                    Projected upstream{{widen(g[0]), widen(g[1]), widen(g[2 * Heads]), widen(g[2 * Heads + 1])}};
+                    Matrix current = i + 1 < Tile ? tile[(i + 1) * Heads + h] : state;
+                    ProjectGradient q = project_adjoint(basis, current, upstream);
+                    carry = carry + q.state;
+                    d_basis = d_basis + q.basis;
                 }
-                for (int i = Tile - 1; i >= 0; --i) {
-                    int t = section * Tile + i;
-                    int y = yrev ? L - 1 - t : t;
-                    int site = ((b * L + y) * L + x) * Heads + h;
-                    const float* f = p.factors + site * 8 + 4;
-                    Matrix previous = tile[i * Heads + h];
-                    Matrix source = horizontal[2 * site + xrev];
-                    if (!Coarse || (y % 2 == 1 - yrev && x % 2 == 1 - xrev)) {
-                        const Packed* g = projected + (((b * W + (Coarse ? y / 2 : y)) * W
-                                          + (Coarse ? x / 2 : x)) * 4 + 2 * yrev + xrev) * 4 * Heads + 2 * h;
-                        Projected upstream{{widen(g[0]), widen(g[1]), widen(g[2 * Heads]), widen(g[2 * Heads + 1])}};
-                        Matrix current = i + 1 < Tile ? tile[(i + 1) * Heads + h] : state;
-                        ProjectGradient q = project_adjoint(basis, current, upstream);
-                        carry = carry + q.state;
-                        d_basis = d_basis + q.basis;
-                    }
-                    Pullback g = step_backward(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h,
-                                               Heads, previous, source, carry);
-                    carry = g.previous;
-                    int index = 2 * site + xrev;
-                    dh[index] = yrev ? dh[index] + g.source : g.source;
-                    write_factors(df + 8 * site + 4, g.factors, yrev || xrev);
-                    d_pole = d_pole + g.pole;
-                    d_weight = d_weight + g.weight;
-                }
+                Pullback g = step_backward(p, {f[0], f[1], f[2], f[3]}, 1, yrev, h,
+                                           Heads, previous, source, carry);
+                carry = g.previous;
+                int index = 2 * site + xrev;
+                dh[index] = yrev ? dh[index] + g.source : g.source;
+                write_factors(df + 8 * site + 4 * xrev, g.factors, yrev);
+                d_pole = d_pole + g.pole;
+                d_weight = d_weight + g.weight;
             }
         }
     }
-    write_parameters(parameters + ((b * L + x) * Heads + h) * 24, d_basis, d_pole, d_weight);
+    write_parameters(parameters + (((b * L + x) * 2 + xrev) * Heads + h) * 24, d_basis, d_pole, d_weight);
 }
 
 struct WriteGradient { Matrix basis; float direction[3]; float positive, gain; };
@@ -197,6 +196,11 @@ __device__ void horizontal_backward(const Parameters& p, const Matrix* horizonta
                                        local.write, carry + dh[2 * site + reverse]);
             WriteGradient write = pull_write(p, basis, pixel, h, Heads, g.source);
             carry = g.previous;
+            if (!reverse) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    df[8 * site + 4 + j] = df[8 * site + j] + df[8 * site + 4 + j];
+            }
             write_factors(df + 8 * site, g.factors, reverse);
             positive[site] = (reverse ? positive[site] : 0.f) + write.positive;
             gain[site] = (reverse ? gain[site] : 0.f) + write.gain;

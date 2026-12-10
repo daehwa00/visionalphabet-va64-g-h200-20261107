@@ -86,7 +86,7 @@ def check_launch_contract():
         width = length // 2 if coarse else length
         modes = 2 * heads
         expected = [
-            (f"compact_scan_{length}_{int(coarse)}", (b, heads, 1), (64, 1, 1), scratch, 9),
+            (f"compact_scan_{length}_{int(coarse)}", (b, heads, 1), (32, 1, 1), scratch, 9),
             (f"compact_finish_{modes}_{'fp32' if coarse else 'bf16'}",
              (b * width * width, 1, 1), (modes, 1, 1), 0, 3),
         ]

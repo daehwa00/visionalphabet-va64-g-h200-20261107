@@ -215,7 +215,7 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
             module.load_function(finish, 0)
         packed = tuple(t.contiguous() for t in (drive, gain, positive, factors, basis, poles, weights))
         ptrs = [ct.c_void_p(t.data_ptr()) for t in (*packed, partials, projection)]
-        module.launch(scan, (b, modes // 2, 1), (64, 1, 1), scratch, stream, ptrs)
+        module.launch(scan, (b, modes // 2, 1), (32, 1, 1), scratch, stream, ptrs)
         module.launch(finish, (pixels, 1, 1), (modes, 1, 1), 0, stream,
                       [ct.c_void_p(partials.data_ptr()), ct.c_float(eps), ct.c_void_p(result.data_ptr())])
     return result, projection
@@ -264,13 +264,13 @@ def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles,
         del projection
         dh = torch.empty_like(history)
         df = torch.empty_like(factors)
-        vertical = factors.new_empty((b * length, heads, 24))
-        launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length, 1), heads, 0,
+        vertical = factors.new_empty((2 * b * length, heads, 24))
+        launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length, 2), heads, 0,
                (factors, basis, poles, history, projected_gradient, dh, df, vertical))
         del projected_gradient
         dr, da, dg = (torch.empty_like(t, memory_format=torch.contiguous_format)
                       for t in (direction, positive, gain))
-        horizontal = torch.empty_like(vertical)
+        horizontal = factors.new_empty((b * length, heads, 24))
         launch(f"compact_horizontal_backward_{length}", (b, length, 1), heads, 0,
                (drive, gain, positive, factors, basis, poles, history, dh, dr, da, dg, df, horizontal))
     horizontal = horizontal.sum(0)

@@ -18,37 +18,46 @@ template<int L, int Heads, bool Coarse>
 __device__ void scan(const Parameters& params, Partial* partials,
                      Scratch<L, Coarse>& scratch, Packed* packed) {
     constexpr int out = Scratch<L, Coarse>::width;
-    const int b = blockIdx.x, head = blockIdx.y, x = threadIdx.x;
+    const int b = blockIdx.x, head = blockIdx.y, lane = threadIdx.x;
+    constexpr int ColumnsPerLane = (L + 31) / 32;
     const Matrix basis = load_basis(params, head);
     for (int reverse_y = 0; reverse_y < 2; ++reverse_y) {
-        Matrix vertical[2] = {};
+        Matrix vertical[ColumnsPerLane][2] = {};
         for (int t = 0; t < L; ++t) {
             int y = reverse_y ? L - 1 - t : t;
-            if (x < L)
-                scratch.row[x] = prepare(params, (b * L + y) * L + x, head, Heads, basis);
-            __syncthreads();
-            if (x < 8) {
-                int lane = x % 4, reverse_x = x / 4;
+            #pragma unroll
+            for (int j = 0; j < ColumnsPerLane; ++j) {
+                int x = lane + j * 32;
+                if (x < L)
+                    scratch.row[x] = prepare(params, (b * L + y) * L + x, head, Heads, basis);
+            }
+            __syncwarp();
+            if (lane < 8) {
+                int channel = lane % 4, reverse_x = lane / 4;
                 Complex state{};
                 for (int i = 0; i < L; ++i) {
                     int col = reverse_x ? L - 1 - i : i;
                     const Site& site = scratch.row[col];
                     state = advance(params, site.axis[0], 0, reverse_x, head, Heads,
-                                    lane, state, site.write.e[lane]);
-                    scratch.horizontal[reverse_x][col].e[lane] = state;
+                                    channel, state, site.write.e[channel]);
+                    scratch.horizontal[reverse_x][col].e[channel] = state;
                 }
             }
-            __syncthreads();
+            __syncwarp();
             bool row_selected = !Coarse || y % 2 == 1 - reverse_y;
-            if (x < L) {
+            #pragma unroll
+            for (int j = 0; j < ColumnsPerLane; ++j) {
+                int x = lane + j * 32;
+                if (x >= L)
+                    continue;
                 const Site& site = scratch.row[x];
                 for (int d = 0; d < 2; ++d) {
                     for (int lane = 0; lane < 4; ++lane)
-                        vertical[d].e[lane] = advance(params, site.axis[1], 1, reverse_y,
-                            head, Heads, lane, vertical[d].e[lane], scratch.horizontal[d][x].e[lane]);
+                        vertical[j][d].e[lane] = advance(params, site.axis[1], 1, reverse_y,
+                            head, Heads, lane, vertical[j][d].e[lane], scratch.horizontal[d][x].e[lane]);
                     if (!row_selected || (Coarse && x % 2 != 1 - d))
                         continue;
-                    Samples projected = project(basis, vertical[d]);
+                    Samples projected = project(basis, vertical[j][d]);
                     int oy = Coarse ? y / 2 : y, ox = Coarse ? x / 2 : x;
                     int pixel = (b * out + oy) * out + ox;
                     Packed* target = packed + (pixel * 4 + 2 * reverse_y + d) * 4 * Heads + 2 * head;
@@ -58,8 +67,12 @@ __device__ void scan(const Parameters& params, Partial* partials,
                     target[2 * Heads + 1] = projected.entry[3];
                 }
             }
-            __syncthreads();
-            if (reverse_y && row_selected && x < out) {
+            __syncwarp();
+            #pragma unroll
+            for (int j = 0; j < ColumnsPerLane; ++j) {
+                int x = lane + j * 32;
+                if (!reverse_y || !row_selected || x >= out)
+                    continue;
                 int y_out = Coarse ? y / 2 : y;
                 int pixel = (b * out + y_out) * out + x;
                 Samples fields[4];
@@ -72,7 +85,7 @@ __device__ void scan(const Parameters& params, Partial* partials,
                     partials[pixel * 2 * Heads + mode] = observable(params, fields, mode, 2 * Heads);
                 }
             }
-            __syncthreads();
+            __syncwarp();
         }
     }
 }
