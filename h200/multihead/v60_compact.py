@@ -12,6 +12,7 @@ from torch.library import custom_op
 from alphabet.cuda_nvrtc import _CudaModule
 from alphabet.fused_stem_ops import _compile_source
 from alphabet.nambu_readout import coefficients, components
+from alphabet.nambu_cuda import backward as readout_backward
 from transport import add, conj, matrix_product, mul
 from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
 
@@ -147,9 +148,11 @@ def rematerialized_adjoint(direction, positive, gain, factors, basis, poles, wei
 
 
 @custom_op("alphabet::v60_compact_early_backward", mutates_args={}, device_types=("cpu", "cuda"))
-def _backward(direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
+def _backward(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
               poles: Tensor, weights: Tensor, grad: Tensor, eps: float, coarse: bool,
               packed: bool) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    if drive.is_cuda:
+        return native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse)
     dtype = torch.bfloat16 if packed else torch.float32
     result = rematerialized_adjoint(direction, positive, gain, factors, basis,
                                     poles, weights, grad, eps, coarse, dtype)
@@ -157,7 +160,7 @@ def _backward(direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor
 
 
 @_backward.register_fake
-def _fake_backward(direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, packed):
+def _fake_backward(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse, packed):
     return tuple(torch.empty_like(t, memory_format=torch.contiguous_format)
                  for t in (direction, positive, gain, factors, basis, poles, weights))
 
@@ -167,7 +170,8 @@ def _module(device):
     folder = Path(__file__).parent
     header = (folder / "v60_compact_forward.h").read_text()
     body = (folder / "v60_compact_forward.cu").read_text().split("\n", 1)[1]
-    image = _compile_source(torch.cuda.get_device_capability(device), header + "\n" + body, fmad=False)
+    adjoint = (folder / "v60_compact_adjoint.cu").read_text().split("\n", 1)[1]
+    image = _compile_source(torch.cuda.get_device_capability(device), "\n".join((header, body, adjoint)), fmad=False)
     return _CudaModule(image, device)
 
 
@@ -202,6 +206,48 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
     return result
 
 
+def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weights, grad, eps, coarse):
+    b, oh, ow, modes = _layout(drive, coarse)
+    length, heads = drive.size(1), modes // 2
+    scratch = SCRATCH[length, coarse]
+    drive, gain, positive, factors, basis, poles, weights = (
+        tensor.contiguous() for tensor in (drive, gain, positive, factors, basis, poles, weights)
+    )
+    history = factors.new_empty((b, length, length, heads, 2, 8))
+    projection = drive.new_empty((b, oh, ow, 4, 2 * modes))
+    device = drive.get_device()
+    with torch.cuda.device(device):
+        module = _module(device)
+        stream = torch.cuda.current_stream(device).cuda_stream
+
+        def launch(name, grid, threads, shared, tensors):
+            if name not in module.functions:
+                module.load_function(name, shared)
+            module.launch(name, grid, (threads, 1, 1), shared, stream,
+                          [ct.c_void_p(t.data_ptr()) for t in tensors])
+
+        launch(f"compact_replay_{length}_{int(coarse)}", (b, heads, 1), 64, scratch,
+               (drive, gain, positive, factors, basis, poles, projection, history))
+        projected_gradient, dw = readout_backward(projection, weights, grad.float(), modes, eps, False)
+        del projection
+        dh = torch.empty_like(history)
+        df = torch.empty_like(factors)
+        vertical = factors.new_empty((b * length, heads, 24))
+        launch(f"compact_vertical_backward_{length}_{int(coarse)}", (b, length, 1), heads, 0,
+               (factors, basis, poles, history, projected_gradient, dh, df, vertical))
+        del projected_gradient
+        dr, da, dg = (torch.empty_like(t, memory_format=torch.contiguous_format)
+                      for t in (direction, positive, gain))
+        horizontal = torch.empty_like(vertical)
+        launch(f"compact_horizontal_backward_{length}", (b, length, 1), heads, 0,
+               (drive, gain, positive, factors, basis, poles, history, dh, dr, da, dg, df, horizontal))
+    horizontal = horizontal.sum(0)
+    vertical = vertical.sum(0)
+    db = (horizontal[:, :8] + vertical[:, :8]).contiguous()
+    dp = torch.stack(tuple(t[:, 8:].unflatten(-1, (4, 4)).transpose(0, 1) for t in (horizontal, vertical)))
+    return dr, da, dg, df, db, dp, dw
+
+
 @custom_op("alphabet::v60_compact_early", mutates_args={}, device_types="cuda")
 def _compact(drive: Tensor, direction: Tensor, positive: Tensor, gain: Tensor, factors: Tensor, basis: Tensor,
              poles: Tensor, weights: Tensor, eps: float, coarse: bool) -> Tensor:
@@ -222,7 +268,7 @@ def _cpu(drive, direction, positive, gain, factors, basis, poles, weights, eps, 
 def _save(ctx, inputs, output):
     drive, direction, positive, gain, factors, basis, poles, weights, ctx.eps, ctx.coarse = inputs
     ctx.packed = drive.dtype == torch.bfloat16
-    ctx.save_for_backward(direction, positive, gain, factors, basis, poles, weights)
+    ctx.save_for_backward(drive, direction, positive, gain, factors, basis, poles, weights)
 
 
 def _grad(ctx, grad):
