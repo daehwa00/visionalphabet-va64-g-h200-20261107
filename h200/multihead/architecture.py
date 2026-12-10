@@ -21,6 +21,7 @@ from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, tran
 from s4_runtime import bipolar_transport_readout
 from transport import Transport
 import v60_transport as v60
+import v63_transport as v63
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
@@ -35,9 +36,14 @@ DIAGONAL = "V6.0-AllStage-Lorentz2x2-Carrier-DiagSL2C"
 INPUT = "V6.1-AllStage-Lorentz2x2-Carrier-All9InputSL2C"
 MEMORY = "V6.2-Late-Lorentz2x2-Carrier-H2VMemoryAware-S4SL2C"
 STATIC_ALL = "all-stage-static-reference"
+STATIC_FULL = "V6.3-StaticP1-Full-RelRead"
+STATIC_TORQUE = "V6.3-StaticP1-TorqueOnly-RelRead"
+STATIC_UNIFIED = "V6.3-StaticP1-Full-UnifiedRq"
+STATIC_P1_VARIANTS = (STATIC_FULL, STATIC_TORQUE, STATIC_UNIFIED)
 TRAIN_VARIANTS = (DIAGONAL, INPUT, MEMORY)
 BENCH_VARIANTS = (SCALED, SL2, *TRAIN_VARIANTS)
-VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, GIBBS, SU2, U2, STATIC_ALL, *BENCH_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, GIBBS, SU2, U2, STATIC_ALL,
+            *BENCH_VARIANTS, *STATIC_P1_VARIANTS)
 
 
 @lru_cache
@@ -243,6 +249,7 @@ def build_model(variant, classes=100):
     if variant == "base":
         return model
     all_stage = variant in (DIAGONAL, INPUT, STATIC_ALL)
+    static_late = variant in STATIC_P1_VARIANTS
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(501)
         for tag, block, transition, heads in early_blocks(model):
@@ -273,7 +280,7 @@ def build_model(variant, classes=100):
             block._forward_packed = MethodType(forward, block)
 
         torch.manual_seed(501)
-        for tag, block in late_blocks(model):
+        for index, (tag, block) in enumerate(late_blocks(model)):
             reader = block.reader
             if not isinstance(reader, FactorizedMemoryReader) or reader.rank != 4:
                 raise RuntimeError("Unexpected packed Late reader")
@@ -307,6 +314,17 @@ def build_model(variant, classes=100):
                     if variant != STATIC_ALL:
                         block.v60_transport = v60.Controller(32, "diagonal" if variant == DIAGONAL else "input")
                     forward = v60.late_forward
+                if static_late:
+                    if tag.startswith("S4."):
+                        block.pole_scan.transport_min_sigma = 0.010026
+                    block.relational_readout = True
+                    block.pass1_mode = "static"
+                    block.pass2_mode = "torque_only" if variant == STATIC_TORQUE else "full"
+                    block.obs_mode = "unified_rq" if variant == STATIC_UNIFIED else "relread"
+                    block.late_first_axis = index % 2
+                    block.memory_transport = (v63.TorqueController(32) if variant == STATIC_TORQUE
+                                              else v60.Controller(32, "memory"))
+                    forward = v63.late_forward
                 if variant == MEMORY:
                     block.relational_readout = True
                     if tag.startswith("S4."):

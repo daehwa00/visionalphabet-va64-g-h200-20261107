@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v60-native-adjoint-go-suite-20261210"
+RUN_ID = "v63-staticp1-d1d2-4axiom-suite-20261210"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -97,7 +97,7 @@ def phase(epoch):
 
 
 def validate_at(epoch):
-    return epoch == 1 or epoch >= 85 or (epoch <= 80 and epoch % 10 == 0)
+    return epoch == 1 or epoch >= COOLDOWN or epoch % 10 == 0
 
 
 def milestone_at(epoch):

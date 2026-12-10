@@ -1,4 +1,5 @@
 """Deterministic clean input and validation passes with architecture audits."""
+from contextlib import contextmanager
 import math
 import time
 
@@ -14,12 +15,15 @@ from pico_golden import raw_evaluation as golden
 from imagenet100_data_runtime import (
     clean_worker_context, device_batches, init_loader_worker, transforms_for_imagenet100,
 )
-from architecture import ALL, DIAGONAL, INPUT, MEMORY, REL, SL2, U2, early_blocks, late_blocks, scaled_mixing
+from architecture import (
+    ALL, DIAGONAL, INPUT, MEMORY, REL, SL2, STATIC_P1_VARIANTS, U2, early_blocks, late_blocks, scaled_mixing,
+)
 from lorentz_audit import statistics
 from recipe import TRAIN_IMAGES
 from subset import check_manifest
 from transport_audit import gibbs_static, measure
 import v60_audit
+import staticp1_audit
 
 collect_validation = golden.collect_validation
 scores = golden.scores
@@ -39,8 +43,8 @@ def sequential_loader(root, split, *, workers, batch_size, persistent=False):
     check_manifest(dataset, split)
     loader = DataLoader(
         dataset, batch_size=batch_size, shuffle=False, num_workers=workers,
-        pin_memory=True, prefetch_factor=2, persistent_workers=persistent,
-        multiprocessing_context=clean_worker_context(), worker_init_fn=init_loader_worker,
+        pin_memory=True, prefetch_factor=2 if workers else None, persistent_workers=persistent,
+        multiprocessing_context=clean_worker_context() if workers else None, worker_init_fn=init_loader_worker,
         generator=torch.Generator().manual_seed(508), collate_fn=collate_uint8,
     )
     loader.random_erasing_prob = 0.0
@@ -97,6 +101,10 @@ def spectral_matrices(model):
 
 
 def spectral_audit(model, dataset_root, check_stop):
+    if model.suite_variant in STATIC_P1_VARIANTS:
+        return staticp1_audit.audit(model, lambda: golden.spectral_audit(
+            model, dataset_root, check_stop, matrices=spectral_matrices,
+        ))
     rows, aggregates, hooks = {}, {}, []
     nonfinite = 0
 
@@ -161,26 +169,54 @@ def spectral_audit(model, dataset_root, check_stop):
     return audit
 
 
+@contextmanager
+def descriptor_precision(model, precision):
+    if precision == "fp32":
+        yield
+        return
+    if precision != "bf16":
+        raise ValueError(precision)
+    hook = model.classifier.register_forward_pre_hook(
+        lambda _module, args: (args[0].bfloat16().float(), *args[1:]),
+    )
+    try:
+        yield
+    finally:
+        hook.remove()
+
+
 @torch.inference_mode()
-def precise_validation(model, loader, device, check_stop):
-    """Use the same BF16 descriptor with a double-accumulated RAW affine head."""
+def validation_descriptors(model, loader, device, check_stop, precision):
     model.eval()
-    logits, labels, native_logits = [], [], []
-    head = model.classifier.affine
-    weight, bias = head.linear.weight.double(), head.linear.bias.double()
-    fold_scale = head.standardizer.eval_full_scales().double() if not head.folded_standardizer else None
+    descriptors, labels = [], []
     for index, (inputs, targets) in enumerate(device_batches(loader, device, channels_last=True)):
         if index % 128 == 0:
             check_stop()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            native, *_, descriptor = model(inputs)
-        descriptor = descriptor.double()
-        if fold_scale is not None:
-            descriptor = descriptor * fold_scale
-        logits.append(torch.nn.functional.linear(descriptor, weight, bias))
-        native_logits.append(native)
+            descriptor = model(inputs)[-1]
+        descriptors.append(descriptor)
         labels.append(targets)
-    logits, labels, native_logits = map(torch.cat, (logits, labels, native_logits))
-    if labels.numel() != 5000 or not torch.isfinite(logits).all() or not torch.isfinite(native_logits).all():
-        raise RuntimeError("Incomplete or nonfinite final validation")
-    return logits, labels, native_logits
+    descriptors, labels = map(torch.cat, (descriptors, labels))
+    if (labels.numel() != 5000 or descriptors.dtype != torch.float32 or
+            not torch.isfinite(descriptors).all()):
+        raise RuntimeError("Incomplete or nonfinite final descriptors")
+    if precision == "bf16" and not torch.equal(descriptors, descriptors.bfloat16().float()):
+        raise RuntimeError("Descriptor rounding was bypassed")
+    return descriptors, labels
+
+
+@torch.inference_mode()
+def score_affines(model, descriptors):
+    head = model.classifier.affine
+    weight, bias = head.linear.weight.double(), head.linear.bias.double()
+    scales = head.standardizer.eval_full_scales().double() if not head.folded_standardizer else None
+    values = descriptors.double()
+    if scales is not None:
+        values = values * scales
+    precise = torch.nn.functional.linear(values, weight, bias)
+    groups = descriptors.split(256)
+    native = torch.cat([head(torch.nn.functional.pad(group, (0, 0, 0, 256 - len(group))))[:len(group)]
+                        for group in groups])
+    if not torch.isfinite(precise).all() or not torch.isfinite(native).all():
+        raise FloatingPointError("Nonfinite frozen or folded affine output")
+    return precise, native
