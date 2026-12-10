@@ -97,8 +97,9 @@ def check_launch_contract():
             assert stream == 17 and functions[name] == smem
             calls.append((name, grid, block, smem, len(operands)))
 
-        driver = SimpleNamespace(functions=functions, load_function=functions.__setitem__, launch=launch)
+        driver = SimpleNamespace(driver=None, functions=functions, load_function=functions.__setitem__, launch=launch)
         with (patch.object(v60_compact, "_module", return_value=driver),
+              patch.object(v60_compact, "_ensure_context"),
               patch.object(torch.cuda, "device", return_value=nullcontext()),
               patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=17))):
             out = v60_compact.launch_compact(*args, 1e-6, coarse)

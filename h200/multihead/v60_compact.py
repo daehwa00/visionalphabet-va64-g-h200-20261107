@@ -9,7 +9,7 @@ from torch import Tensor
 from torch.func import vjp
 from torch.library import custom_op
 
-from alphabet.cuda_nvrtc import _CudaModule
+from alphabet.cuda_nvrtc import _CudaModule, _ensure_context
 from alphabet.fused_stem_ops import _compile_source
 from alphabet.nambu_readout import coefficients, components
 from alphabet.nambu_cuda import backward as readout_backward
@@ -191,6 +191,7 @@ def launch_compact(drive, positive, gain, factors, basis, poles, weights, eps, c
     device = drive.get_device()
     with torch.cuda.device(device):
         module = _module(device)
+        _ensure_context(module.driver, device)
         stream = torch.cuda.current_stream(device).cuda_stream
         suffix = "fp32" if coarse else "bf16"
         scan, finish = f"compact_scan_{length}_{int(coarse)}", f"compact_finish_{modes}_{suffix}"
@@ -218,6 +219,7 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
     device = drive.get_device()
     with torch.cuda.device(device):
         module = _module(device)
+        _ensure_context(module.driver, device)
         stream = torch.cuda.current_stream(device).cuda_stream
 
         def launch(name, grid, threads, shared, tensors):
