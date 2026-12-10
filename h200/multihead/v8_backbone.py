@@ -15,14 +15,16 @@ from alphabet.softball_ref3x3_fast import _grouped_paths, entries, normalize
 
 from v8_wavefront import wavefront
 from v8_fused import early_fused, late_fused
+from v8_axial import AXIAL_VARIANTS, axis_poles, early as axial_early, late as axial_late, reference_states
 
 VARIANTS = ("V8.0-Static", "V8.1-BornWrite", "V8.2-Feedback")
 
 
 class Controls(nn.Module):
-    def __init__(self, heads, mode):
+    def __init__(self, heads, mode, axial=False):
         super().__init__()
         self.mode = mode
+        self.axial = axial
         self.b_max, self.d_max = 0.5, 0.25
         if mode:
             self.b_raw = nn.Parameter(torch.zeros(heads))
@@ -112,8 +114,10 @@ def _match_cpu(pinned, active, static):
 
 def _early_states(drive, px, py, controller, coarse, normalize_gain, mode):
     u = torch.stack(drive.float().chunk(2, -1), -1)
-    poles = _quadrants(_pair(*px[:2]), _pair(*py[:2]), _pair(*px[2:]), _pair(*py[2:]))
-    states = _run(u, poles, controller(u, poles, 4), mode, coarse)
+    pack = axis_poles if controller.axial else _quadrants
+    poles = pack(_pair(*px[:2]), _pair(*py[:2]), _pair(*px[2:]), _pair(*py[2:]))
+    run = reference_states if controller.axial else _run
+    states = run(u, poles, controller(u, poles, 4), mode, coarse)
     return states, _early_inverse(drive, px, py, coarse, normalize_gain)
 
 
@@ -166,10 +170,12 @@ def _early_scan(block, collapse, px, py, drive, *, coarse=False, gain_normalizat
         return result if coarse else result.to(drive.dtype)
     if drive.is_cuda:
         u = torch.stack(drive.float().chunk(2, -1), -1)
-        poles = _quadrants(_pair(*px[:2]), _pair(*py[:2]), _pair(*px[2:]), _pair(*py[2:]))
+        pack = axis_poles if controller.axial else _quadrants
+        poles = pack(_pair(*px[:2]), _pair(*py[:2]), _pair(*px[2:]), _pair(*py[2:]))
         inverse = _early_inverse(drive, px, py, coarse, gain_normalization)
         weights = _early_weights(collapse, coarse)
-        result = early_fused(u, poles, controller(u, poles, 4), weights, inverse,
+        run = axial_early if controller.axial else early_fused
+        result = run(u, poles, controller(u, poles, 4), weights, inverse,
                              controller.mode, coarse, drive.dtype == torch.bfloat16)
         return (result if coarse else result.to(drive.dtype)).chunk(2, -1)
     if not controller.mode:
@@ -192,6 +198,13 @@ def _transition_descriptor(block, px, py, drive):
         return torch.log1p(energy.mean((1, 2))).transpose(-1, -2).flatten(1)
 
     if drive.is_cuda:
+        if controller.axial:
+            u = torch.stack(drive.float().chunk(2, -1), -1)
+            poles = axis_poles(_pair(*px[:2]), _pair(*py[:2]), _pair(*px[2:]), _pair(*py[2:]))
+            inverse = _early_inverse(drive, px, py, False, gain)
+            energy = axial_early(u, poles, controller(u, poles, 4), u.new_empty(0), inverse,
+                                 controller.mode, False, drive.dtype == torch.bfloat16, False, True)
+            return torch.log1p(energy).transpose(-1, -2).flatten(1)
         return wavefront_descriptor(controller.mode)
     _, pinned = run_product_scan_pipeline_packed(
         px, py, drive, epilogue="coarse", gain_normalization=gain,
@@ -207,8 +220,10 @@ def _late_fields(drive, axes, controller, mode, promote):
     u = torch.stack(entries(query), -1)
     x, y = (axis[:, :8].reshape(-1, 2) for axis in axes)
     ones = torch.stack((torch.ones_like(x[:, 0]), torch.zeros_like(x[:, 0])), -1)
-    poles = _quadrants(x, y, ones, ones)
-    states = _run(u, poles, controller(u, poles, 8), mode, False)
+    pack = axis_poles if controller.axial else _quadrants
+    poles = pack(x, y, ones, ones)
+    run = reference_states if controller.axial else _run
+    states = run(u, poles, controller(u, poles, 8), mode, False)
     # Convert physical (vertical, horizontal) slots to the archived readout ABI.
     plane = states.unflatten(-2, (2, 2)).permute(4, 6, 5, 0, 1, 2, 3)
     grouped = _grouped_paths(query, plane, drive.dtype, promote)
@@ -229,8 +244,10 @@ def _late_forward(block, source):
         query = torch.stack(normalize(drive).chunk(2, -1), -1).unflatten(-2, (32, 2))
         x, y = (axis[:, :8].reshape(-1, 2) for axis in axes)
         ones = torch.stack((torch.ones_like(x[:, 0]), torch.zeros_like(x[:, 0])), -1)
-        poles = _quadrants(x, y, ones, ones)
-        observed = late_fused(query, poles, controller(query, poles, 8),
+        pack = axis_poles if controller.axial else _quadrants
+        poles = pack(x, y, ones, ones)
+        run = axial_late if controller.axial else late_fused
+        observed = run(query, poles, controller(query, poles, 8),
                               controller.mode, drive.dtype == torch.bfloat16, promote)
         collapsed = collapse.collapse_grouped(observed)
     else:
@@ -252,9 +269,10 @@ def install(model, variant):
     # Dynamo guards the generated forward through the original module name.
     scan_stage._v8_early_scan = v3_even42._v8_early_scan = _early_scan
     scan_stage._v8_descriptor = _transition_descriptor
-    mode = VARIANTS.index(variant)
+    axial = variant in AXIAL_VARIANTS
+    mode = (2 if variant == AXIAL_VARIANTS[1] else 0) if axial else VARIANTS.index(variant)
     for _, block, transition, heads in early_blocks(model):
-        block.v8_controls = Controls(heads, mode)
+        block.v8_controls = Controls(heads, mode, axial)
         old = "collapse.scan(" if transition else "block.path_collapse.scan("
         module = "self, collapse" if transition else "block, block.path_collapse"
         # Adapt the pinned forward directly, because its generated wrapper has no
@@ -277,7 +295,7 @@ def install(model, variant):
         forward.__globals__["_v8_descriptor"] = _transition_descriptor
         block._forward_packed = MethodType(forward, block)
     for _, block in late_blocks(model):
-        block.v8_controls = Controls(32, mode)
+        block.v8_controls = Controls(32, mode, axial)
         block._forward_packed = MethodType(_late_forward, block)
     model.suite_variant = variant
     return model

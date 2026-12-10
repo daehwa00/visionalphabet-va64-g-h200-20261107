@@ -84,17 +84,18 @@ early_fused.register_autograd(_backward, setup_context=_save)
 def _late_entry():
     library = ctypes.CDLL(os.environ["ALPHABET_V8_LIBRARY"])
     entry = library.alphabet_v8_late
-    entry.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
+    entry.argtypes = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
     entry.restype = ctypes.c_int
     return entry
 
 
 def _late_launch(query, poles, controls, mode, bf16, promote, outputs):
     batch, n, _, heads, _, _ = query.shape
+    directional_grad = query.new_empty((4, *query.shape)) if outputs[1] is not None else None
     with torch.cuda.device(query.device):
         stream = torch.cuda.current_stream(query.device).cuda_stream
         tensors = tuple(v.contiguous() if v is not None else None
-                        for v in (query, poles, controls, *outputs))
+                        for v in (query, poles, controls, *outputs, directional_grad))
         pointers = [v.data_ptr() if v is not None else None for v in tensors]
         status = _late_entry()(*pointers, batch, n, heads, mode, bf16, promote, stream)
     if status:

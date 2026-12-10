@@ -2,8 +2,8 @@
 set -euo pipefail
 export H200_SUITE_STARTED="${H200_SUITE_STARTED:-$(date +%s)}"
 cd "$(dirname "$0")"
-run_id=v8-wavefront-bornwrite-suite-20261210
-root="/app/output/${run_id}-audit-fix"
+run_id=v8-fast-n2late-axial-suite-20261211
+root="/app/output/$run_id"
 mkdir -p "$root/logs" "$root/cache/cuda"
 exec > >(tee -a "$root/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
 exec 9>"$root/training.lock"
@@ -11,7 +11,7 @@ flock -n 9
 
 export H200_AUDIT_ROOT="$root" H200_RUN_ID="${H200_RUN_ID:-$run_id}"
 export H200_AUDIT_COMMIT="$(git rev-parse HEAD)"
-export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v8-wavefront-bornwrite-suite-20261210/h200/multihead/STOP}"
+export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/v8-fast-n2late-axial-suite-20261211/h200/multihead/STOP}"
 export CUDA_CACHE_PATH="$root/cache/cuda"
 export TORCHINDUCTOR_CACHE_DIR="$root/cache/inductor" TRITON_CACHE_DIR="$root/cache/triton"
 export LNET_LAUNCH_CACHE="$root/cache/launch" ALPHABET_LAUNCH_CACHE="$root/cache/launch"
@@ -50,7 +50,15 @@ if ! command -v nvcc >/dev/null || ! command -v ptxas >/dev/null; then
     fi
 fi
 
-export ALPHABET_V8_LIBRARY="$root/cache/cuda/v8-pass2-sm90.so"
-nvcc --std=c++17 --shared -O3 -Xcompiler=-fPIC -Xptxas=-v --threads 2 \
-    -gencode arch=compute_90,code=sm_90 v8_late.cu -o "$ALPHABET_V8_LIBRARY"
+export ALPHABET_V8_LIBRARY="$root/cache/cuda/v8-pass3-sm90.so"
+export ALPHABET_AXIAL_LIBRARY="$root/cache/cuda/v8-axial-sm90.so"
+export ALPHABET_V83_LIBRARY="$root/cache/cuda/v83-sm90.so"
+
+compile_library() {
+    nvcc --std=c++17 --shared -O3 -Xcompiler=-fPIC -Xptxas=-v --threads 2 \
+        -gencode arch=compute_90,code=sm_90 "$1" -o "$2"
+}
+compile_library v8_late.cu "$ALPHABET_V8_LIBRARY"
+compile_library v8_axial.cu "$ALPHABET_AXIAL_LIBRARY"
+compile_library v83.cu "$ALPHABET_V83_LIBRARY"
 exec python3 -u suite.py

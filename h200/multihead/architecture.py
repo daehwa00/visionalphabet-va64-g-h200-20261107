@@ -22,6 +22,8 @@ from s4_runtime import bipolar_transport_readout
 from transport import Transport
 
 from v8_backbone import VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
+from v83 import CAP10 as N2LATE_CAP10, VARIANT as N2LATE, install as install_n2late
+from v8_axial import AXIAL_VARIANTS
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
@@ -34,7 +36,8 @@ SU2 = "V4.6-Late-Gibbs2x2-Carrier-RelRead-S4SU2Transport"
 U2 = "V4.6-BiPolar-S4U2Transport-ScaledUG"
 TRAIN_VARIANTS = (SL2, SU2, U2)
 BENCH_VARIANTS = (SCALED, GIBBS, *TRAIN_VARIANTS)
-VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS, *WAVEFRONT_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS, *WAVEFRONT_VARIANTS, *AXIAL_VARIANTS,
+            N2LATE, N2LATE_CAP10)
 
 
 @lru_cache
@@ -234,7 +237,9 @@ def adapter_forward(kind):
 
 
 def build_model(variant, classes=100):
-    if variant in WAVEFRONT_VARIANTS:
+    if variant in (N2LATE, N2LATE_CAP10):
+        return install_n2late(build_model(SCALED, classes), variant)
+    if variant in (*WAVEFRONT_VARIANTS, *AXIAL_VARIANTS):
         return install_wavefront(build_model(SCALED, classes), variant)
     if variant not in VARIANTS:
         raise ValueError(variant)

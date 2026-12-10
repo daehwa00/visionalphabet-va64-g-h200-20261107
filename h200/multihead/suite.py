@@ -20,22 +20,23 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import WAVEFRONT_VARIANTS
-from v8_gate import run_gate
+from architecture import AXIAL_VARIANTS, N2LATE, N2LATE_CAP10, early_blocks
+from v8_fast_gate import run_fast_gate
 from v8_deep_audit import audit
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v8.wavefront.raw.v1"
+SCHEMA = "alphabet.v8.fast.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
 MIN_STAGE1_E1_THROUGHPUT = 1400
 POD_TIMEOUT_SECONDS = 21600
-MIN_NEXT_STAGE_SECONDS = 6900
-TRAIN_ORDER = (WAVEFRONT_VARIANTS[1], WAVEFRONT_VARIANTS[2], WAVEFRONT_VARIANTS[0])
+MIN_STAGE_SECONDS = {2: 6200, 3: 7000}
+TRAIN_ORDER = (N2LATE, N2LATE_CAP10, AXIAL_VARIANTS[1])
+BENCH_ORDER = (N2LATE, AXIAL_VARIANTS[1])
 
 
 class StageEvents:
@@ -262,9 +263,11 @@ def train_variant(variant, root, dataset_root, device, events, commit):
     val_batch = safe_chunk(128, 4)
     validation = evaluation.sequential_loader(dataset_root, "val", workers=4, batch_size=val_batch, persistent=True)
     try:
+        control = early_blocks(model)[0][1].v8_controls
         events.report("stage_started", dict(**context(start, start * r.STEPS), commit=commit, batch_size=r.BATCH,
                       steps_per_epoch=r.STEPS, train_workers=training[0].num_workers,
                       train_loader_chunk=training[0].batch_size, train_images=r.TRAIN_IMAGES, val_images=r.VAL_IMAGES,
+                      b_max=control.b_max, d_max=control.d_max,
                       parameters=sum(p.numel() for p in model.parameters()), drop_path_rate=0.0))
         train(model, optimizer, training, validation, start, device, events, root, commit)
         del optimizer
@@ -381,10 +384,18 @@ def main():
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, train_images=r.TRAIN_IMAGES,
                                                   val_images=r.VAL_IMAGES, labels=100))
-        run_gate(dataset_root, observer, SCHEMA, quick=True)
+        run_fast_gate(dataset_root, root, observer, SCHEMA)
         observer.report("gate1_complete", dict(schema=SCHEMA, passed=True))
-        observer.report("stage0_skipped", dict(schema=SCHEMA, prior_request=1007, prior_batch_size=2048,
-                                               prior_benchmarks_completed=3))
+        benchmarks = {}
+        for variant in BENCH_ORDER:
+            observer.check_stop()
+            events = StageEvents(observer, 0, variant)
+            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000))
+            row = isolated_benchmark(variant, root)
+            events.report("benchmark_complete", row)
+            benchmarks[variant] = row
+        (root / "benchmarks.json").write_bytes(encode(benchmarks) + b"\n")
+        observer.report("stage0_complete", dict(schema=SCHEMA, benchmarks_completed=len(benchmarks)))
         warmup_start = time.monotonic()
         try:
             run = subprocess.run(
@@ -400,9 +411,10 @@ def main():
         for stage, variant in enumerate(TRAIN_ORDER, 1):
             observer.check_stop()
             remaining = deadline - time.time()
-            if stage > 1 and remaining < MIN_NEXT_STAGE_SECONDS:
+            minimum = MIN_STAGE_SECONDS.get(stage, 0)
+            if remaining < minimum:
                 observer.report("time_budget_guard", dict(schema=SCHEMA, next_stage=stage,
-                                remaining_seconds=remaining, minimum_seconds=MIN_NEXT_STAGE_SECONDS))
+                                remaining_seconds=remaining, minimum_seconds=minimum))
                 break
             reset_runtime()
             events = StageEvents(observer, stage, variant)
@@ -411,7 +423,7 @@ def main():
                 break
             completed += 1
         observer.report("suite_complete", dict(schema=SCHEMA, commit=commit, failures=failures,
-                        training_stages=completed, benchmarks_completed=0))
+                        training_stages=completed, benchmarks_completed=len(benchmarks)))
         if failures:
             raise RuntimeError(f"One or more stages did not pass: {', '.join(failures)}")
     except AuditStopped:

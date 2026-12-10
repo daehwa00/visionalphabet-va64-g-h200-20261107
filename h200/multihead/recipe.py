@@ -6,9 +6,9 @@ from pathlib import Path
 import torch
 from torch.nn import functional as F
 
-from architecture import build_model
+from architecture import N2LATE, N2LATE_CAP10, build_model
 
-RUN_ID = "v8-wavefront-bornwrite-suite-20261210"
+RUN_ID = "v8-fast-n2late-axial-suite-20261211"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -51,6 +51,11 @@ def build_optimizer(model):
     if len(cayley) != 9:
         raise RuntimeError("Canonical Nano must have nine Cayley-coordinate tensors")
     manifest["standard"] = [name for name in manifest["standard"] if name not in cayley] + cayley
+    if getattr(model, "suite_variant", None) in (N2LATE, N2LATE_CAP10):
+        for group in manifest.values():
+            group[:] = [name for name in group if name in named or not (
+                ".pole_scan." in name and name.endswith((".phase_x", ".phase_y"))
+            )]
     grouped = set().union(*manifest.values())
     for name, parameter in named.items():
         if name in grouped:
