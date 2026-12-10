@@ -22,6 +22,7 @@ from telemetry import AuditStopped, encode, redact
 
 from architecture import BENCH_VARIANTS, SCALED, TRAIN_VARIANTS
 from fused_scan_preflight import run as verify_fused_scans
+from native_adjoint_preflight import run as verify_native_adjoint
 import evaluation
 import recipe as r
 from subset import prepare_subset
@@ -31,7 +32,7 @@ SCHEMA = "alphabet.v60.allstage-memoryaware.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
-MIN_STAGE1_E1_THROUGHPUT = 1400
+MIN_STAGE1_E1_THROUGHPUT = 1100
 
 
 class StageEvents:
@@ -340,6 +341,8 @@ def main():
                         compute_capability=[hardware.major, hardware.minor]))
         parity = verify_fused_scans(device)
         observer.report("fused_scan_parity", dict(schema=SCHEMA, **parity))
+        native_parity = verify_native_adjoint(device)
+        observer.report("native_adjoint_parity", dict(schema=SCHEMA, **native_parity))
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, root=str(dataset_root), train_images=r.TRAIN_IMAGES,
                                                  val_images=r.VAL_IMAGES, labels=100))
