@@ -5,6 +5,7 @@ from functools import cache, partial
 from pathlib import Path
 
 import torch
+import triton
 from torch import Tensor
 from torch.func import vjp
 from torch.library import custom_op
@@ -104,10 +105,18 @@ def packed_readout(packed, weights, eps):
     return torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
 
 
+def packed_readout_adjoint(packed, weights, grad, eps):
+    # Disable contraction only in the readout VJP. FMA changes the result
+    # at BF16 midpoints before the cotangent enters the native adjoint.
+    with triton.knobs.language.scope():
+        triton.knobs.language.default_fp_fusion = False
+        return _packed_readout_adjoint(packed, weights, grad, eps)
+
+
 @torch.compile(fullgraph=True, dynamic=False,
                options={"emulate_precision_casts": True, "max_autotune_pointwise": True,
-                        "coordinate_descent_tuning": True})
-def packed_readout_adjoint(packed, weights, grad, eps):
+                        "coordinate_descent_tuning": True, "compile_threads": 1})
+def _packed_readout_adjoint(packed, weights, grad, eps):
     _, pullback = vjp(partial(packed_readout, weights=weights, eps=eps), packed)
     return pullback(grad)[0]
 

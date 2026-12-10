@@ -341,7 +341,9 @@ def main():
                         compute_capability=[hardware.major, hardware.minor]))
         parity = verify_fused_scans(device)
         observer.report("fused_scan_parity", dict(schema=SCHEMA, **parity))
-        native_parity = verify_native_adjoint(device)
+        native_parity = verify_native_adjoint(
+            device, report=lambda case: observer.report("native_adjoint_case", dict(schema=SCHEMA, **case)),
+        )
         observer.report("native_adjoint_parity", dict(schema=SCHEMA, **native_parity))
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, root=str(dataset_root), train_images=r.TRAIN_IMAGES,

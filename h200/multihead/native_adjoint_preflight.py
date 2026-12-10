@@ -1,13 +1,70 @@
 """Verify the packed Early CUDA forward and adjoints before training."""
+import math
+
 import torch
+
+from alphabet.nambu_readout import components
 
 from architecture import DIAGONAL, build_model, early_blocks
 from lorentz import generators
-from v60_compact import _compact, reference as packed_reference
+from transport import add, matrix_product, mul
+from v60_compact import (
+    _compact, basis_entries, hermitian, horizontal_operands, reference as packed_reference, vertical_operands,
+)
+from v60_paired_cuda import paired_reference
 from v60_transport import compact_inputs
 
 
-def run(device):
+ADJOINT_NAMES = ("direction", "positive", "gain", "factors", "basis", "poles", "weights")
+
+
+def fp64_reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, dtype):
+    """Evaluate the ordered packed equations in float64 at the production BF16 cast boundaries."""
+    x_factors, y_factors = factors.unbind(-2)
+    x_poles, y_poles = poles.unbind(0)
+    horizontal = paired_reference(
+        *horizontal_operands(direction, positive, gain, x_factors, basis, x_poles), 2, False)
+    vertical = paired_reference(*vertical_operands(*horizontal, y_factors, y_poles), 1, coarse)
+    frame = basis_entries(basis)
+    field = tuple(zip(*(plane.movedim(0, 3).unbind(-1) for plane in vertical), strict=True))
+    left, right = matrix_product(frame, field, 2), hermitian(frame)
+
+    def entry(row, column):
+        return add(mul(left[2 * row], right[column]), mul(left[2 * row + 1], right[column + 2]))
+
+    upper, cross, lower = entry(0, 0), entry(0, 1), entry(1, 1)
+    real = torch.stack((upper[0], cross[0]), -1).flatten(-2)
+    imag = torch.stack((lower[0], cross[1]), -1).flatten(-2)
+    packed = torch.cat((real, imag), -1).to(dtype).double()
+    modes = weights.size(-1)
+    ore = weights[18:34].T.reshape(modes, 4, 4)
+    oim = weights[34:50].T.reshape(modes, 4, 4)
+    vacuum = tuple(weights[16:18].unbind(0))
+    _, _, _, (lr, li), (qr, qi) = components(
+        packed, (), (weights[:4], weights[4:8], ore, oim), (weights[8:12], weights[12:16]),
+        vacuum, (weights[50:54], weights[54:58], weights[58:62]), eps, False,
+    )
+    result = torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
+    return result if coarse else result.to(dtype)
+
+
+def measure(native, reference, oracle):
+    difference = float((native - reference).abs().max())
+    return dict(max_abs=difference, max_rel=difference / max(1., float(reference.abs().max())),
+                native_oracle=float((native.double() - oracle).abs().max()),
+                reference_oracle=float((reference.double() - oracle).abs().max()))
+
+
+def run(device, *, report=None):
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        return _run(device, report=report)
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+
+def _run(device, *, report):
     cases = []
     model = build_model(DIAGONAL).to(device)
     generator = torch.Generator(device=device).manual_seed(501)
@@ -32,7 +89,12 @@ def run(device):
             upstream = (.01 * torch.randn(actual.shape, device=device, generator=generator)).to(actual.dtype)
             a = torch.autograd.grad(actual, args, upstream)
             b = torch.autograd.grad(reference, args, upstream)
-            grad = max(float((x - y).abs().max()) for x, y in zip(a, b, strict=True))
+            fp64 = tuple(x.detach().double().requires_grad_() for x in args)
+            exact = fp64_reference(*fp64, eps, coarse, drive.dtype)
+            oracle = torch.autograd.grad(exact, fp64, upstream.to(exact.dtype))
+            gradients = {name: measure(x, y, z) for name, x, y, z in
+                         zip(ADJOINT_NAMES, a, b, oracle, strict=True)}
+            grad = max(row["max_abs"] for row in gradients.values())
             difference = (actual.detach().float() - reference.detach().float()).abs()
             fwd = float(difference.max())
             ulp = None
@@ -43,10 +105,15 @@ def run(device):
             bits = torch.int32 if coarse else torch.int16
             origin_bitwise = torch.equal(actual.detach().contiguous().view(bits),
                                          reference.detach().contiguous().view(bits))
-            if not (fwd < 1e-5 and grad < 1e-5 and (origin_bitwise or not origin)
-                    and (ulp is None or ulp)):
+            oracle_finite = all(math.isfinite(value) for row in gradients.values() for value in row.values())
+            passed = (fwd < 1e-5 and grad < 1e-5 and oracle_finite
+                      and (origin_bitwise or not origin) and (ulp is None or ulp))
+            case = dict(block=tag, origin=origin, bitwise=origin_bitwise, forward=fwd,
+                        adjoint=grad, bf16_one_ulp=ulp, gradients=gradients, passed=passed)
+            if report is not None:
+                report(case)
+            if not passed:
                 raise RuntimeError(f"Native adjoint parity failed at {tag}, origin={origin}: "
                                    f"forward={fwd}, adjoint={grad}, bitwise={origin_bitwise}, BF16={ulp}")
-            cases.append(dict(block=tag, origin=origin, bitwise=origin_bitwise,
-                              forward=fwd, adjoint=grad, bf16_one_ulp=ulp))
+            cases.append(case)
     return dict(status="PASS", cases=cases)
