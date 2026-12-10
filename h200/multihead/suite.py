@@ -21,6 +21,7 @@ from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
 from architecture import BENCH_VARIANTS, SCALED, TRAIN_VARIANTS
+from fused_scan_preflight import run as verify_fused_scans
 import evaluation
 import recipe as r
 from subset import prepare_subset
@@ -30,6 +31,7 @@ SCHEMA = "alphabet.v60.allstage-memoryaware.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
+MIN_STAGE1_E1_THROUGHPUT = 1400
 
 
 class StageEvents:
@@ -151,8 +153,18 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             else:
                 row["validation_raw"] = None
             events.report("epoch", dict(**context(epoch, total_step), **row))
-            if epoch % 5 == 0 or r.milestone_at(epoch) or events.observer.stop:
+            speed_failed = (
+                events.stage == 1 and epoch == 1
+                and row["throughput_img_s"] < MIN_STAGE1_E1_THROUGHPUT
+            )
+            if epoch % 5 == 0 or r.milestone_at(epoch) or events.observer.stop or speed_failed:
                 save_boundary(root, model, optimizer, epoch, row, commit)
+            if speed_failed:
+                events.report("throughput_gate_failed", dict(
+                    **context(epoch, total_step), throughput_img_s=row["throughput_img_s"],
+                    min_throughput_img_s=MIN_STAGE1_E1_THROUGHPUT,
+                ))
+                raise AuditStopped("Stage 1 epoch 1 throughput below deployment threshold")
             events.check_stop()
     finally:
         if batches is not None:
@@ -326,6 +338,8 @@ def main():
         observer.report("started", dict(schema=SCHEMA, commit=commit, torch_version=torch.__version__,
                         cuda_version=torch.version.cuda, device_memory_gib=hardware.total_memory / GIB,
                         compute_capability=[hardware.major, hardware.minor]))
+        parity = verify_fused_scans(device)
+        observer.report("fused_scan_parity", dict(schema=SCHEMA, **parity))
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, root=str(dataset_root), train_images=r.TRAIN_IMAGES,
                                                  val_images=r.VAL_IMAGES, labels=100))

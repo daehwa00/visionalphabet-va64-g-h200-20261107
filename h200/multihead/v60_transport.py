@@ -10,7 +10,8 @@ from alphabet.anchored_fullrank_observable import SCAN_TO_PAULI
 from alphabet.packed_execution import weighted_s2d_packed
 from lorentz import (collapse_lanes, generators, late_lanes, packed_early, source_entries, states, zoh)
 from pure_relation import DIRECTIONS
-from transport import add, conj, congruence, lorentz, matrix_product, mul, pair, pauli, sweep, unitary
+from transport import add, conj, congruence, lorentz, mul, pair, pauli, unitary
+from v60_matrix_cuda import matrix_affine
 from v60_scalar_cuda import scalar_affine
 
 
@@ -168,55 +169,19 @@ def diagonal_sweep(inputs, pole, weights, raw, decay, dim, reverse):
                torch.stack((zero, -sine, sine, zero), -1))
     coefficients = mul(pole, factors)
     weighted = mul(weights, inputs)
-    if inputs[0].is_cuda:
-        return scalar_affine(*(value.contiguous() for value in (*coefficients, *weighted)), dim, reverse)
-    order = slice(None, None, -1 if reverse else 1)
-    state = tuple(torch.zeros_like(value.select(dim, 0)) for value in weighted)
-    rows = []
-    for a, b, r, i in zip(*(value.unbind(dim)[order] for value in (*coefficients, *weighted)), strict=True):
-        state = add(mul((a, b), state), (r, i))
-        rows.append(state)
-    return tuple(torch.stack(plane, dim) for plane in zip(*rows[order], strict=True))
+    return scalar_affine(*coefficients, *weighted, dim, reverse)
 
 
 def static_sweep(inputs, pole, weights, dim, reverse):
-    """Independent stationary reference in real and imaginary coordinates."""
-    ar, ai = pole
-    br, bi = weights
     if reverse:
-        ai, bi = -ai, -bi
-    real, imag = inputs
-    ur, ui = br * real - bi * imag, br * imag + bi * real
-    order = slice(None, None, -1 if reverse else 1)
-    r, i = torch.zeros_like(ur.select(dim, 0)), torch.zeros_like(ui.select(dim, 0))
-    real_rows, imag_rows = [], []
-    for u, v in zip(ur.unbind(dim)[order], ui.unbind(dim)[order], strict=True):
-        r, i = (ar * r - ai * i) + u, (ar * i + ai * r) + v
-        real_rows.append(r)
-        imag_rows.append(i)
-    return torch.stack(real_rows[order], dim), torch.stack(imag_rows[order], dim)
+        pole, weights = conj(pole), conj(weights)
+    return scalar_affine(*pole, *mul(weights, inputs), dim, reverse)
 
 
-def affine_congruence_prefix(carrier, factor, source, dim):
-    """Compose site-local affine congruences as an inclusive parallel prefix."""
-    count = source[0][0].size(dim)
-    step = 1
-    while step < count:
-        def split(value):
-            return value.narrow(dim, 0, step), value.narrow(dim, step, count - step), value.narrow(dim, 0, count - step)
-        cp, cr, cl = zip(*(split(value) for value in carrier), strict=True)
-        fp, fr, fl = zip(*(tuple(zip(*(split(p) for p in value), strict=True)) for value in factor), strict=True)
-        sp, sr, sl = zip(*(tuple(zip(*(split(p) for p in value), strict=True)) for value in source), strict=True)
-        composed_source = tuple(add(value, mul(cr, transported))
-                                for value, transported in zip(sr, congruence(sl, fr, 2), strict=True))
-        source = tuple(tuple(torch.cat((head, tail), dim) for head, tail in zip(pair_head, pair_tail, strict=True))
-                       for pair_head, pair_tail in zip(sp, composed_source, strict=True))
-        product = matrix_product(fr, fl, 2)
-        factor = tuple(tuple(torch.cat((head, tail), dim) for head, tail in zip(pair_head, pair_tail, strict=True))
-                       for pair_head, pair_tail in zip(fp, product, strict=True))
-        carrier = tuple(torch.cat((head, tail), dim) for head, tail in zip(cp, mul(cr, cl), strict=True))
-        step *= 2
-    return tuple(torch.stack(plane, -1) for plane in zip(*source, strict=True))
+def matrix_sweep(source, pole, frame, dim, reverse, *, weights):
+    if reverse:
+        pole, weights = conj(pole), conj(weights)
+    return matrix_affine(pole, frame, mul(weights, source), dim, reverse)
 
 
 def vertical_memory_sweep(source, weights, frame, axis, reverse):
@@ -233,13 +198,8 @@ def vertical_memory_sweep(source, weights, frame, axis, reverse):
         frame = adjoint(frame)
         weights = conj(weights)
     transfer = tuple(mul(value, diagonal[i % 2]) for i, value in enumerate(frame))
-    inputs = tuple(zip(*(value.unbind(-1) for value in mul(weights, source)), strict=True))
-    if reverse:
-        carrier = tuple(value.flip((1,)) for value in carrier)
-        transfer = tuple(tuple(value.flip((1,)) for value in lane) for lane in transfer)
-        inputs = tuple(tuple(value.flip((1,)) for value in lane) for lane in inputs)
-    fields = affine_congruence_prefix(carrier, transfer, inputs, 1)
-    return tuple(value.flip((1,)) for value in fields) if reverse else fields
+    carrier = tuple(value.unsqueeze(-1) for value in carrier)
+    return matrix_affine(carrier, transfer, mul(weights, source), 1, reverse, post=True)
 
 
 def allstage_fields(controller, centered, positive, direction, axes, *, coarse=False, early=False):
@@ -262,7 +222,7 @@ def allstage_fields(controller, centered, positive, direction, axes, *, coarse=F
 
         def run(source, axis, dim, reverse):
             frame = adjoint(frames[axis]) if reverse else frames[axis]
-            return sweep(source, poles[axis], frame, dim, reverse, weights=weights[axis])
+            return matrix_sweep(source, poles[axis], frame, dim, reverse, weights=weights[axis])
 
     fields = directional(lambda x: run(inputs, 0, 2, x), lambda source, _, y: run(source, 1, 1, y),
                          coarse=coarse, early=early)
@@ -278,7 +238,7 @@ def memory_paths(block, centered, axes, positive, direction):
     poles, weights = scan_coefficients(axes)
 
     def horizontal(reverse):
-        return sweep(inputs, poles[0], adjoint(frame) if reverse else frame, 2, reverse, weights=weights[0])
+        return matrix_sweep(inputs, poles[0], adjoint(frame) if reverse else frame, 2, reverse, weights=weights[0])
 
     def vertical(source, _x, reverse):
         frame, _ = memory_frame(block.memory_transport, source, features, direction_unit, axes[1][0])
@@ -292,7 +252,7 @@ def memory_fields(block, centered, baseline, axes, positive, direction):
     transported, inputs, poles, frame, weights = memory_paths(block, centered, axes, positive, direction)
     identity = tuple(pair(torch.ones_like(value[0]) if i in (0, 3) else torch.zeros_like(value[0]))
                      for i, value in enumerate(frame))
-    reference = directional(lambda reverse: sweep(inputs, poles[0], identity, 2, reverse, weights=weights[0]),
+    reference = directional(lambda reverse: matrix_sweep(inputs, poles[0], identity, 2, reverse, weights=weights[0]),
                             lambda source, _, rev: vertical_memory_sweep(source, weights[1], identity, axes[1], rev),
                             coarse=False, early=False)
     return tuple(a + (b - c) for a, b, c in zip(baseline, in_read_order(transported), in_read_order(reference), strict=True))

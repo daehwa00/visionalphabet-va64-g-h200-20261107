@@ -1,94 +1,126 @@
-"""Fused directional prefix and adjoint for site-dependent scalar complex poles."""
+"""Ordered complex scalar recurrences and their deterministic adjoints."""
 
 import torch
 from torch import Tensor
-from torch.library import triton_op, wrap_triton
-import triton
-import triton.language as tl
+from torch.library import custom_op
 
-from alphabet.triton_bidirectional_product_scan import _compose_complex
-
-
-@triton.jit
-def _scan_layout(H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, AXIS: tl.constexpr,
-                 REVERSE: tl.constexpr, LENGTH_TILE: tl.constexpr, LANE_TILE: tl.constexpr):
-    line = tl.program_id(0)
-    if AXIS == 2:
-        length = W
-        base = line * W * C
-        stride = C
-    else:
-        length = H
-        base = (line // W * H * W + line % W) * C
-        stride = W * C
-    step = tl.arange(0, LENGTH_TILE)[:, None]
-    lane = tl.program_id(1) * LANE_TILE + tl.arange(0, LANE_TILE)[None, :]
-    position = length - 1 - step if REVERSE else step
-    offset = base.to(tl.int64) + position * stride + lane
-    active = (step < length) & (lane < C)
-    return step, length, stride, offset, active
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
 
 
-@triton.jit
-def _forward(AR, AI, UR, UI, YR, YI, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr,
-             AXIS: tl.constexpr, REVERSE: tl.constexpr, LENGTH_TILE: tl.constexpr, LANE_TILE: tl.constexpr):
-    _, _, _, offset, active = _scan_layout(H, W, C, AXIS, REVERSE, LENGTH_TILE, LANE_TILE)
-    ar = tl.load(AR + offset, active, 1.)
-    ai = tl.load(AI + offset, active, 0.)
-    ur = tl.load(UR + offset, active, 0.)
-    ui = tl.load(UI + offset, active, 0.)
-    _, _, yr, yi = tl.associative_scan((ar, ai, ur, ui), 0, _compose_complex)
-    tl.store(YR + offset, yr, active)
-    tl.store(YI + offset, yi, active)
+def sequential(ar, ai, ur, ui, axis, reverse):
+    order = slice(None, None, -1 if reverse else 1)
+    real = torch.zeros_like(ur.select(axis, 0))
+    imag = torch.zeros_like(ui.select(axis, 0))
+    rows = []
+    for a, b, u, v in zip(ar.unbind(axis)[order], ai.unbind(axis)[order],
+                          ur.unbind(axis)[order], ui.unbind(axis)[order], strict=True):
+        real, imag = (a * real - b * imag) + u, (a * imag + b * real) + v
+        rows.append((real, imag))
+    return tuple(torch.stack(plane, axis) for plane in zip(*rows[order], strict=True))
 
 
-@triton.jit
-def _backward(AR, AI, YR, YI, GR, GI, DAR, DAI, DUR, DUI,
-              H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, AXIS: tl.constexpr,
-              REVERSE: tl.constexpr, LENGTH_TILE: tl.constexpr, LANE_TILE: tl.constexpr):
-    step, length, stride, offset, active = _scan_layout(H, W, C, AXIS, REVERSE, LENGTH_TILE, LANE_TILE)
-    signed_stride = -stride if REVERSE else stride
-    later = active & (step + 1 < length)
-    earlier = active & (step > 0)
-    ar = tl.load(AR + offset + signed_stride, later, 0.)
-    ai = -tl.load(AI + offset + signed_stride, later, 0.)
-    gr = tl.load(GR + offset, active, 0.)
-    gi = tl.load(GI + offset, active, 0.)
-    _, _, dr, di = tl.associative_scan((ar, ai, gr, gi), 0, _compose_complex, reverse=True)
-    previous_r = tl.load(YR + offset - signed_stride, earlier, 0.)
-    previous_i = tl.load(YI + offset - signed_stride, earlier, 0.)
-    tl.store(DAR + offset, dr * previous_r + di * previous_i, active)
-    tl.store(DAI + offset, di * previous_r - dr * previous_i, active)
-    tl.store(DUR + offset, dr, active)
-    tl.store(DUI + offset, di, active)
+if triton is not None:
+    @triton.jit
+    def _line(B: tl.constexpr, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr,
+              AXIS: tl.constexpr, TILE: tl.constexpr):
+        index = tl.program_id(0) * TILE + tl.arange(0, TILE)
+        line = index // C
+        channel = index % C
+        if AXIS == 2:
+            offset = line.to(tl.int64) * W * C + channel
+            active = line < B * H
+        else:
+            offset = (line.to(tl.int64) // W * H * W + line % W) * C + channel
+            active = line < B * W
+        return offset, active
+
+
+    @triton.jit
+    def _forward(AR, AI, UR, UI, YR, YI, B: tl.constexpr, H: tl.constexpr, W: tl.constexpr,
+                 C: tl.constexpr, AXIS: tl.constexpr, REVERSE: tl.constexpr, TILE: tl.constexpr):
+        base, active = _line(B, H, W, C, AXIS, TILE)
+        length: tl.constexpr = W if AXIS == 2 else H
+        stride: tl.constexpr = C if AXIS == 2 else W * C
+        r = tl.full((TILE,), 0., tl.float32)
+        i = tl.full((TILE,), 0., tl.float32)
+        for t in tl.range(length, loop_unroll_factor=1):
+            offset = base + (length - 1 - t if REVERSE else t) * stride
+            ar = tl.load(AR + offset, active, 0.)
+            ai = tl.load(AI + offset, active, 0.)
+            ur = tl.load(UR + offset, active, 0.)
+            ui = tl.load(UI + offset, active, 0.)
+            r, i = (ar * r - ai * i) + ur, (ar * i + ai * r) + ui
+            tl.store(YR + offset, r, active)
+            tl.store(YI + offset, i, active)
+
+
+    @triton.jit
+    def _backward(AR, AI, YR, YI, GR, GI, DAR, DAI, DUR, DUI,
+                  B: tl.constexpr, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr,
+                  AXIS: tl.constexpr, REVERSE: tl.constexpr, TILE: tl.constexpr):
+        base, active = _line(B, H, W, C, AXIS, TILE)
+        length: tl.constexpr = W if AXIS == 2 else H
+        stride: tl.constexpr = C if AXIS == 2 else W * C
+        signed: tl.constexpr = -stride if REVERSE else stride
+        r = tl.full((TILE,), 0., tl.float32)
+        i = tl.full((TILE,), 0., tl.float32)
+        for t in tl.range(length, loop_unroll_factor=1):
+            offset = base + (t if REVERSE else length - 1 - t) * stride
+            dr = tl.load(GR + offset, active, 0.) + r
+            di = tl.load(GI + offset, active, 0.) + i
+            ar = tl.load(AR + offset, active, 0.)
+            ai = tl.load(AI + offset, active, 0.)
+            pr = tl.load(YR + offset - signed, active & (t + 1 < length), 0.)
+            pi = tl.load(YI + offset - signed, active & (t + 1 < length), 0.)
+            tl.store(DAR + offset, dr * pr + di * pi, active)
+            tl.store(DAI + offset, di * pr - dr * pi, active)
+            tl.store(DUR + offset, dr, active)
+            tl.store(DUI + offset, di, active)
+            r, i = ar * dr + ai * di, ar * di - ai * dr
 
 
 def _launch(kernel, inputs, outputs, axis, reverse):
-    sample = inputs[0]
-    b, h, w, heads, entries = sample.shape
-    channels = heads * entries
-    length = w if axis == 2 else h
+    b, h, w, heads, lanes = inputs[0].shape
+    channels = heads * lanes
     lines = h if axis == 2 else w
-    tile = 16
-    wrap_triton(kernel)[(b * lines, triton.cdiv(channels, tile))](
-        *inputs, *outputs, h, w, channels, axis, reverse, triton.next_power_of_2(length), tile,
-        num_warps=4, enable_fp_fusion=False,
+    tile = 64
+    kernel[(triton.cdiv(b * lines * channels, tile),)](
+        *(value.contiguous() for value in inputs), *outputs,
+        b, h, w, channels, axis, reverse, tile, num_warps=2, enable_fp_fusion=False,
     )
 
 
-@triton_op("alphabet::v60_scalar_affine", mutates_args={})
-def scalar_affine(ar: Tensor, ai: Tensor, ur: Tensor, ui: Tensor, axis: int, reverse: bool) -> tuple[Tensor, Tensor]:
-    outputs = tuple(torch.empty_like(ur, memory_format=torch.contiguous_format) for _ in range(2))
-    _launch(_forward, (ar, ai, ur, ui), outputs, axis, reverse)
-    return outputs
+def _outputs(sample, count):
+    return tuple(torch.empty_like(sample, memory_format=torch.contiguous_format) for _ in range(count))
 
 
-@triton_op("alphabet::v60_scalar_affine_backward", mutates_args={})
-def scalar_affine_backward(ar: Tensor, ai: Tensor, yr: Tensor, yi: Tensor, dr: Tensor, di: Tensor,
-                           axis: int, reverse: bool) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    outputs = tuple(torch.empty_like(yr, memory_format=torch.contiguous_format) for _ in range(4))
-    _launch(_backward, (ar, ai, yr, yi, dr.contiguous(), di.contiguous()), outputs, axis, reverse)
-    return outputs
+@custom_op("alphabet::v60_diag_scan", mutates_args={}, device_types="cuda")
+def _fused_diag_scan_1d(ar: Tensor, ai: Tensor, ur: Tensor, ui: Tensor, axis: int, reverse: bool) -> tuple[Tensor, Tensor]:
+    output = _outputs(ur, 2)
+    _launch(_forward, (ar, ai, ur, ui), output, axis, reverse)
+    return output
+
+
+@_fused_diag_scan_1d.register_fake
+def _fake(ar, ai, ur, ui, axis, reverse):
+    return _outputs(ur, 2)
+
+
+@custom_op("alphabet::v60_diag_scan_backward", mutates_args={}, device_types="cuda")
+def _diag_backward(ar: Tensor, ai: Tensor, yr: Tensor, yi: Tensor, dr: Tensor, di: Tensor,
+                   axis: int, reverse: bool) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    output = _outputs(yr, 4)
+    _launch(_backward, (ar, ai, yr, yi, dr, di), output, axis, reverse)
+    return output
+
+
+@_diag_backward.register_fake
+def _fake_backward(ar, ai, yr, yi, dr, di, axis, reverse):
+    return _outputs(yr, 4)
 
 
 def _save(ctx, inputs, output):
@@ -97,7 +129,13 @@ def _save(ctx, inputs, output):
 
 
 def _adjoint(ctx, dr, di):
-    return (*scalar_affine_backward(*ctx.saved_tensors, dr, di, ctx.axis, ctx.reverse), None, None)
+    return (*_diag_backward(*ctx.saved_tensors, dr, di, ctx.axis, ctx.reverse), None, None)
 
 
-scalar_affine.register_autograd(_adjoint, setup_context=_save)
+_fused_diag_scan_1d.register_autograd(_adjoint, setup_context=_save)
+
+
+def scalar_affine(ar, ai, ur, ui, axis, reverse):
+    if ur.is_cuda:
+        return _fused_diag_scan_1d(ar.expand_as(ur), ai.expand_as(ui), ur, ui, axis, reverse)
+    return sequential(ar.expand_as(ur), ai.expand_as(ui), ur, ui, axis, reverse)
