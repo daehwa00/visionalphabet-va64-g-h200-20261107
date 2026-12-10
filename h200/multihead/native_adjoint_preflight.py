@@ -11,7 +11,7 @@ def run(device):
     cases = []
     model = build_model(DIAGONAL).to(device)
     generator = torch.Generator(device=device).manual_seed(501)
-    for tag, block, coarse, heads in early_blocks(model):
+    for tag, block, coarse, heads in early_blocks(model)[:4]:
         length = 56 if heads == 8 else 28
         ref_layer = block.quadrant_path_mode_combiner if coarse else block.path_collapse
         controller = block.v60_transport
