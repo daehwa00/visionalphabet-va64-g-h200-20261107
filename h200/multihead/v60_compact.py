@@ -12,13 +12,12 @@ from torch.library import custom_op
 from alphabet.cuda_nvrtc import _CudaModule, _ensure_context
 from alphabet.fused_stem_ops import _compile_source
 from alphabet.nambu_readout import coefficients, components
-from alphabet.nambu_cuda import SOURCE as NAMBU_SOURCE
 from transport import add, conj, matrix_product, mul
 from v60_paired_cuda import adjoint_with_states, paired_reference, paired_scan
 
 ADJOINT_BATCH = 8
 NATIVE_ADJOINT_BATCH = 64
-SCRATCH = {(56, False): 58240, (56, True): 20160, (28, False): 16576, (28, True): 6944}
+SCRATCH = {(56, False): 7168, (56, True): 7168, (28, False): 3584, (28, True): 3584}
 
 
 def pack_observable(layer):
@@ -86,18 +85,28 @@ def project_readout(vr, vi, basis, weights, eps, coarse, dtype):
 
     upper, cross, lower = entry(0, 0), entry(0, 1), entry(1, 1)
     packed = torch.cat((torch.stack((upper[0], cross[0]), -1).flatten(-2),
-                        torch.stack((lower[0], cross[1]), -1).flatten(-2)), -1).to(dtype).float()
+                        torch.stack((lower[0], cross[1]), -1).flatten(-2)), -1).to(dtype)
+    result = packed_readout(packed, weights, eps)
+    return result if coarse else result.to(dtype)
+
+
+def packed_readout(packed, weights, eps):
     modes = weights.size(-1)
     ore = weights[18:34].T.reshape(modes, 4, 4)
     oim = weights[34:50].T.reshape(modes, 4, 4)
     vacuum = tuple(weights[16:18].unbind(0))
     _, _, _, (lr, li), (qr, qi) = components(
-        packed, (), (weights[:4], weights[4:8], ore, oim),
+        packed.float(), (), (weights[:4], weights[4:8], ore, oim),
         (weights[8:12], weights[12:16]), vacuum,
         (weights[50:54], weights[54:58], weights[58:62]), eps, False,
     )
-    result = torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
-    return result if coarse else result.to(dtype)
+    return torch.cat(((lr + vacuum[0]) + qr, (li + vacuum[1]) + qi), -1)
+
+
+@torch.compile(fullgraph=True, dynamic=False, options={"emulate_precision_casts": True})
+def packed_readout_adjoint(packed, weights, grad, eps):
+    _, pullback = vjp(partial(packed_readout, eps=eps), packed, weights)
+    return pullback(grad)
 
 
 def reference(direction, positive, gain, factors, basis, poles, weights, eps, coarse, dtype):
@@ -174,7 +183,7 @@ def _module(device):
     header = (folder / "v60_compact_forward.h").read_text()
     body = (folder / "v60_compact_forward.cu").read_text().split("\n", 1)[1]
     adjoint = (folder / "v60_compact_adjoint.cu").read_text().split("\n", 1)[1]
-    source = "\n".join((header, body, adjoint, NAMBU_SOURCE.read_text()))
+    source = "\n".join((header, body, adjoint))
     image = _compile_source(torch.cuda.get_device_capability(device), source, fmad=False)
     return _CudaModule(image, device)
 
@@ -229,7 +238,8 @@ def native_adjoint(drive, direction, positive, gain, factors, basis, poles, weig
 
 
 def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles, weights, projection, grad, eps, coarse):
-    b, oh, ow, modes = _layout(drive, coarse)
+    b = drive.size(0)
+    modes = drive.size(-1) // 2
     length, heads = drive.size(1), modes // 2
     drive, gain, positive, factors, basis, poles, weights = (
         tensor.contiguous() for tensor in (drive, gain, positive, factors, basis, poles, weights)
@@ -241,32 +251,16 @@ def native_adjoint_slab(drive, direction, positive, gain, factors, basis, poles,
         _ensure_context(module.driver, device)
         stream = torch.cuda.current_stream(device).cuda_stream
 
-        def launch(name, grid, threads, shared, tensors, scalars=()):
+        def launch(name, grid, threads, shared, tensors):
             if name not in module.functions:
                 module.load_function(name, shared)
-            args = [ct.c_void_p(t.data_ptr()) for t in tensors]
-            module.launch(name, grid, (threads, 1, 1), shared, stream, [*args, *scalars])
+            module.launch(name, grid, (threads, 1, 1), shared, stream,
+                          [ct.c_void_p(t.data_ptr()) for t in tensors])
 
         launch(f"compact_horizontal_replay_{length}", (b, length, 1), 2 * heads, 0,
                (drive, gain, positive, factors, basis, poles, history))
-        projected_gradient = torch.empty_like(projection)
-        dw = torch.empty_like(weights)
-        pixels = b * oh * ow
-        per_cta = 128 // modes
-        stride = 16 * per_cta
-        blocks = (pixels + stride - 1) // stride
-        pieces = weights.new_empty((blocks * per_cta, weights.numel()))
-        dy = grad.float().contiguous()
-        name = f"nambu_backward_{modes}_bf16"
-        if name not in module.functions:
-            module.load_function(name, 0)
-        module.launch(name, (blocks, 1, 1), (128, 1, 1), 0, stream, [
-            ct.c_void_p(t.data_ptr()) for t in (projection, weights, dy)
-        ] + [ct.c_int(pixels), ct.c_int(0), ct.c_float(eps),
-             ct.c_void_p(projected_gradient.data_ptr()), ct.c_void_p(pieces.data_ptr())])
-        launch("nambu_reduce_fp32", (weights.numel() // 32, 1, 1), 128, 0, (pieces,),
-               (ct.c_int(blocks * per_cta), ct.c_int(weights.numel()), ct.c_void_p(dw.data_ptr())))
-        del dy, pieces
+        projected_gradient, dw = packed_readout_adjoint(projection, weights, grad.float(), eps)
+        projected_gradient = projected_gradient.contiguous()
         del projection
         dh = torch.empty_like(history)
         df = torch.empty_like(factors)

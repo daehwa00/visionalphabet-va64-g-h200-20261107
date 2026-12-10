@@ -8,14 +8,10 @@ template<int L, bool Coarse> struct Scratch {
     static constexpr int width = Coarse ? L / 2 : L;
     Site row[L];
     Matrix horizontal[2][L];
-    Samples south[width * width][2];
-    Samples north_row[width][2];
 };
 
-static_assert(sizeof(Scratch<56, false>) == 58240);
-static_assert(sizeof(Scratch<56, true>) == 20160);
-static_assert(sizeof(Scratch<28, false>) == 16576);
-static_assert(sizeof(Scratch<28, true>) == 6944);
+static_assert(sizeof(Scratch<56, false>) == 7168);
+static_assert(sizeof(Scratch<28, false>) == 3584);
 static_assert(sizeof(Partial) == 5 * sizeof(float));
 
 template<int L, int Heads, bool Coarse>
@@ -43,7 +39,6 @@ __device__ void scan(const Parameters& params, Partial* partials,
                 }
             }
             __syncthreads();
-            Samples fields[4];
             bool row_selected = !Coarse || y % 2 == 1 - reverse_y;
             if (x < L) {
                 const Site& site = scratch.row[x];
@@ -54,31 +49,23 @@ __device__ void scan(const Parameters& params, Partial* partials,
                     if (!row_selected || (Coarse && x % 2 != 1 - d))
                         continue;
                     Samples projected = project(basis, vertical[d]);
-                    if (!reverse_y) {
-                        int index = Coarse ? (y / 2) * out + x / 2 : y * out + x;
-                        scratch.south[index][d] = projected;
-                    } else if (Coarse) {
-                        scratch.north_row[x / 2][d] = projected;
-                    } else {
-                        fields[d + 2] = projected;
-                    }
+                    int oy = Coarse ? y / 2 : y, ox = Coarse ? x / 2 : x;
+                    int pixel = (b * out + oy) * out + ox;
+                    Packed* target = packed + (pixel * 4 + 2 * reverse_y + d) * 4 * Heads + 2 * head;
+                    target[0] = projected.entry[0];
+                    target[1] = projected.entry[1];
+                    target[2 * Heads] = projected.entry[2];
+                    target[2 * Heads + 1] = projected.entry[3];
                 }
             }
             __syncthreads();
             if (reverse_y && row_selected && x < out) {
                 int y_out = Coarse ? y / 2 : y;
                 int pixel = (b * out + y_out) * out + x;
-                for (int d = 0; d < 2; ++d) {
-                    fields[d] = scratch.south[y_out * out + x][d];
-                    if (Coarse)
-                        fields[d + 2] = scratch.north_row[x][d];
-                }
+                Samples fields[4];
                 for (int d = 0; d < 4; ++d) {
-                    Packed* target = packed + (pixel * 4 + d) * 4 * Heads + 2 * head;
-                    target[0] = fields[d].entry[0];
-                    target[1] = fields[d].entry[1];
-                    target[2 * Heads] = fields[d].entry[2];
-                    target[2 * Heads + 1] = fields[d].entry[3];
+                    const Packed* src = packed + (pixel * 4 + d) * 4 * Heads + 2 * head;
+                    fields[d] = {{src[0], src[1], src[2 * Heads], src[2 * Heads + 1]}};
                 }
                 for (int lane = 0; lane < 2; ++lane) {
                     int mode = head * 2 + lane;
