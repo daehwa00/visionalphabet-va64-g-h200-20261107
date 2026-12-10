@@ -1,4 +1,4 @@
-"""Gate three independent Static-P1 RAW runs on Whole H200."""
+"""Gate both universal V7 RAW runs on Whole H200."""
 import gc
 import json
 import math
@@ -20,14 +20,16 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import STATIC_P1_VARIANTS
-from staticp1_parity import verify as verify_staticp1
+from v7_transport import VARIANTS as V7_VARIANTS
+from verify_v7_allstage import verify as verify_v7
+from v7_audit import audit as audit_v7
+from v7_tile import geometry as tile_geometry
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v63.staticp1.raw.v1"
+SCHEMA = "alphabet.v7.all2x2.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
@@ -210,16 +212,12 @@ def finalize(model, dataset_root, device, root, events, commit):
             folded_fp64_affine=evaluation.scores(precise_folded, labels, calibration=True),
         )
         if precision == "fp32":
-            audit = evaluation.spectral_audit(current, dataset_root, events.check_stop)
+            audit = audit_v7(current, dataset_root, events.check_stop)
         del current
     passed = all(max(row["max_fold_logit_error"], row["max_fold_logit_error_native_fp32"]) <= 1e-5
                  for row in evaluations.values())
-    passed &= not any(audit[key] for key in ("nan", "inf", "dead_gates", "adapter_nonfinite"))
-    passed &= audit["w_ch_mixers"] == 288 and len(audit["blocks"]) == 9
-    passed &= audit["scaled_g_spectrum_error"] < 1e-4
-    passed &= all(row["pass1_anti_hermitian_ratio"] > 0 and row["carrier_abs_min"] > 0
-                  and row["dephase_max"] == 0 and row["transport_determinant_error"] <= 1e-5
-                  and row["pass2_contraction_max"] <= .99501
+    passed &= audit["samples"] == 128 and len(audit["blocks"]) == 14
+    passed &= all(row["contraction_max"] < .995 and math.isfinite(row["w_pole_kappa"])
                   for row in audit["blocks"].values())
     summary = dict(**milestone, commit=commit, spectral_audit=audit, fold_audit_passed=passed,
                    evaluations=evaluations, validation_affine_accumulation="float64", native_batch_size=256)
@@ -360,13 +358,17 @@ def main():
         hardware = torch.cuda.get_device_properties(device)
         observer.report("started", dict(schema=SCHEMA, commit=commit, torch_version=torch.__version__,
                         cuda_version=torch.version.cuda, device_memory_gib=hardware.total_memory / GIB,
-                        compute_capability=[hardware.major, hardware.minor]))
-        parity = verify_staticp1(
-            device, report=lambda case: observer.report("staticp1_parity_case", dict(schema=SCHEMA, **case)),
+                        device_name=hardware.name, compute_capability=[hardware.major, hardware.minor],
+                        kernels={size: {"forward": tile_geometry(size, False), "backward": tile_geometry(size, True)}
+                                 for size in (56, 28, 14, 7)}))
+        if (hardware.major, hardware.minor) != (9, 0) or hardware.total_memory / GIB < 130 or "H200" not in hardware.name:
+            raise RuntimeError(f"Expected Whole H200 NVL, received {hardware.name}")
+        parity = verify_v7(
+            device, report=lambda case: observer.report("v7_parity_case", dict(schema=SCHEMA, **case)),
         )
-        observer.report("staticp1_parity_complete", dict(schema=SCHEMA, **parity))
+        observer.report("v7_parity_complete", dict(schema=SCHEMA, **parity))
         rows = {}
-        for variant in STATIC_P1_VARIANTS:
+        for variant in V7_VARIANTS:
             observer.check_stop()
             events = StageEvents(observer, 0, variant)
             events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, drop_path_rate=0.0))
@@ -394,7 +396,7 @@ def main():
         observer.report("dataset_cache_warmup", dict(seconds=time.monotonic() - warmup_start, **warmed))
         completed = 0
         deadline = float(os.environ["H200_SUITE_STARTED"]) + POD_TIMEOUT_SECONDS
-        for stage, variant in enumerate(STATIC_P1_VARIANTS, 1):
+        for stage, variant in enumerate(V7_VARIANTS, 1):
             observer.check_stop()
             remaining = deadline - time.time()
             if stage > 1 and remaining < MIN_NEXT_STAGE_SECONDS:

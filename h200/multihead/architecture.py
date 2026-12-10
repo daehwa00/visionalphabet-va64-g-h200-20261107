@@ -22,6 +22,7 @@ from s4_runtime import bipolar_transport_readout
 from transport import Transport
 import v60_transport as v60
 import v63_transport as v63
+import v7_transport as v7
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
@@ -43,7 +44,7 @@ STATIC_P1_VARIANTS = (STATIC_FULL, STATIC_TORQUE, STATIC_UNIFIED)
 TRAIN_VARIANTS = (DIAGONAL, INPUT, MEMORY)
 BENCH_VARIANTS = (SCALED, SL2, *TRAIN_VARIANTS)
 VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, GIBBS, SU2, U2, STATIC_ALL,
-            *BENCH_VARIANTS, *STATIC_P1_VARIANTS)
+            *BENCH_VARIANTS, *STATIC_P1_VARIANTS, *v7.VARIANTS)
 
 
 @lru_cache
@@ -248,6 +249,9 @@ def build_model(variant, classes=100):
     model = build_nano(classes, 501)
     if variant == "base":
         return model
+    if variant in v7.VARIANTS:
+        v7.install(model, variant == v7.UNIFIED)
+        return install_terminal(model, variant)
     all_stage = variant in (DIAGONAL, INPUT, STATIC_ALL)
     static_late = variant in STATIC_P1_VARIANTS
     with torch.random.fork_rng(devices=[]):
@@ -330,6 +334,10 @@ def build_model(variant, classes=100):
                     if tag.startswith("S4."):
                         forward = v60.late_forward
             block._forward_packed = MethodType(forward, block)
+    return install_terminal(model, variant)
+
+
+def install_terminal(model, variant):
     model.suite_variant = variant
     model.terminal_cayley_raw = nn.Parameter(torch.zeros_like(model.delta_re))
     model.terminal_log_scale_raw = nn.Parameter(torch.zeros_like(model.delta_re[0]))

@@ -7,8 +7,9 @@ import torch
 from torch.nn import functional as F
 
 from architecture import build_model
+from v7_transport import VARIANTS as V7_VARIANTS
 
-RUN_ID = "v63-staticp1-d1d2-4axiom-suite-20261210"
+RUN_ID = "v7-all2x2-universal-suite-20261210"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000
@@ -51,6 +52,8 @@ def build_optimizer(model):
     if len(cayley) != 9:
         raise RuntimeError("Canonical Nano must have nine Cayley-coordinate tensors")
     manifest["standard"] = [name for name in manifest["standard"] if name not in cayley] + cayley
+    if model.suite_variant in V7_VARIANTS:
+        manifest = {key: [name for name in names if name in named] for key, names in manifest.items()}
     grouped = set().union(*manifest.values())
     for name, parameter in named.items():
         if name in grouped:
@@ -58,11 +61,11 @@ def build_optimizer(model):
         if name.rsplit(".", 1)[-1].startswith(("pair_", "dephase_raw_")):
             manifest["pole_geometry"].append(name)
             continue
-        if name.endswith(".beta_raw"):
+        if name.endswith((".beta_raw", ".mu_raw", ".lam")):
             manifest["pole_geometry"].append(name)
             continue
         if not any(field in name for field in (
-            ".write_adapter.", ".read_adapter.", ".transport.", ".v60_transport.", ".memory_transport."
+            ".write_adapter.", ".read_adapter.", ".transport.", ".v60_transport.", ".memory_transport.", ".unified_projection."
         )):
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
         manifest["standard" if parameter.ndim >= 2 and not name.endswith(".bias") else "bias_norm"].append(name)

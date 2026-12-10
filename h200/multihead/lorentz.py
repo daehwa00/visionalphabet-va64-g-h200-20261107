@@ -12,11 +12,12 @@ CENTER = 0.541324854612918
 
 
 class LorentzWrite(ContextEncoder):
-    def __init__(self, width):
-        super().__init__(width, 32, 32 * 4)
+    def __init__(self, width, heads=32):
+        super().__init__(width, 32, heads * 4)
+        self.heads = heads
 
     def forward(self, source):
-        p = self.encode(source).unflatten(-1, (32, 4))
+        p = self.encode(source).unflatten(-1, (self.heads, 4))
         return 2 * p[..., 0].sigmoid(), p[..., 1:]
 
 
@@ -50,6 +51,8 @@ def generators(scan, *, early, carrier_free=False, full_carrier=False):
     for suffix, damping, phase in zip(("h", "v"), scan._damping_fields(), scan._effective_phases(), strict=True):
         if early:
             sigma = damping.float().flatten().unflatten(-1, (-1, 2)).mean(-1)
+            if hasattr(scan, "transport_min_sigma"):
+                sigma = sigma.clamp_min(scan.transport_min_sigma)
             delta = getattr(scan, f"pair_delta_theta_{suffix}")
             eta = getattr(scan, f"pair_eta_raw_{suffix}")
             if full_carrier:
