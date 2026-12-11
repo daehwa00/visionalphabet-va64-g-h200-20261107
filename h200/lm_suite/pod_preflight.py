@@ -43,7 +43,7 @@ def main():
         observer.check_stop()
         if args.phase == "allocated":
             _, info = hardware()
-            observer.report("pod_allocated", dict(commit=commit, **info))
+            observer.report("pod_allocated", dict(commit=commit, output=str(args.output), **info))
         elif args.phase == "verify":
             observer.report("cuda_build_verified", dict(
                 commit=commit, **compiler_metrics(args.build_log.read_text())))

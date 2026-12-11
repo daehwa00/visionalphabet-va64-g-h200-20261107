@@ -1,5 +1,5 @@
 #include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
@@ -212,7 +212,7 @@ at::Tensor alphabet_lm_readout_cuda(
     const auto channel = input_channel.contiguous();
     const auto local = input_local.contiguous();
     const auto obs = input_obs.contiguous();
-    auto stream = at::cuda::getCurrentCUDAStream();
+    auto stream = c10::cuda::getCurrentCUDAStream();
     auto in = pack(states, channel, local, obs, eps);
     auto output = at::empty({states.size(0), states.size(1), in.groups * 8}, states.options());
     coherent_readout<<<dim3((in.tokens + warps - 1) / warps, in.groups), warps * warp_size, 0, stream>>>(
@@ -229,7 +229,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_readout_b
     const auto channel = input_channel.contiguous();
     const auto local = input_local.contiguous();
     const auto obs = input_obs.contiguous();
-    auto stream = at::cuda::getCurrentCUDAStream();
+    auto stream = c10::cuda::getCurrentCUDAStream();
     auto in = pack(states, channel, local, obs, eps);
     const auto gradient = input_gradient.contiguous();
     auto gs = at::empty_like(states);

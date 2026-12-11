@@ -318,8 +318,9 @@ def main():
     args=p.parse_args()
     args.output=args.output.resolve()
     args.data=args.data.resolve()
-    if not args.output.is_relative_to(Path("/app/output")) or not args.data.is_relative_to(Path("/app/scratch")):
-        p.error("Use /app/output for results and /app/scratch for data")
+    output_roots = (Path("/app/output"), Path("/app/scratch") / RUN_ID / "output")
+    if not any(args.output.is_relative_to(root) for root in output_roots) or not args.data.is_relative_to(Path("/app/scratch")):
+        p.error("Use the pod output mount or dedicated scratch fallback for results and /app/scratch for data")
     if not 1_000_000_000<=args.train_tokens<=2_000_000_000 or args.eval_every<1:
         p.error("Invalid corpus budget or validation interval")
     batch=args.tokens_per_update//TRAIN_LENGTH

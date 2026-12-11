@@ -16,12 +16,20 @@ test -s "$candidate"
 run=alphabet-lm-v20-1b-20261211
 output="/app/output/$run"
 scratch="/app/scratch/$run"
+mkdir -p "$scratch"
+exec 9>"$scratch/training.lock"
+flock -n 9
+output_choice="$scratch/output-path"
+if [ -s "$output_choice" ]; then
+    read -r output < "$output_choice"
+elif [ "$(df -Pk /app/output | awk 'NR==2 {print $4}')" -lt 8388608 ]; then
+    output="$scratch/output"
+fi
+printf '%s\n' "$output" > "$output_choice"
 budget="${H200_LM_TRAIN_TOKENS:-1000000000}"
 size="${H200_LM_SIZE:-125m}"
 mkdir -p "$output/logs" "$scratch"/{torch_extensions,inductor,triton,cuda,launch,hf,tokenizer,tmp}
 exec > >(tee -a "$output/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
-exec 9>"$output/training.lock"
-flock -n 9
 df -Pk /app/scratch /app/output
 
 export TORCH_EXTENSIONS_DIR="$scratch/torch_extensions" TORCH_CUDA_ARCH_LIST=9.0

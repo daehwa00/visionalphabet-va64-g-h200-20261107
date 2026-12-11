@@ -1,5 +1,5 @@
 #include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
@@ -131,7 +131,7 @@ void launch(const at::Tensor& matrix, const at::Tensor& drive,
     int leaves = 1;
     while (leaves < chunks) leaves *= 2;
     int blocks = (lanes + threads - 1) / threads;
-    auto stream = at::cuda::getCurrentCUDAStream();
+    auto stream = c10::cuda::getCurrentCUDAStream();
     AT_DISPATCH_FLOATING_TYPES(drive.scalar_type(), "alphabet_lm_scan_cuda", [&] {
         at::Tensor storage;
         Affine<scalar_t>* tree = nullptr;
@@ -242,7 +242,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_
     auto gb = at::empty_like(beta);
     auto gp = at::zeros({grad_buckets, poles.size(0), poles.size(1), 2}, poles.options());
     auto gphi = at::zeros({grad_buckets, phi.size(0), phi.size(1)}, phi.options());
-    auto stream = at::cuda::getCurrentCUDAStream();
+    auto stream = c10::cuda::getCurrentCUDAStream();
     int batch = u.size(0), length = u.size(1), heads = u.size(2);
     int chunks = (length + chunk - 1) / chunk, leaves = prefix_leaves(chunks);
     AT_DISPATCH_FLOATING_TYPES(u.scalar_type(), "fused_evolution_backward", [&] {
