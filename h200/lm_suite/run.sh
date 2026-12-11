@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+cd "$repo"
+: "${H200_LM_EXPECTED_COMMIT:?Set the final winning commit from the scheduler request}"
+: "${H200_TELEMETRY_URL:?Set the port 52250 tunnel route}"
+: "${H200_KILL_SWITCH_URL:?Set the branch STOP URL}"
+export H200_LM_COMMIT="$(git rev-parse HEAD)"
+test "$H200_LM_COMMIT" = "$H200_LM_EXPECTED_COMMIT"
+test -f h200/lm_suite/STOP
+test ! -s h200/lm_suite/STOP
+candidate="${H200_LM_CANDIDATE:-h200/lm_suite/candidate.json}"
+test -s "$candidate"
+
+run=alphabet-lm-fineweb-suite-20261211
+output="/app/output/$run"
+scratch="/app/scratch/$run"
+budget="${H200_LM_TRAIN_TOKENS:-1000000000}"
+size="${H200_LM_SIZE:-125m}"
+mkdir -p "$output/logs" "$scratch"/{torch_extensions,inductor,triton,cuda,launch,hf,tokenizer,tmp}
+exec > >(tee -a "$output/logs/launch-$(date -u +%Y%m%dT%H%M%SZ).log") 2>&1
+exec 9>"$output/training.lock"
+flock -n 9
+df -Pk /app/scratch /app/output
+
+export TORCH_EXTENSIONS_DIR="$scratch/torch_extensions" TORCH_CUDA_ARCH_LIST=9.0
+export TORCHINDUCTOR_CACHE_DIR="$scratch/inductor" TRITON_CACHE_DIR="$scratch/triton"
+export CUDA_CACHE_PATH="$scratch/cuda" HF_HOME="$scratch/hf" TIKTOKEN_CACHE_DIR="$scratch/tokenizer"
+export UV_CACHE_DIR=/app/scratch/cache/uv PIP_CACHE_DIR=/app/scratch/cache/pip TMPDIR="$scratch/tmp"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+export TORCHINDUCTOR_COMPILE_THREADS=8 MAX_JOBS=4
+export ALPHABET_LM_CUDA_ARCH=90
+export PYTHONPATH="$repo/src:$repo"
+export PATH="/usr/local/cuda/bin:$PATH"
+
+runtime="$scratch/runtime"
+if ! "$runtime/venv/bin/python" -c 'import torch,datasets,tiktoken,ninja; assert torch.__version__ == "2.9.1+cu128"' >/dev/null 2>&1; then
+    mkdir -p "$runtime"
+    python3 -m pip install --disable-pip-version-check --target "$runtime/bootstrap" uv==0.11.26
+    export UV_PYTHON_INSTALL_DIR="$runtime/python"
+    PYTHONPATH="$runtime/bootstrap" python3 -m uv python install 3.13.11
+    PYTHONPATH="$runtime/bootstrap" python3 -m uv venv --allow-existing --python 3.13.11 "$runtime/venv"
+    PYTHONPATH="$runtime/bootstrap" python3 -m uv pip install --python "$runtime/venv/bin/python" \
+        -r h200/lm_suite/requirements.txt
+fi
+export PATH="$runtime/venv/bin:$PATH"
+if ! command -v nvcc >/dev/null; then
+    export CUDA_HOME="$scratch/cuda-toolkit"
+    python h200/saturation/install_cuda_tools.py "$CUDA_HOME"
+    export PATH="$CUDA_HOME/bin:$PATH"
+fi
+export CUDA_HOME="${CUDA_HOME:-$(dirname "$(dirname "$(command -v nvcc)")")}"
+python -c 'import torch; from h200.lm_suite.suite import hardware; from alphabet.lm.scan import load_cuda_scan; hardware(); load_cuda_scan()'
+corpus="$scratch/fineweb-$budget"
+python -u -m h200.lm_suite.tokenize --output "$corpus" --train-tokens "$budget" \
+    --workers "${H200_LM_TOKENIZER_WORKERS:-16}"
+exec python -u -m h200.lm_suite.suite --data "$corpus" --output "$output" \
+    --candidate "$candidate" --size "$size" --train-tokens "$budget" \
+    --tokens-per-update "${H200_LM_TOKENS_PER_UPDATE:-262144}" \
+    --microbatch "${H200_LM_MICROBATCH:-8}" --eval-every "${H200_LM_EVAL_EVERY:-250}"
