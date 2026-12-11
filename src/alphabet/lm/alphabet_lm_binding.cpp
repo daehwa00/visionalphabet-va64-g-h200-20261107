@@ -5,10 +5,12 @@ at::Tensor alphabet_lm_scan_cuda(const at::Tensor&, const at::Tensor&);
 std::tuple<at::Tensor, at::Tensor> alphabet_lm_adjoint_cuda(
     const at::Tensor&, const at::Tensor&, const at::Tensor&);
 at::Tensor alphabet_lm_evolution_cuda(
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, double);
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_evolution_backward_cuda(
-    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
-    const at::Tensor&, const at::Tensor&, double);
+    const at::Tensor& u, const at::Tensor& delta, const at::Tensor& theta,
+    const at::Tensor& poles, const at::Tensor& phi);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_evolution_backward_cuda(
+    const at::Tensor& u, const at::Tensor& delta, const at::Tensor& theta,
+    const at::Tensor& poles, const at::Tensor& phi, const at::Tensor& states,
+    const at::Tensor& gradient);
 at::Tensor alphabet_lm_readout_cuda(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, double);
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_readout_backward_cuda(

@@ -1,4 +1,4 @@
-"""ALPHABET-LM v1.0 causal prefill and single-token decode."""
+"""ALPHABET-LM v3.1 causal prefill and single-token decode."""
 
 import math
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from .evolution import HALF_LIVES, LaplaceEvolution
+from .evolution import HALF_LIVES, LaplaceEvolution, factorized_modal_write
 from .readout import UnitaryChannelReadout
 from .scan import load_cuda_scan
 
@@ -23,14 +23,28 @@ class AlphabetLMConfig:
     ffn_hidden: int = 2048
     use_causal_conv: bool = True
     bogoliubov_squeezing: bool = True
-    eta: float = 1.0
+    delta_min: float = 1e-4
+    delta_max: float = 4.0
+    theta_max: float = math.pi
+    theta_bottleneck: int | None = None
     gradient_checkpointing: bool = True
+    modal_rank: int | None = None
 
     def __post_init__(self):
         if self.heads < 1 or self.dim % (8 * self.heads):
             raise ValueError("Each head must contain a positive multiple of four complex channels")
-        if not 0 < self.poles <= len(HALF_LIVES) or not 0 < self.eta <= 1:
-            raise ValueError("Expected one to eight poles and 0 < eta <= 1")
+        if not 0 < self.poles <= len(HALF_LIVES):
+            raise ValueError("Expected one to eight poles")
+        if not 0 < self.delta_min < 1 < self.delta_max < math.inf:
+            raise ValueError("Delta bounds must be finite, positive, and straddle the initial delta of 1")
+        if not math.pi / 3 < self.theta_max <= math.pi:
+            raise ValueError("Expected pi/3 < theta_max <= pi")
+        if self.theta_bottleneck is not None and self.theta_bottleneck < 1:
+            raise ValueError("Expected a positive control bottleneck")
+        if self.modal_rank is None:
+            object.__setattr__(self, "modal_rank", min(64, max(16, self.dim // 12)))
+        elif self.modal_rank < 1:
+            raise ValueError("Expected a positive modal rank")
 
     @property
     def complex_channels(self):
@@ -38,7 +52,7 @@ class AlphabetLMConfig:
 
     @classmethod
     def iso_125m(cls, **kwargs):
-        return cls(ffn_hidden=2528, **kwargs)
+        return cls(**{"ffn_hidden": 2224, **kwargs})
 
 
 @dataclass
@@ -59,9 +73,6 @@ class SwiGLU(nn.Module):
 
 
 class AlphabetLMBlock(nn.Module):
-    delta_min = 0.05
-    delta_max = 4.0
-
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -71,8 +82,15 @@ class AlphabetLMBlock(nn.Module):
         else:
             self.conv = None
         self.W_u = nn.Linear(config.dim, config.dim, bias=False)
-        self.W_delta = nn.Linear(config.dim, config.heads)
-        self.evolution = LaplaceEvolution(config.heads, config.poles, config.eta)
+        self.W_shared = nn.Linear(config.dim, 2 * config.modal_rank, bias=False)
+        modal_features = config.heads * config.poles * config.complex_channels
+        self.A_re = nn.Parameter(torch.zeros(modal_features, config.modal_rank))
+        self.A_im = nn.Parameter(torch.zeros_like(self.A_re))
+        self.evolution = LaplaceEvolution(
+            config.dim, config.heads, config.poles,
+            config.theta_bottleneck or max(32, config.dim // 6), config.theta_max,
+            config.delta_min, config.delta_max,
+        )
         self.readout = UnitaryChannelReadout(
             config.heads,
             config.complex_channels,
@@ -82,23 +100,17 @@ class AlphabetLMBlock(nn.Module):
         self.W_o = nn.Linear(config.dim, config.dim, bias=False)
         self.ffn_norm = nn.RMSNorm(config.dim, eps=1e-6)
         self.ffn = SwiGLU(config.dim, config.ffn_hidden)
-        self.reset_delta()
-
-    def reset_delta(self):
-        probability = (1.0 - self.delta_min) / (self.delta_max - self.delta_min)
-        nn.init.zeros_(self.W_delta.weight)
-        nn.init.constant_(self.W_delta.bias, math.log(probability / (1.0 - probability)))
 
     def _project_evolution(self, h):
-        write = self.W_u(h)
+        dtype = torch.float64 if h.dtype == torch.float64 else torch.float32
+        u_base = self.W_u(h).to(dtype).unflatten(
+            -1, (self.config.heads, self.config.complex_channels, 2)
+        )
+        r = self.W_shared(h)
+        write = factorized_modal_write(u_base, r, self.A_re, self.A_im, self.config.poles)
         with torch.autocast(h.device.type, enabled=False):
-            dtype = torch.float64 if h.dtype == torch.float64 else torch.float32
-            write = write.to(dtype).reshape(
-                *h.shape[:2], self.config.heads, self.config.complex_channels, 2
-            )
-            logit = self.W_delta(h.to(dtype))
-            delta = self.delta_min + (self.delta_max - self.delta_min) * logit.sigmoid()
-            return write, delta
+            delta, theta = self.evolution.select_controls(h.to(dtype))
+        return write, delta, theta
 
     def _build_transition(self, h):
         return self.evolution(*self._project_evolution(h))
@@ -148,7 +160,7 @@ class AlphabetLM(nn.Module):
         self.apply(self._initialize)
         residual_std = 0.02 / math.sqrt(2 * max(1, c.layers))
         for block in self.blocks:
-            block.reset_delta()
+            block.evolution.reset_controls()
             # Long poles integrate the drive over many tokens, so start the
             # recurrent residual with a smaller write projection.
             nn.init.normal_(block.W_u.weight, std=0.002)

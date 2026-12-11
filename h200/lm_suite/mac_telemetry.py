@@ -18,6 +18,8 @@ from .receiver import PORT, RUN_ID
 def smoke(url, token, journal):
     with urlopen(url+"/health",timeout=8) as res:
         assert res.status==200 and json.load(res)=={"ok":True}
+    with urlopen(url+"/STOP",timeout=8) as res:
+        assert res.status==200 and res.read()==b""
     row=dict(run_id=RUN_ID,event="telemetry_smoke",endpoint=url,padding="")
     def encode():
         return json.dumps(row,separators=(",",":")).encode()
@@ -28,7 +30,7 @@ def smoke(url, token, journal):
                  timeout=12) as res:
         assert res.status==200 and json.load(res)==dict(ok=True,stop=False,bytes=12288,sha256=digest)
     assert any(json.loads(x)==row for x in journal.read_text().splitlines())
-    return f"{url} health=200 POST=200 bytes=12288 sha256={digest} persisted=true"
+    return f"{url} health=200 STOP=200/0B POST=200 bytes=12288 sha256={digest} persisted=true"
 
 
 def start(root,journal):
@@ -42,7 +44,7 @@ def start(root,journal):
     root.mkdir(parents=True,exist_ok=True)
     agents=Path.home()/"Library/LaunchAgents"
     agents.mkdir(parents=True,exist_ok=True)
-    labels={kind:f"com.daehwa.visionalphabet.h200-alphabet-lm.{kind}" for kind in ("receiver","tunnel")}
+    labels={kind:f"com.daehwa.visionalphabet.h200-alphabet-lm-v31.{kind}" for kind in ("receiver","tunnel")}
     plists={kind:agents/(label+".plist") for kind,label in labels.items()}
     if any(p.exists() for p in plists.values()):
         raise RuntimeError("A dedicated launch plist already exists")

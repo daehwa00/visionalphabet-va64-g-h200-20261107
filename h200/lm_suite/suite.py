@@ -16,14 +16,14 @@ import torch
 from torch._dynamo.utils import counters
 from torch.nn import functional as F
 
-from h200.saturation.telemetry import AuditStopped, Telemetry, encode, redact
+from h200.saturation.telemetry import AuditStopped, encode, redact
 from scripts.lm_bench.train_lm import TokenStream
 
 from .audit import audit
 from .candidate import MODELS, build, load_manifest, logits, optimizer, parameter_counts
+from .telemetry import RUN_ID, observer_for
 from .tokenize import verify_manifest
 
-RUN_ID = "alphabet-lm-fineweb-suite-20261211"
 SEED = 501
 LENGTHS = (1024, 2048, 4096, 8192, 16384)
 BENCH_LENGTHS = (2048, 4096, 8192)
@@ -68,15 +68,15 @@ def prepare_model(name, size, selected, device, *, smoke=False):
     return model.to(device), config
 
 
-def loss_for(model, x, y):
+def loss_for(model, x, y, targets=None):
     values = logits(model,x)
-    return F.cross_entropy(values.reshape(-1, values.shape[-1]).float(), y.reshape(-1))
+    return F.cross_entropy(values.reshape(-1, values.shape[-1])[:targets].float(), y.reshape(-1)[:targets])
 
 
 def compile_loss(model, device):
-    def run(x,y):
+    def run(x, y, targets):
         with torch.autocast(device.type,dtype=torch.bfloat16,enabled=device.type=="cuda"):
-            return loss_for(model,x,y)
+            return loss_for(model, x, y, targets)
     return torch.compile(run,backend="inductor" if device.type=="cuda" else "eager",fullgraph=True)
 
 
@@ -85,12 +85,16 @@ def synchronize(device):
         torch.cuda.synchronize(device)
 
 
-def update(compiled, optim, params, x, y, microbatch):
+def update(compiled, optim, params, x, y, microbatch, targets=None):
     optim.zero_grad(set_to_none=True)
     total = torch.zeros((),device=x.device)
-    for left,right in zip(x.split(microbatch),y.split(microbatch),strict=True):
-        loss = compiled(left,right)
-        fraction = left.size(0)/x.size(0)
+    count = x.numel() if targets is None else targets
+    remaining = count
+    for left, right in zip(x.split(microbatch), y.split(microbatch), strict=True):
+        active = min(remaining, left.numel())
+        loss = compiled(left, right, None if active == left.numel() else active)
+        fraction = active / count
+        remaining -= active
         (fraction*loss).backward()
         total += loss.detach()*fraction
     norm = torch.nn.utils.clip_grad_norm_(params,1.,foreach=True,error_if_nonfinite=True)
@@ -99,6 +103,14 @@ def update(compiled, optim, params, x, y, microbatch):
     if not all(math.isfinite(v) for v in measured):
         raise FloatingPointError("Nonfinite update")
     return measured
+
+
+def training_batch(stream, targets, length):
+    if targets % length == 0:
+        return stream.take(targets // length, length)
+    # Populate the one incomplete sequence without wrapping the ordered corpus.
+    padding = (-targets) % length
+    return tuple(F.pad(t.flatten(), (0, padding)).reshape(-1, length) for t in stream.take(1, targets))
 
 
 @torch.inference_mode()
@@ -154,7 +166,8 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
     train_targets = 16 if smoke else args.tokens_per_update
     batch = train_targets//length
     microbatch = 2 if smoke else args.microbatch
-    steps = 2 if smoke else args.train_tokens//train_targets
+    budget = 29 if smoke else args.train_tokens
+    steps = math.ceil(budget / train_targets)
     warmup=min(150,steps)
     model,config=prepare_model(name,args.size,selected,device,smoke=smoke)
     opt=optimizer(model)
@@ -163,14 +176,14 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
     root=args.output/name
     contract=dict(commit=os.environ.get("H200_LM_COMMIT"),candidate=selected,
                   corpus=manifest_digest,seed=SEED,length=length,tokens_per_update=train_targets,
-                  microbatch=microbatch,steps=steps)
+                  microbatch=microbatch,steps=steps,train_tokens=budget)
     if not smoke:
         root.mkdir(exist_ok=True)
     path=root/"latest.pt"
     start=0 if smoke else resume(path,model,opt,stream,contract,steps)
     report("stage_started",dict(config=config,parameters=sum(p.numel() for p in params),
             start_step=start,steps=steps,length=length,batch=batch,microbatch=microbatch,
-            tokens_per_update=train_targets,supervised_tokens=steps*train_targets,
+            tokens_per_update=train_targets,supervised_tokens=budget,
             activation_checkpointing=False,fused_adamw=device.type=="cuda"))
     counters.clear()
     compiled=compile_loss(model,device)
@@ -188,16 +201,18 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
             math.pi*(step-warmup)/max(1,steps-warmup)))/2
         for group in opt.param_groups:
             group["lr"]=6e-4*scale
-        pair=[v.to(device) for v in stream.take(batch,length)]
+        consumed = min(step * train_targets, budget)
+        targets = consumed - (step - 1) * train_targets
+        pair = [value.to(device) for value in training_batch(stream, targets, length)]
         synchronize(device)
         begin=time.perf_counter()
-        loss,norm=update(compiled,opt,params,*pair,microbatch)
+        loss,norm=update(compiled,opt,params,*pair,microbatch,targets)
         synchronize(device)
         elapsed=time.perf_counter()-begin
-        metrics=dict(step=step,tokens=step*train_targets,loss=loss,grad_norm=norm,lr=6e-4*scale,
-                     tokens_per_second=train_targets/elapsed,graph_breaks=checked_graphs(),
+        metrics=dict(step=step,tokens=consumed,loss=loss,grad_norm=norm,lr=6e-4*scale,
+                     tokens_per_second=targets/elapsed,graph_breaks=checked_graphs(),
                      includes_compile=step==start+1)
-        if step==start+1 or step%25==0 or step==steps:
+        if step==start+1 or step==10 or step%25==0 or step==steps:
             report("train",metrics)
         if step%interval==0 or step==steps:
             report("validation",dict(step=step,**evaluate(model,TokenStream(args.data,"validation"),
@@ -224,7 +239,7 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
             yield aud_stream.take(1,length)[0].to(device)
 
     audited=audit(model,name,batches(),report)
-    report("stage_complete",dict(steps=steps,supervised_tokens=steps*train_targets,audited_layers=len(audited)))
+    report("stage_complete",dict(steps=steps,supervised_tokens=budget,audited_layers=len(audited)))
     if not smoke:
         publish(root/"evaluation.json",dict(model=name,length_extrapolation=summaries,audit=audited,contract=contract))
     return summaries
@@ -254,33 +269,35 @@ def benchmark(name,size,candidate,batch,length):
     return dict(model=name,batch=batch,length=length,warmups=5,replays=25,median_ms=median*1000,
                 tokens_per_second=batch*length/median,graph_breaks=checked_graphs(),
                 peak_alloc_gib=torch.cuda.max_memory_allocated()/GIB,
-                peak_reserved_gib=torch.cuda.max_memory_reserved()/GIB)
+                peak_reserved_gib=torch.cuda.max_memory_reserved()/GIB,
+                activation_checkpointing=False, arch="sm_90")
 
 
 def run_benchmarks(args,observer):
     result=args.output/"benchmark-active.json"
-    complete=[]
+    complete, ooms = [], []
     for name in MODELS:
         for length in BENCH_LENGTHS:
             for batch in BENCH_BATCHES:
                 observer.check_stop()
                 result.unlink(missing_ok=True)
-                row=dict(model=name,batch=batch,length=length)
+                row=dict(model=name,batch=batch,length=length,activation_checkpointing=False,arch="sm_90")
                 observer.report("benchmark_started",row)
                 cmd=[sys.executable,"-m","h200.lm_suite.suite","--benchmark",name,args.size,
                      str(args.candidate),str(batch),str(length),str(result)]
                 run=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
                 if run.returncode:
                     if run.returncode==42:
-                        observer.report("benchmark_oom",row)
+                        ooms.append(row)
+                        observer.report("benchmark_oom", dict(row, graph_breaks=0))
                         continue
                     raise RuntimeError(redact(run.stdout[-1800:]))
                 measured=json.loads(result.read_text())
                 complete.append(measured)
                 observer.report("benchmark_complete",measured)
     result.unlink(missing_ok=True)
-    publish(args.output/"benchmarks.json",complete)
-    observer.report("stage0_complete",dict(completed=len(complete),requested=12))
+    publish(args.output/"benchmarks.json", dict(completed=complete, ooms=ooms))
+    observer.report("stage0_complete", dict(completed=len(complete), ooms=len(ooms), requested=12))
 
 
 def main():
@@ -292,6 +309,7 @@ def main():
             cause=error
             while cause:
                 if isinstance(cause,torch.cuda.OutOfMemoryError):
+                    checked_graphs()
                     raise SystemExit(42) from error
                 cause=cause.__cause__
             raise
@@ -309,8 +327,9 @@ def main():
     args=p.parse_args()
     args.output=args.output.resolve()
     args.data=args.data.resolve()
-    if not args.output.is_relative_to(Path("/app/output")) or not args.data.is_relative_to(Path("/app/scratch")):
-        p.error("Use /app/output for results and /app/scratch for data")
+    output_roots = (Path("/app/output"), Path("/app/scratch") / RUN_ID / "output")
+    if not any(args.output.is_relative_to(root) for root in output_roots) or not args.data.is_relative_to(Path("/app/scratch")):
+        p.error("Use the pod output mount or dedicated scratch fallback for results and /app/scratch for data")
     if not 1_000_000_000<=args.train_tokens<=2_000_000_000 or args.eval_every<1:
         p.error("Invalid corpus budget or validation interval")
     batch=args.tokens_per_update//TRAIN_LENGTH
@@ -318,21 +337,18 @@ def main():
         p.error("Microbatch must divide the logical update batch")
     args.output.mkdir(parents=True,exist_ok=True)
     path=args.output/"events.jsonl"
-    observer=Telemetry(path,run_id=RUN_ID)
-    observer.max_body=32768
-    if not observer.url or not observer.kill_url:
-        raise RuntimeError("Telemetry and remote stop URLs are required")
-    if path.exists():
-        observer.seq=max((json.loads(row)["sequence"] for row in path.read_text().splitlines()),default=0)
+    observer = observer_for(path)
     try:
         observer.check_stop()
         device,info=hardware()
         torch.set_float32_matmul_precision("highest")
         selected=load_manifest(args.candidate,args.size)
         counts=parameter_counts(args.size,selected)
+        if args.size == "125m" and counts != {"alphabet_lm": 123_361_536, "llama": 123_587_328}:
+            raise RuntimeError(f"The 125M parameter contract changed: {counts}")
         if abs(counts["alphabet_lm"]/counts["llama"]-1) >= .05:
             raise RuntimeError("The candidate and Llama parameter counts differ by at least 5%")
-        manifest=verify_manifest(args.data,args.train_tokens)
+        manifest=verify_manifest(args.data,args.train_tokens,lookahead=1)
         digest=hashlib.sha256(encode(manifest)).hexdigest()
         observer.report("started",dict(commit=os.environ["H200_LM_COMMIT"],candidate=selected,
                         preset=args.size,parameters=counts,**info))

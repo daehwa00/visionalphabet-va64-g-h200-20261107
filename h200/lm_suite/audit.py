@@ -5,7 +5,7 @@ import math
 import torch
 from torch.nn.functional import silu
 
-from alphabet.lm.evolution import complex_zoh
+from alphabet.lm.evolution import quadrature_coupling
 
 
 def span(values):
@@ -25,49 +25,87 @@ def layer_parameters(block):
                 parameter_nan=sum(v[0] for v in counts), parameter_inf=sum(v[1] for v in counts))
 
 
-def alphabet_controls(block):
-    evo = block.evolution
-    b, d, phase = evo.b_raw.tanh(), 0.5*evo.d_raw.tanh(), evo.phi
-    half_lives = math.log(2)/evo.rates()
-    re, im = block.readout.channel_weights()
-    mix = torch.complex(re, im) + torch.eye(re.shape[-1], device=re.device)
-    gram = mix.mH @ mix
-    observe = block.readout.observable_parameters()
-    return dict(b_eff=span(b), d_eff=span(d), b_near_cap=int((b.abs()>=.95).sum()),
-                d_near_cap=int((d.abs()>=.475).sum()), phi=span(phase),
-                phase_circular_spread=1-float(torch.polar(torch.ones_like(phase),phase).mean().abs()),
-                carrier=span(evo.omega), half_life_by_pole=[span(p) for p in half_lives.unbind(-1)],
-                channel_kappa=float(torch.linalg.cond(mix).max()),
-                channel_unitary_defect=float(torch.linalg.matrix_norm(
-                    gram-torch.eye(gram.shape[-1], device=gram.device)).max()),
-                observation_norm=span((observe[2].square()+observe[3].square()).sum((-1,-2)).sqrt()))
+def symmetric_matrix(entries):
+    a, b, d = entries
+    return torch.stack((a, b, b, d), dim=-1).unflatten(-1, (2, 2))
 
 
-def write_interaction(block, x, states):
-    # Audit adapter for the native recurrence. Winning changes can update this function.
-    source, _ = block._causal_context(x)
-    projected = block._project_evolution(source)
-    delta = projected[1]
-    transition, write = block.evolution(*projected)
-    prior = states[:, :-1]
-    zr, zi, _, _ = complex_zoh(block.evolution.rates(),block.evolution.omega,delta[:,1:].unsqueeze(-1))
-    zr, zi = zr.unsqueeze(-1), zi.unsqueeze(-1)
-    re, im = prior.unbind(-1)
-    open_transport = torch.stack((zr*re-zi*im, zi*re+zr*im),-1)
-    active_transport = torch.einsum("...ij,...j->...i",transition[:,1:],prior)
-    correction = active_transport-open_transport
-    agreement = (correction * write[:,1:]).sum(-1)
-    bounds = dict(delta_min=float(delta.min()),delta_max=float(delta.max()))
-    moments = dict(delta_sum=float(delta.double().sum()),delta_sum_sq=float(delta.double().square().sum()),
-                   delta_count=delta.numel(),constructive=int((agreement>1e-7).sum()),
-                   destructive=int((agreement< -1e-7).sum()),neutral=int((agreement.abs()<=1e-7).sum()))
-    return bounds,moments
+class RecurrentAudit:
+    def __init__(self, block):
+        device = block.evolution.phi.device
+        poles = block.config.poles
+        self.minimum = torch.full((3, poles), math.inf, device=device)
+        self.maximum = torch.full((3, poles), -math.inf, device=device)
+        self.moments = torch.zeros((3, poles), dtype=torch.float64, device=device)
+        self.inverted = torch.zeros((2, poles), dtype=torch.int64, device=device)
+        self.totals = torch.zeros(4, dtype=torch.float64, device=device)
+        self.max_defect = torch.zeros((), device=device)
+        self.samples = self.observations = 0
+        self.invalid = torch.zeros(2, dtype=torch.int64, device=device)
+
+    def add(self, block, inputs, states):
+        evo = block.evolution
+        source, _ = block._causal_context(inputs)
+        write, delta, theta = block._project_evolution(source)
+        base = block.W_u(source).unflatten(-1, (block.config.heads, block.config.complex_channels, 2))
+        base = base.unsqueeze(3).expand_as(write)
+        residual = write - base
+        # The parallel and perpendicular eigenangles follow the radial weighting.
+        radial = write.square().sum(-1)
+        theta1, theta2 = theta.unbind(-1)
+        parallel = torch.lerp(theta2.unsqueeze(-1), theta1.unsqueeze(-1), radial / (radial + .01))
+        c, d = map(symmetric_matrix, quadrature_coupling(
+            *write.unbind(-1), theta1.unsqueeze(-1), theta2.unsqueeze(-1), evo.phi.unsqueeze(-1)))
+        defect = torch.linalg.matrix_norm(
+            c @ c.mT + d @ d.mT - torch.eye(2, device=c.device), ord="fro")
+        self.max_defect = torch.maximum(self.max_defect, defect.max())
+        values = torch.stack((delta, theta1, theta2))
+        dims = (1, 2, 3)
+        self.minimum = torch.minimum(self.minimum, values.amin(dims))
+        self.maximum = torch.maximum(self.maximum, values.amax(dims))
+        self.moments += values.sum(dims, dtype=torch.float64)
+        self.inverted[0] += (parallel.cos() < 0).sum((0, 1, 2, 4))
+        self.inverted[1] += (theta2.cos() < 0).sum((0, 1, 2)) * write.shape[-2]
+        self.samples += delta.numel() // delta.shape[-1]
+
+        pole_major = states.transpose(-4, -3).flatten(-3, -2)
+        lr, li, qr, qi = block.readout.pole_major_components(torch.cat(pole_major.unbind(-1), dim=-1))
+        self.observations += lr.numel()
+        self.totals += torch.stack((residual.square().sum(dtype=torch.float64),
+                                    base.square().sum(dtype=torch.float64),
+                                    (qr.square() + qi.square()).sum(dtype=torch.float64),
+                                    (lr.square() + li.square()).sum(dtype=torch.float64)))
+        for value in (write, values, defect, lr, li, qr, qi):
+            self.invalid[0] += value.isnan().sum()
+            self.invalid[1] += value.isinf().sum()
+
+    def summarize(self, block):
+        values = {}
+        half_lives = math.log(2) / block.evolution.rates()
+        minimum, means, maximum = (self.minimum.tolist(), (self.moments / self.samples).tolist(),
+                                    self.maximum.tolist())
+        inversion = (self.inverted / (self.samples * block.config.complex_channels)).tolist()
+        for pole in range(block.config.poles):
+            row = {name: dict(minimum=minimum[i][pole], mean=means[i][pole], maximum=maximum[i][pole])
+                   for i, name in enumerate(("delta", "theta_1", "theta_2"))}
+            row.update(cos_parallel_lt_zero_fraction=inversion[0][pole],
+                       cos_perpendicular_lt_zero_fraction=inversion[1][pole],
+                       half_life=span(half_lives[:, pole]))
+            values[f"P{pole}"] = row
+        residual, base, q, l = self.totals.tolist()
+        skew = block.readout.channel_skew()
+        cayley = skew + torch.eye(skew.shape[-1], device=skew.device)
+        return dict(poles=values, modal_residual_ratio=math.sqrt(residual / max(base, 1e-30)),
+                    max_cc_t_plus_dd_t_defect=float(self.max_defect),
+                    q_rms=math.sqrt(q / self.observations), l_rms=math.sqrt(l / self.observations),
+                    cayley_kappa=float(torch.linalg.cond(cayley).max()),
+                    recurrent_nan=int(self.invalid[0]), recurrent_inf=int(self.invalid[1]))
 
 
 @torch.inference_mode()
 def audit(model, name, batches, report):
     native = name=="alphabet_lm"
-    rows, handles, saved = [], [], {}
+    rows, handles, saved, controls = [], [], {}, []
     model.eval()
 
     def gate_hook(index, alive, value):
@@ -89,18 +127,13 @@ def audit(model, name, batches, report):
             nan, inf = nonfinite(state)
             row["activation_nan"] += nan
             row["activation_inf"] += inf
-            extrema, totals = write_interaction(block, inputs[0], state)
-            row["delta_min"] = min(row["delta_min"], extrema["delta_min"])
-            row["delta_max"] = max(row["delta_max"], extrema["delta_max"])
-            for key, value in totals.items():
-                row[key] += value
+            controls[index].add(block, inputs[0], state)
 
     alive = []
     for i, block in enumerate(model.blocks):
         row = dict(layer=i+1, activation_nan=0, activation_inf=0, max_abs_output=0.0, **layer_parameters(block))
         if native:
-            row.update(alphabet_controls(block), delta_min=math.inf, delta_max=-math.inf, delta_sum=0.,
-                       delta_sum_sq=0.,delta_count=0,constructive=0,destructive=0,neutral=0)
+            controls.append(RecurrentAudit(block))
             handles.append(block.readout.register_forward_pre_hook(
                 lambda _m, inputs, idx=i: saved.__setitem__(idx, inputs[0])))
             gate, hidden = block.ffn.gate, block.ffn.gate.out_features
@@ -121,16 +154,11 @@ def audit(model, name, batches, report):
     finally:
         for handle in handles:
             handle.remove()
-    for row, active in zip(rows,alive,strict=True):
+    for i, (row, active) in enumerate(zip(rows, alive, strict=True)):
         row.update(tokens=tokens, gates=active.numel(), dead_gates=int((~active).sum()))
         if native:
-            count=row.pop("delta_count")
-            avg=row.pop("delta_sum")/count
-            row.update(delta_mean=avg,delta_std=math.sqrt(max(0.,row.pop("delta_sum_sq")/count-avg**2)))
-            mass=sum(row[k] for k in ("constructive","destructive","neutral"))
-            for key in ("constructive","destructive","neutral"):
-                row[key+"_fraction"]=row[key]/mass
-        if any(row[key] for key in ("parameter_nan","parameter_inf","activation_nan","activation_inf")):
+            row.update(controls[i].summarize(model.blocks[i]))
+        if any(value for key, value in row.items() if key.endswith(("_nan", "_inf"))):
             raise FloatingPointError(f"Invalid audit layer {row['layer']}")
         report("deep_audit_layer",row)
     return rows

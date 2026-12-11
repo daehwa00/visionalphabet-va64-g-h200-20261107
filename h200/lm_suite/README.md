@@ -2,16 +2,23 @@
 
 The launcher runs ALPHABET-LM and matched Llama against the same FineWeb-Edu token stream. The default 125M preset has 12 layers. The optional 350M preset has 24 layers and audits every layer.
 
-## Apply the approved candidate
+## Candidate and CPU smoke
 
-Apply the winning model and CUDA patch to the prepared branch. Create `h200/lm_suite/candidate.json` with the approved `candidate_id`, `size` (`125m` or `350m`), and an `alphabet_config` mapping for the winning `AlphabetLMConfig` overrides. The runner locks vocabulary and activation checkpointing to the comparison settings and checks that the models differ in parameter count by less than 5%.
+The checked-in manifest selects ALPHABET-LM-125M v3.1 with 256 modes,
+per-mode delta and exact Quadrature Coupling. Its 123,361,536 trainable
+parameters compare with 123,587,328 in Llama-125M. One sequence uses
+288 KiB of FP32 recurrent state plus a separate 72 KiB causal-convolution
+history across 12 layers.
 
 ```sh
-PYTHONPATH="$PWD/src:$PWD" python -m h200.lm_suite.smoke \
-  --candidate h200/lm_suite/candidate.json --size 125m
+PYTHONPATH="$PWD/src:$PWD" python -m h200.lm_suite.smoke
 ```
 
-The audit adapter uses the block's `_causal_context`, `_project_evolution`, `evolution`, and `readout` methods. When the winner changes the recurrent controls, verify the adapter still measures the intended per-layer interaction, phase, gate, and pole quantities. The launcher checks its exact commit, candidate manifest, and empty STOP marker before preparing the pod. After authorization, check the pushed branch tip and HTTP 200 with zero bytes for `h200/lm_suite/STOP`.
+The smoke uses synthetic local parquet shards and tests ordered token
+bytes, progress events, HTTP STOP polling, finite updates with an exact
+partial final update, five reduced sequence lengths, and 12-layer FP32
+audits. The two loss graphs use full-graph Dynamo capture. The pod
+launcher checks the exact commit and empty STOP marker before startup.
 
 ## Telemetry and scheduler request
 
@@ -19,8 +26,8 @@ From the Mac, use a persistent Python interpreter for the dedicated launchd rece
 
 ```sh
 artifacts=/Users/daehwa/Projects/VisionAlphabet/artifacts
-prep="$artifacts/h200-alphabet-lm-prep-20261211"
-live="$artifacts/h200_live/alphabet-lm-fineweb-suite-20261211.jsonl"
+prep="$artifacts/h200-alphabet-lm-v31-1b-20261211/telemetry"
+live="$prep/live.jsonl"
 python3 -m h200.lm_suite.mac_telemetry start "$prep" "$live"
 python3 -m h200.lm_suite.mac_telemetry verify "$prep" "$live"
 ```
@@ -39,6 +46,20 @@ python3 -m h200.lm_suite.mac_telemetry verify "$prep" "$live"
 | Validation interval | 250 updates and final update | `H200_LM_EVAL_EVERY` |
 | Tokenizer processes | 16 | `H200_LM_TOKENIZER_WORKERS` |
 
-The shard cache and CUDA build live under `/app/scratch/alphabet-lm-fineweb-suite-20261211`. Model checkpoints, JSONL telemetry, benchmark results, and evaluation summaries live under `/app/output/alphabet-lm-fineweb-suite-20261211`. A repeated run can resume checkpointed updates with the same commit, data and schedule. Stage 0 times five warmups and 25 measured updates per requested shape in fresh subprocesses. An exact-shape CUDA allocation failure emits `benchmark_oom` with the attempted dimensions. Each successful row records throughput and peak allocation/reservation.
+The shard cache and CUDA build live under `/app/scratch/alphabet-lm-v31-1b-20261211`. Model checkpoints, JSONL telemetry, benchmark results, and evaluation summaries live under `/app/output/alphabet-lm-v31-1b-20261211`. A repeated run can resume checkpointed updates with the same commit, data and schedule. Stage 0 times five warmups and 25 measured updates per requested shape in fresh subprocesses. An exact-shape CUDA allocation failure emits `benchmark_oom` with the attempted dimensions. Each successful row records throughput and peak allocation/reservation.
 
-Periodic L2048 perplexity uses the first 1,048,576 validation targets. Final L1K/L2K/L4K/L8K/L16K perplexities use the same first 2,097,152 validation targets. The per-layer FP32 audit uses the first 131,072 targets at L2048. Training uses Seed 501, BF16 autocast, full-graph Inductor, fused AdamW, and full logical updates through the requested token budget.
+Periodic L2048 perplexity uses the first 1,048,576 validation targets. Final L1K/L2K/L4K/L8K/L16K perplexities use the same first 2,097,152 validation targets. The per-layer FP32 audit uses the first 131,072 targets at L2048. Training uses Seed 501, BF16 autocast, full-graph Inductor, fused AdamW, and exact supervision through the requested token budget. The 1B-token
+schedule has 3,814 full updates of 262,144 targets and a final update of 182,784
+targets. A separate lookahead token supplies the last label.
+
+Tokenization loads sorted sample-10BT parquet shards at the pinned Hub
+revision into pod scratch and encodes local Arrow batches with 16 ordered
+workers. It publishes progress at each 50M validated or training tokens
+written. STOP is checked at shard boundaries, progress thresholds, and
+approximately every four seconds while downloading or encoding. Training
+starts only after the corpus manifest and shard checksums verify.
+
+The v3.1 FP32 audit records delta and eigenangles by pole, inversion
+fractions, modal residual ratio, the maximum squared-coupling identity
+defect, pole half-lives, Q and L RMS, Cayley condition number, dead
+SwiGLU gates, and nonfinite counts.

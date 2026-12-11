@@ -1,7 +1,7 @@
 torch @ https://download-r2.pytorch.org/whl/cu128/torch-2.9.1%2Bcu128-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=63381a109a569b280ed3319da89d3afe5cf9ab5c879936382a212affb5c90552
 triton==3.5.1
 numpy==2.4.6
-datasets==4.4.1
+huggingface-hub==0.36.0
 tiktoken==0.12.0
 pyarrow==26.0.1
 ninja==1.13.0
