@@ -51,7 +51,6 @@ def restore_checkpoint(
     mixup_generator: np.random.Generator,
     progress: dict[str, int] | None = None,
     optimizer_steps_per_epoch: int | None = None,
-    ema: Any = None,
 ) -> tuple[int, list[dict[str, float]], float]:
     if not path.exists():
         if progress is not None:
@@ -62,10 +61,6 @@ def restore_checkpoint(
         message = "checkpoint identity does not match requested ImageNet Nano job"
         raise RuntimeError(message)
     model.load_state_dict(payload["model"])
-    if ema is not None:
-        ema.restore(payload)
-        if ema.num_updates != payload["global_step"]:
-            raise RuntimeError("checkpoint EMA and optimizer step counts differ")
     optimizer.load_state_dict(payload["optimizer"])
     scheduler.load_state_dict(payload["scheduler"])
     required_rng = {

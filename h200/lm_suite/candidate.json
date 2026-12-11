@@ -1,0 +1,15 @@
+{
+  "candidate_id": "ALPHABET-LM-125M v2.0 Selective Coherent Erase-and-Write",
+  "size": "125m",
+  "alphabet_config": {
+    "dim": 768,
+    "layers": 12,
+    "heads": 32,
+    "poles": 8,
+    "ffn_hidden": 2464,
+    "use_causal_conv": true,
+    "beta_max": 2,
+    "delta_min": 0.0001,
+    "delta_max": 4
+  }
+}

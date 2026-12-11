@@ -5,6 +5,8 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,7 +14,8 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from .candidate import MODELS, load_manifest, parameter_counts
+from .candidate import MODELS, build, load_manifest, parameter_counts
+from .pod_preflight import compiler_metrics
 from .suite import train
 from .tokenize import ordered_tokens, verify_manifest, write_corpus
 
@@ -38,7 +41,7 @@ def main():
     selected=load_manifest(cli.candidate,cli.size) if cli.candidate else None
     if torch.cuda.is_available():
         raise RuntimeError("Run this smoke test on the Mac CPU")
-    torch.set_num_threads(1)
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
     with ProcessPoolExecutor(max_workers=2,initializer=initialize_fixture) as pool:
         rows=ordered_tokens(({"text":str(i)} for i in range(71)),pool,2)
         assert [row.tolist() for row in rows]==[[i,50256] for i in range(71)]
@@ -65,13 +68,48 @@ def main():
     assert all(row["audited_layers"]==12 for event,row in events if event=="stage_complete")
     for name in MODELS:
         subset=[(event,row) for event,row in events if row["model"]==name]
+        assert [r["step"] for e, r in subset if e == "validation"] == [0, 1, 2]
+        updates = [r for e, r in subset if e == "train"]
+        assert [r["step"] for r in updates] == [1, 2]
+        assert all(math.isfinite(r[k]) for r in updates for k in ("loss", "grad_norm"))
         print(json.dumps(dict(model=name,events=dict(Counter(event for event,_ in subset)),
                               evaluation_lengths=[r["length"] for e,r in subset if e=="length_extrapolation"],
-                              graph_breaks=0,checkpoints=0),allow_nan=False))
+                              updates=updates, graph_breaks=0,checkpoints=0),allow_nan=False))
+    for event, row in events:
+        if event == "deep_audit_layer" and row["model"] == "alphabet_lm":
+            assert set(row["poles"]) == {f"P{i}" for i in range(8)}
+            assert all(0 <= p["beta_mean"] <= 2 and 0 <= p["r_eff_negative_fraction"] <= 1
+                       for p in row["poles"].values())
+            assert 1e-4 <= row["delta_min"] <= row["delta_max"] <= 4
+            assert row["max_m_norm_over_decay"] <= 1 + 1e-6
+            print(json.dumps(row, allow_nan=False))
     for size in ("125m","350m"):
         counts=parameter_counts(size,selected if cli.size==size else None)
         assert abs(counts["alphabet_lm"]/counts["llama"]-1)<.05
         print(json.dumps(dict(preset=size,parameters=counts)))
+    if cli.size == "125m":
+        counts = parameter_counts(cli.size, selected)
+        assert counts == {"alphabet_lm": 123_601_536, "llama": 123_587_328}
+        model, _ = build("alphabet_lm", cli.size, selected)
+        with torch.inference_mode():
+            _, caches = model.eval().step(torch.zeros(1, 1, dtype=torch.long))
+        assert len(caches) == 12
+        assert all(c.recurrent.dtype == torch.float32 and c.recurrent.shape == (1, 32, 8, 12, 2)
+                   for c in caches)
+        state_bytes = sum(c.recurrent.nbytes for c in caches)
+        assert state_bytes == 288 * 1024
+        print(json.dumps(dict(fp32_recurrent_state_bytes=state_bytes,
+                              gap_percent=100 * (counts["alphabet_lm"] / counts["llama"] - 1))))
+    diagnostic = ("ptxas info : Compiling entry function 'test' for 'sm_90'\n"
+                  "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+    assert compiler_metrics(diagnostic)["kernels"] == 1
+    for invalid in (diagnostic.replace("0 bytes spill stores", "4 bytes spill stores"), ""):
+        try:
+            compiler_metrics(invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Compiler check accepted invalid diagnostics")
 
 
 if __name__=="__main__":

@@ -12,7 +12,7 @@ from scripts.lm_bench.model_protocol import ModelConfig
 
 MODELS = ("alphabet_lm", "llama")
 PRESETS = {
-    "125m": (768, 12, 32, 12, 2528, 2048),
+    "125m": (768, 12, 32, 12, 2464, 2048),
     "350m": (1024, 24, 32, 16, 3328, 2720),
 }
 
@@ -26,9 +26,9 @@ def build(name, preset, candidate, *, smoke=False):
     if name == "llama":
         model = LlamaBaseline(ModelConfig(vocab, dim, layers, llama_heads, llama_hidden))
     elif name == "alphabet_lm":
-        config = AlphabetLMConfig(vocab_size=vocab, dim=dim, layers=layers, heads=native_heads,
-                                  poles=2 if smoke else 8, ffn_hidden=native_hidden,
-                                  gradient_checkpointing=False)
+        preset_config = AlphabetLMConfig.iso_125m if preset == "125m" else AlphabetLMConfig
+        config = preset_config(vocab_size=vocab, dim=dim, layers=layers, heads=native_heads,
+                               poles=8, ffn_hidden=native_hidden, gradient_checkpointing=False)
         if candidate is not None:
             options = candidate.get("alphabet_config", {}).copy()
             allowed = set(field.name for field in fields(config)) - {"vocab_size", "gradient_checkpointing"}
@@ -69,15 +69,7 @@ def parameter_counts(size, candidate=None):
 
 
 def optimizer(model):
-    matrix, exempt = [], []
-    for name, parameter in model.named_parameters():
-        no_decay = parameter.ndim < 2 or any(term in name for term in ("embedding.", ".evolution.", "norm."))
-        (exempt if no_decay else matrix).append(parameter)
-    groups = [{"params": matrix, "weight_decay": 0.1}, {"params": exempt, "weight_decay": 0.0}]
-    links = [id(p) for group in groups for p in group["params"]]
-    if len(links) != len(set(links)) or set(links) != {id(p) for p in model.parameters()}:
-        raise RuntimeError("Optimizer parameter coverage mismatch")
-    return torch.optim.AdamW(groups, lr=6e-4, betas=(0.9, 0.95),
+    return torch.optim.AdamW(model.parameters(), lr=6e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1,
                              fused=next(model.parameters()).is_cuda)
 
 

@@ -3,6 +3,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdint>
 
 namespace {
@@ -180,42 +181,82 @@ std::tuple<at::Tensor, at::Tensor> alphabet_lm_adjoint_cuda(
 }
 namespace {
 #include "evolution_cuda.cuh"
+
+void validate_evolution(const at::Tensor& u, const at::Tensor& delta, const at::Tensor& beta,
+                        const at::Tensor& poles, const at::Tensor& phi) {
+    TORCH_CHECK(u.is_cuda() && u.dim() == 5 && u.size(4) == 2 && u.size(2) > 0 && u.size(3) > 0,
+                "Expected CUDA write tensor [B, T, H, C, 2]");
+    TORCH_CHECK(poles.dim() == 3 && poles.size(0) == u.size(2) && poles.size(2) == 2
+                && poles.size(1) > 0 && poles.size(1) * u.size(3) <= threads,
+                "Expected poles [H, P, 2] with 0 < P*C <= 128");
+    TORCH_CHECK(delta.sizes() == u.sizes().slice(0, 3) && beta.dim() == 4
+                && beta.sizes().slice(0, 3) == delta.sizes() && beta.size(3) == poles.size(1)
+                && phi.sizes() == poles.sizes().slice(0, 2),
+                "Expected delta [B, T, H], beta [B, T, H, P], and phi [H, P]");
+    for (const auto& tensor : {delta, beta, poles, phi}) {
+        TORCH_CHECK(tensor.device() == u.device() && tensor.scalar_type() == u.scalar_type(),
+                    "Evolution inputs must share device and dtype");
+    }
 }
+}  // namespace
 
 at::Tensor alphabet_lm_evolution_cuda(
-    const at::Tensor& u, const at::Tensor& delta, const at::Tensor& poles,
-    const at::Tensor& feedback, double eta) {
-    return run_fused_evolution(u.contiguous(), delta.contiguous(), poles.contiguous(), feedback.contiguous(), eta);
+    const at::Tensor& u, const at::Tensor& delta, const at::Tensor& beta,
+    const at::Tensor& poles, const at::Tensor& phi) {
+    validate_evolution(u, delta, beta, poles, phi);
+    if (u.size(0) == 0 || u.size(1) == 0) {
+        return at::empty({u.size(0), u.size(1), u.size(2), poles.size(1), u.size(3), 2}, u.options());
+    }
+    return run_fused_evolution(
+        u.contiguous(), delta.contiguous(), beta.contiguous(), poles.contiguous(), phi.contiguous());
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_evolution_backward_cuda(
-    const at::Tensor& input_u, const at::Tensor& input_delta, const at::Tensor& input_poles,
-    const at::Tensor& input_feedback, const at::Tensor& input_states, const at::Tensor& gradient, double eta) {
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> alphabet_lm_evolution_backward_cuda(
+    const at::Tensor& input_u, const at::Tensor& input_delta, const at::Tensor& input_beta,
+    const at::Tensor& input_poles, const at::Tensor& input_phi,
+    const at::Tensor& input_states, const at::Tensor& gradient) {
+    validate_evolution(input_u, input_delta, input_beta, input_poles, input_phi);
+    TORCH_CHECK(input_states.dim() == 6 && input_states.sizes().slice(0, 3) == input_delta.sizes()
+                && input_states.size(3) == input_poles.size(1)
+                && input_states.sizes().slice(4) == input_u.sizes().slice(3)
+                && gradient.sizes() == input_states.sizes(),
+                "Expected states and gradient [B, T, H, P, C, 2]");
+    TORCH_CHECK(input_states.device() == input_u.device() && gradient.device() == input_u.device()
+                && input_states.scalar_type() == input_u.scalar_type()
+                && gradient.scalar_type() == input_u.scalar_type(),
+                "Evolution backward inputs must share device and dtype");
+    if (input_u.size(0) == 0 || input_u.size(1) == 0) {
+        return {at::zeros_like(input_u), at::zeros_like(input_delta), at::zeros_like(input_beta),
+                at::zeros_like(input_poles), at::zeros_like(input_phi)};
+    }
     c10::cuda::CUDAGuard guard(input_u.device());
     const auto u = input_u.contiguous();
     const auto delta = input_delta.contiguous();
+    const auto beta = input_beta.contiguous();
     const auto poles = input_poles.contiguous();
-    const auto feedback = input_feedback.contiguous();
+    const auto phi = input_phi.contiguous();
     const auto states = input_states.contiguous();
     const auto grad = gradient.contiguous();
     auto gu = at::empty_like(u);
     auto gd = at::empty_like(delta);
+    auto gb = at::empty_like(beta);
     auto gp = at::zeros({grad_buckets, poles.size(0), poles.size(1), 2}, poles.options());
-    auto gf = at::zeros({grad_buckets, feedback.size(0), 3}, feedback.options());
+    auto gphi = at::zeros({grad_buckets, phi.size(0), phi.size(1)}, phi.options());
     auto stream = at::cuda::getCurrentCUDAStream();
     int batch = u.size(0), length = u.size(1), heads = u.size(2);
     int chunks = (length + chunk - 1) / chunk, leaves = prefix_leaves(chunks);
     AT_DISPATCH_FLOATING_TYPES(u.scalar_type(), "fused_evolution_backward", [&] {
         EvolutionInput<scalar_t> in{u.const_data_ptr<scalar_t>(), delta.const_data_ptr<scalar_t>(),
-            poles.const_data_ptr<scalar_t>(), feedback.const_data_ptr<scalar_t>(), length,
-            heads, static_cast<int>(poles.size(1)), static_cast<int>(u.size(3)), static_cast<scalar_t>(eta)};
+            beta.const_data_ptr<scalar_t>(), poles.const_data_ptr<scalar_t>(), phi.const_data_ptr<scalar_t>(),
+            length, heads, static_cast<int>(poles.size(1)), static_cast<int>(u.size(3))};
         const auto* g = grad.const_data_ptr<scalar_t>();
         auto summaries = summarize_evolution<scalar_t, true>(in, g, batch, leaves, u.options(), stream);
         auto tree = leaves == 1 ? nullptr : reinterpret_cast<Affine<scalar_t>*>(summaries.data_ptr<scalar_t>());
         fused_evolution_vjp<scalar_t><<<dim3(heads, chunks, batch), threads, 0, stream>>>(
             in, states.const_data_ptr<scalar_t>(), g, tree, leaves,
-            gu.data_ptr<scalar_t>(), gd.data_ptr<scalar_t>(), gp.data_ptr<scalar_t>(), gf.data_ptr<scalar_t>());
+            gu.data_ptr<scalar_t>(), gd.data_ptr<scalar_t>(), gb.data_ptr<scalar_t>(),
+            gp.data_ptr<scalar_t>(), gphi.data_ptr<scalar_t>());
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return {gu, gd, gp.sum(0), gf.sum(0)};
+    return {gu, gd, gb, gp.sum(0), gphi.sum(0)};
 }

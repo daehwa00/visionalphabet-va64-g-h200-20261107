@@ -886,16 +886,6 @@ def _run_job_with_loaders(
     if step_schedule:
         cleanup.callback(optimizer.register_step_post_hook(lambda *_: scheduler.step()).remove)
     checkpoint_path = root / "checkpoints" / f"{variant}__seed{seed}.pt"
-    from va_model_ema import ModelEMA
-
-    ema_decay = recipe.get("ema_decay")
-    ema = (
-        ModelEMA(model, ema_decay, warmup=recipe.get("ema_warmup", True))
-        if ema_decay is not None
-        else None
-    )
-    if ema is not None:
-        cleanup.callback(ema.attach(optimizer).remove)
     progress = {"global_step": 0}
     start_epoch, history, training_seconds = checkpoint_runtime.restore_checkpoint(
         checkpoint_path,
@@ -908,7 +898,6 @@ def _run_job_with_loaders(
         mixup_generator=mixup_generator,
         progress=progress,
         optimizer_steps_per_epoch=steps_per_epoch,
-        ema=ema,
     )
     global_step = progress["global_step"]
     history_path = root / "history.jsonl"
@@ -945,7 +934,7 @@ def _run_job_with_loaders(
     start_epoch_step = global_step
     if step_schedule:
         torch.cuda.reset_peak_memory_stats(device)
-    final_validation = raw_final_validation = None
+    final_validation = None
     for epoch in range(start_epoch, recipe["epochs"]):
         epoch_number = epoch + 1
         final_epoch = epoch_number == recipe["epochs"]
@@ -994,7 +983,7 @@ def _run_job_with_loaders(
         # v2's unseeded validation iterator consumed one CPU RNG draw. Keep that
         # epoch-boundary advance even when evaluation is skipped or persistent.
         torch.empty((), dtype=torch.int64, device="cpu").random_()
-        validation = raw_validation = None
+        validation = None
         if (
             early_stop
             or (epoch_number == 1 and recipe.get("evaluate_first_epoch"))
@@ -1007,20 +996,10 @@ def _run_job_with_loaders(
         ):
             dual = final_epoch or recipe["dual_eval"]
             validation = evaluate_epoch(model, model if step_schedule else runtime, dual=dual)
-            if ema is not None:
-                ema.sync_buffers(model)
-                raw_validation = validation
-                validation = evaluate_epoch(ema.model, ema.model, dual=dual)
-            if step_schedule:
-                if not (
-                    validation["samples"]
-                    == raw_validation["samples"]
-                    == contract["data"]["validation_images"]
-                ):
-                    raise RuntimeError("Incomplete Raw/EMA validation")
+            if step_schedule and validation["samples"] != contract["data"]["validation_images"]:
+                raise RuntimeError("Incomplete validation")
             if final_epoch:
                 final_validation = validation
-                raw_final_validation = raw_validation
         row = {
             "epoch": epoch + 1,
             "learning_rate": optimizer.param_groups[0]["lr"],
@@ -1051,14 +1030,11 @@ def _run_job_with_loaders(
                 / epoch_training_seconds,
             )
         if step_schedule:
-            if ema.num_updates != global_step:
-                raise RuntimeError("EMA and optimizer step counts diverged")
             row.update(
                 global_step=global_step,
                 training_seconds=epoch_training_seconds,
                 images_per_second=train["samples"] / epoch_training_seconds,
                 peak_vram_bytes=torch.cuda.max_memory_reserved(device),
-                ema_num_updates=ema.num_updates,
                 finite_gradients=train["finite_gradients"],
                 validation_samples=validation["samples"] if validation else None,
             )
@@ -1072,11 +1048,6 @@ def _run_job_with_loaders(
             row.update(
                 validation_accuracy=validation["accuracy"],
                 validation_cross_entropy=validation["cross_entropy"],
-            )
-        if raw_validation is not None:
-            row.update(
-                raw_validation_accuracy=raw_validation["accuracy"],
-                raw_validation_cross_entropy=raw_validation["cross_entropy"],
             )
         history.append(row)
         _reconcile_history(history_path, variant, seed, history)
@@ -1103,10 +1074,6 @@ def _run_job_with_loaders(
             remote_stop or early_stop or final_epoch or epoch_number % recipe["checkpoint_every"] == 0
         ):
             continue
-        if ema is not None:
-            ema.sync_buffers(model)
-            if ema.num_updates != global_step:
-                raise RuntimeError("EMA and optimizer step counts diverged")
         atomic_torch(
             checkpoint_path,
             {
@@ -1124,7 +1091,6 @@ def _run_job_with_loaders(
                 "cuda_rng_state": torch.cuda.get_rng_state_all() if cuda_devices else [],
                 "python_rng_state": random.getstate(),
                 "mixup_rng_state": mixup_generator.bit_generator.state,
-                **(ema.checkpoint() if ema is not None else {}),
             },
         )
         if remote_stop or early_stop:
@@ -1138,10 +1104,6 @@ def _run_job_with_loaders(
     if final_validation is None:
         # A final training checkpoint can exist without completed exports.
         final_validation = evaluate_epoch(model, runtime, dual=True)
-        if ema is not None:
-            ema.sync_buffers(model)
-            raw_final_validation = final_validation
-            final_validation = evaluate_epoch(ema.model, ema.model, dual=True)
     best_accuracy = max(
         row["validation_accuracy"] for row in history if "validation_accuracy" in row
     )
@@ -1149,10 +1111,9 @@ def _run_job_with_loaders(
 
     from alphabet.image_layers import LivePolewiseComplexRMS, fold_terminal_rms_for_inference
 
-    models = [model, ema.model] if ema is not None else [model]
     moments = iter(
         freeze_full_dataset_rms(
-            models,
+            [model],
             data_root,
             device,
             batch_size=recipe["batch_size"],
@@ -1187,7 +1148,7 @@ def _run_job_with_loaders(
                 checkpoint_path.with_name(f"{checkpoint_path.stem}{suffix}_frozen_clean_rms.pt"),
                 {**export_metadata, "model": export_model.state_dict()},
             )
-            if ema is not None:
+            if step_schedule:
                 from calibrated_evaluation import verify_folded_affine
 
                 with torch.random.fork_rng(devices=cuda_devices), ExitStack() as precision_scope:
@@ -1217,14 +1178,7 @@ def _run_job_with_loaders(
                 },
             )
 
-    export_rms(
-        model,
-        model if step_schedule else runtime,
-        "",
-        raw_final_validation if ema is not None else final_validation,
-    )
-    if ema is not None:
-        export_rms(ema.model, ema.model, "_ema", final_validation)
+    export_rms(model, model if step_schedule else runtime, "", final_validation)
 
     atomic_json(
         result_path,
@@ -1234,7 +1188,6 @@ def _run_job_with_loaders(
             "parameters": parameters,
             "global_step": global_step,
             "final_validation": final_validation,
-            **({"raw_final_validation": raw_final_validation} if ema is not None else {}),
             "best_validation_accuracy_diagnostic": best_accuracy,
             "training_seconds": training_seconds,
             "complete_training_examples_per_second": (

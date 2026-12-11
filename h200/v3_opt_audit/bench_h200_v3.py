@@ -110,13 +110,6 @@ def training_step(model, optimizer, mode, first_batch, real, profiling):
     from torch.profiler import record_function
     from alphabet.training_compiler import Even42TrainingCudaGraph, backward_training_loss
 
-    if real:
-        from va_model_ema import ModelEMA
-
-        ema = ModelEMA(model, 0.9998, warmup=False)
-    else:
-        ema = None
-
     params = tuple(model.parameters())
 
     def make_step(runtime):
@@ -145,16 +138,11 @@ def training_step(model, optimizer, mode, first_batch, real, profiling):
             with record_function("audit.update") if profiling else nullcontext():
                 norm = torch.nn.utils.clip_grad_norm_(params, 1.0, foreach=True)
                 optimizer.step()
-                if ema is not None:
-                    ema.update()
             return loss.detach(), norm.detach()
         return step
 
     if mode == GRAPH:
-        return Even42TrainingCudaGraph(
-            model, optimizer, first_batch, make_step,
-            mutable_state=tuple(ema.ema_params) if ema is not None else (),
-        )
+        return Even42TrainingCudaGraph(model, optimizer, first_batch, make_step)
     if mode == "eager_bf16":
         return make_step(model)
     options = {"fullgraph": True, "dynamic": False}

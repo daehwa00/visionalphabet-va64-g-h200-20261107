@@ -43,11 +43,14 @@ class UnitaryChannelReadout(nn.Module):
             self.register_parameter("bogoliubov_re", None)
             self.register_parameter("bogoliubov_im", None)
 
-    def channel_weights(self):
+    def channel_skew(self):
         raw = self.channel_cayley_raw
         re, im = (raw @ self.skew_basis).reshape(-1, 4, 4, 2).unbind(-1)
-        skew = torch.cat((torch.cat((re, -im), -1), torch.cat((im, re), -1)), -2)
-        identity = torch.eye(8, dtype=raw.dtype, device=raw.device)
+        return torch.cat((torch.cat((re, -im), -1), torch.cat((im, re), -1)), -2)
+
+    def channel_weights(self):
+        skew = self.channel_skew()
+        identity = torch.eye(8, dtype=skew.dtype, device=skew.device)
         delta, _ = torch.linalg.solve_ex(identity + skew, -2 * skew, check_errors=False)
         return delta[:, :4, :4], delta[:, 4:, :4]
 
@@ -68,8 +71,8 @@ class UnitaryChannelReadout(nn.Module):
             return 1.0, 0.0, 0.0
         return bogoliubov_coefficients(self.bogoliubov_re, self.bogoliubov_im, self.beta_max)
 
-    def from_pole_major(self, source):
-        """Read (batch, time, poles, all real channels followed by all imaginary channels)."""
+    def pole_major_components(self, source):
+        """Return the real and imaginary parts of the linear and quadratic readout."""
         with torch.autocast(source.device.type, enabled=False):
             source = source.to(self.channel_cayley_raw.dtype)
             re, im = self.channel_weights()
@@ -105,7 +108,12 @@ class UnitaryChannelReadout(nn.Module):
             inv = inv.unsqueeze(-2 if self.poles == 4 else -1)
             qr = (qr.unflatten(-1, (self.groups, 4)) * inv).flatten(-2)
             qi = (qi.unflatten(-1, (self.groups, 4)) * inv).flatten(-2)
-            return torch.cat((lr + qr, li + qi), -1)
+            return lr, li, qr, qi
+
+    def from_pole_major(self, source):
+        """Read (batch, time, poles, all real channels followed by all imaginary channels)."""
+        lr, li, qr, qi = self.pole_major_components(source)
+        return torch.cat((lr + qr, li + qi), -1)
 
     def _cuda_readout(self, state):
         if not torch.compiler.is_compiling():

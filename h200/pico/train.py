@@ -67,8 +67,6 @@ def pico_recipe(args: Namespace) -> dict[str, Any]:
         "modal_learning_rate_multiplier": 1 / 3,
         "pole_geometry_learning_rate_multiplier": 1.0,
         "drop_path_rate": 0.0,
-        "ema_decay": 0.9998,
-        "ema_warmup": True,
         "evaluate_first_epoch": True,
         "label_smoothing": 0.05,
         "mixup_alpha": 0.1,

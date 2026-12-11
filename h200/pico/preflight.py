@@ -52,7 +52,6 @@ def verify_recipe(argv: list[str] | None = None) -> Namespace:
         "gpu_randaugment": True,
         "mixup_alpha": 0.1,
         "mix_prob": 0.3,
-        "ema_decay": 0.9998,
         "clean_augment_from_epoch": 281,
         "compile_mode": "default",
     }

@@ -1,4 +1,4 @@
-"""ALPHABET-LM v1.0 causal prefill and single-token decode."""
+"""ALPHABET-LM v2.0 causal prefill and single-token decode."""
 
 import math
 from dataclasses import dataclass
@@ -23,14 +23,23 @@ class AlphabetLMConfig:
     ffn_hidden: int = 2048
     use_causal_conv: bool = True
     bogoliubov_squeezing: bool = True
-    eta: float = 1.0
+    delta_min: float = 1e-4
+    delta_max: float = 4.0
+    beta_max: float = 2.0
+    feedback_bottleneck: int | None = None
     gradient_checkpointing: bool = True
 
     def __post_init__(self):
         if self.heads < 1 or self.dim % (8 * self.heads):
             raise ValueError("Each head must contain a positive multiple of four complex channels")
-        if not 0 < self.poles <= len(HALF_LIVES) or not 0 < self.eta <= 1:
-            raise ValueError("Expected one to eight poles and 0 < eta <= 1")
+        if not 0 < self.poles <= len(HALF_LIVES):
+            raise ValueError("Expected one to eight poles")
+        if not 0 < self.delta_min < 1 < self.delta_max < math.inf:
+            raise ValueError("Delta bounds must be finite, positive, and straddle the initial delta of 1")
+        if not 0 < self.beta_max <= 2:
+            raise ValueError("Expected 0 < beta_max <= 2")
+        if self.feedback_bottleneck is not None and self.feedback_bottleneck < 1:
+            raise ValueError("Expected a positive feedback bottleneck")
 
     @property
     def complex_channels(self):
@@ -38,7 +47,7 @@ class AlphabetLMConfig:
 
     @classmethod
     def iso_125m(cls, **kwargs):
-        return cls(ffn_hidden=2528, **kwargs)
+        return cls(**{"ffn_hidden": 2464, **kwargs})
 
 
 @dataclass
@@ -59,12 +68,11 @@ class SwiGLU(nn.Module):
 
 
 class AlphabetLMBlock(nn.Module):
-    delta_min = 0.05
-    delta_max = 4.0
-
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self.delta_min = config.delta_min
+        self.delta_max = config.delta_max
         self.norm = nn.RMSNorm(config.dim, eps=1e-6)
         if config.use_causal_conv:
             self.conv = nn.Conv1d(config.dim, config.dim, 3, groups=config.dim, bias=False)
@@ -72,7 +80,10 @@ class AlphabetLMBlock(nn.Module):
             self.conv = None
         self.W_u = nn.Linear(config.dim, config.dim, bias=False)
         self.W_delta = nn.Linear(config.dim, config.heads)
-        self.evolution = LaplaceEvolution(config.heads, config.poles, config.eta)
+        self.evolution = LaplaceEvolution(
+            config.dim, config.heads, config.poles,
+            config.feedback_bottleneck or max(32, config.dim // 6), config.beta_max,
+        )
         self.readout = UnitaryChannelReadout(
             config.heads,
             config.complex_channels,
@@ -98,7 +109,8 @@ class AlphabetLMBlock(nn.Module):
             )
             logit = self.W_delta(h.to(dtype))
             delta = self.delta_min + (self.delta_max - self.delta_min) * logit.sigmoid()
-            return write, delta
+            beta = self.evolution.select_beta(h.to(dtype))
+            return write, delta, beta
 
     def _build_transition(self, h):
         return self.evolution(*self._project_evolution(h))
@@ -149,6 +161,7 @@ class AlphabetLM(nn.Module):
         residual_std = 0.02 / math.sqrt(2 * max(1, c.layers))
         for block in self.blocks:
             block.reset_delta()
+            block.evolution.reset_beta()
             # Long poles integrate the drive over many tokens, so start the
             # recurrent residual with a smaller write projection.
             nn.init.normal_(block.W_u.weight, std=0.002)

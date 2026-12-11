@@ -23,7 +23,7 @@ from .audit import audit
 from .candidate import MODELS, build, load_manifest, logits, optimizer, parameter_counts
 from .tokenize import verify_manifest
 
-RUN_ID = "alphabet-lm-fineweb-suite-20261211"
+RUN_ID = "alphabet-lm-v20-1b-20261211"
 SEED = 501
 LENGTHS = (1024, 2048, 4096, 8192, 16384)
 BENCH_LENGTHS = (2048, 4096, 8192)
@@ -39,6 +39,13 @@ def publish(path, data):
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(encode(data) + b"\n")
     tmp.replace(path)
+
+
+def launch_sequence(path):
+    if not path.exists():
+        return 0
+    with path.open() as stream:
+        return max((json.loads(row)["sequence"] for row in stream), default=0)
 
 
 def hardware():
@@ -154,7 +161,7 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
     train_targets = 16 if smoke else args.tokens_per_update
     batch = train_targets//length
     microbatch = 2 if smoke else args.microbatch
-    steps = 2 if smoke else args.train_tokens//train_targets
+    steps = 2 if smoke else math.ceil(args.train_tokens / train_targets)
     warmup=min(150,steps)
     model,config=prepare_model(name,args.size,selected,device,smoke=smoke)
     opt=optimizer(model)
@@ -197,7 +204,7 @@ def train(name, args, selected, device, observer, manifest_digest, *, smoke=Fals
         metrics=dict(step=step,tokens=step*train_targets,loss=loss,grad_norm=norm,lr=6e-4*scale,
                      tokens_per_second=train_targets/elapsed,graph_breaks=checked_graphs(),
                      includes_compile=step==start+1)
-        if step==start+1 or step%25==0 or step==steps:
+        if step==start+1 or step==10 or step%25==0 or step==steps:
             report("train",metrics)
         if step%interval==0 or step==steps:
             report("validation",dict(step=step,**evaluate(model,TokenStream(args.data,"validation"),
@@ -259,7 +266,7 @@ def benchmark(name,size,candidate,batch,length):
 
 def run_benchmarks(args,observer):
     result=args.output/"benchmark-active.json"
-    complete=[]
+    complete, ooms = [], []
     for name in MODELS:
         for length in BENCH_LENGTHS:
             for batch in BENCH_BATCHES:
@@ -272,15 +279,16 @@ def run_benchmarks(args,observer):
                 run=subprocess.run(cmd,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
                 if run.returncode:
                     if run.returncode==42:
-                        observer.report("benchmark_oom",row)
+                        ooms.append(row)
+                        observer.report("benchmark_oom", dict(row, graph_breaks=0))
                         continue
                     raise RuntimeError(redact(run.stdout[-1800:]))
                 measured=json.loads(result.read_text())
                 complete.append(measured)
                 observer.report("benchmark_complete",measured)
     result.unlink(missing_ok=True)
-    publish(args.output/"benchmarks.json",complete)
-    observer.report("stage0_complete",dict(completed=len(complete),requested=12))
+    publish(args.output/"benchmarks.json", dict(completed=complete, ooms=ooms))
+    observer.report("stage0_complete", dict(completed=len(complete), ooms=len(ooms), requested=12))
 
 
 def main():
@@ -292,6 +300,7 @@ def main():
             cause=error
             while cause:
                 if isinstance(cause,torch.cuda.OutOfMemoryError):
+                    checked_graphs()
                     raise SystemExit(42) from error
                 cause=cause.__cause__
             raise
@@ -322,14 +331,15 @@ def main():
     observer.max_body=32768
     if not observer.url or not observer.kill_url:
         raise RuntimeError("Telemetry and remote stop URLs are required")
-    if path.exists():
-        observer.seq=max((json.loads(row)["sequence"] for row in path.read_text().splitlines()),default=0)
+    observer.seq = launch_sequence(path)
     try:
         observer.check_stop()
         device,info=hardware()
         torch.set_float32_matmul_precision("highest")
         selected=load_manifest(args.candidate,args.size)
         counts=parameter_counts(args.size,selected)
+        if args.size == "125m" and counts != {"alphabet_lm": 123_601_536, "llama": 123_587_328}:
+            raise RuntimeError(f"The 125M parameter contract changed: {counts}")
         if abs(counts["alphabet_lm"]/counts["llama"]-1) >= .05:
             raise RuntimeError("The candidate and Llama parameter counts differ by at least 5%")
         manifest=verify_manifest(args.data,args.train_tokens)

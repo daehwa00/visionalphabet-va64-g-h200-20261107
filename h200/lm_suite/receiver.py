@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from threading import Lock
 
-RUN_ID = "alphabet-lm-fineweb-suite-20261211"
+RUN_ID = "alphabet-lm-v20-1b-20261211"
 PORT = 52250
 MAX_BODY = 32768
 
@@ -31,6 +31,10 @@ def serve(journal, token):
         def do_GET(self):
             if self.path == "/health":
                 self.json_reply({"ok":True})
+            elif self.path == "/STOP":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             else:
                 self.send_error(404)
 

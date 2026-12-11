@@ -13,7 +13,7 @@ test ! -s h200/lm_suite/STOP
 candidate="${H200_LM_CANDIDATE:-h200/lm_suite/candidate.json}"
 test -s "$candidate"
 
-run=alphabet-lm-fineweb-suite-20261211
+run=alphabet-lm-v20-1b-20261211
 output="/app/output/$run"
 scratch="/app/scratch/$run"
 budget="${H200_LM_TRAIN_TOKENS:-1000000000}"
@@ -45,14 +45,21 @@ if ! "$runtime/venv/bin/python" -c 'import torch,datasets,tiktoken,ninja; assert
         -r h200/lm_suite/requirements.txt
 fi
 export PATH="$runtime/venv/bin:$PATH"
-if ! command -v nvcc >/dev/null; then
+preflight() { python -u -m h200.lm_suite.pod_preflight "$@"; }
+trap 'status=$?; if [ "$status" -ne 3 ]; then preflight launch_error "$output" --status "$status" || true; fi' ERR
+preflight allocated "$output"
+if ! command -v nvcc >/dev/null || ! command -v ptxas >/dev/null || ! nvcc --version | grep -q 'release 12\.'; then
     export CUDA_HOME="$scratch/cuda-toolkit"
     python h200/saturation/install_cuda_tools.py "$CUDA_HOME"
     export PATH="$CUDA_HOME/bin:$PATH"
 fi
 export CUDA_HOME="${CUDA_HOME:-$(dirname "$(dirname "$(command -v nvcc)")")}"
-python -c 'import torch; from h200.lm_suite.suite import hardware; from alphabet.lm.scan import load_cuda_scan; hardware(); load_cuda_scan()'
+export TORCH_EXTENSIONS_DIR="$(mktemp -d "$scratch/torch_extensions/launch.XXXXXX")"
+build_log="$output/logs/$(basename "$TORCH_EXTENSIONS_DIR")-sm90-build.log"
+ALPHABET_LM_VERBOSE_BUILD=1 preflight build "$output" 2>&1 | tee "$build_log"
+preflight verify "$output" --build-log "$build_log"
 corpus="$scratch/fineweb-$budget"
+preflight tokenization "$output"
 python -u -m h200.lm_suite.tokenize --output "$corpus" --train-tokens "$budget" \
     --workers "${H200_LM_TOKENIZER_WORKERS:-16}"
 exec python -u -m h200.lm_suite.suite --data "$corpus" --output "$output" \

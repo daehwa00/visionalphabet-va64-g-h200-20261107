@@ -22,7 +22,7 @@ SUBSYSTEMS = {
     "Late BdG SU(1,1) RMS": r"bdg_.*su11|bdg_reduce|r7cd_nosoftnorm",
     "FactorizedMemoryReader": r"alphabet_reader|factorized.*reader|reader_|spatial_rank",
     "2D PoleScan": r"alphabet_scan|product_scan|pole_scan|polescan|lnet_(?:vscan|hscan)|scan_[hv]|transition",
-    "AdamW / GradClip / EMA": r"audit\.update|fused_adam|foreach|clip_grad|multi_tensor",
+    "AdamW / GradClip": r"audit\.update|fused_adam|foreach|clip_grad|multi_tensor",
     "H2D / GPU Aug / MixUp": r"audit\.data|memcpy.*(?:htod|h2d)|randaugment|mixup|_partial_hist|_build_lut",
     "SwiGLU / GEMM / Linear / Conv": r"swiglu|gemm|cudnn|cublas|convolution|conv2d|aten::(?:mm|bmm|addmm|linear)",
     "Norm / Elementwise / Copy / Permute": r"norm|elementwise|triton_poi|triton_red|memcpy|memset|copy|permute|vectorized",
@@ -152,7 +152,7 @@ class Utilization:
 def category(name, host):
     key = name.lower()
     if host.startswith("audit.data") or host.startswith("audit.update"):
-        return "H2D / GPU Aug / MixUp" if host.startswith("audit.data") else "AdamW / GradClip / EMA"
+        return "H2D / GPU Aug / MixUp" if host.startswith("audit.data") else "AdamW / GradClip"
     for subsystem, pattern in SUBSYSTEMS.items():
         if re.search(pattern, key) or re.search(pattern, host.lower()):
             return subsystem

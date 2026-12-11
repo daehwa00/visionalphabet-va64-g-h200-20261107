@@ -105,8 +105,8 @@ def test_payload_and_primary_stop(endpoint, tmp_path, monkeypatch):
     assert report.pop("utc_time").endswith("+00:00")
     assert report == dict(
         run_id="pico", event="epoch", epoch=1, total_epochs=600, global_step=1251,
-        train_loss=1.25, train_acc=0.5, val_raw_top1=0.6, val_ema_top1=0.7,
-        val_raw_ce=1.1, val_ema_ce=0.9, lr=0.0025, epoch_sec=77.0,
+        train_loss=1.25, train_acc=0.5, val_raw_top1=0.6,
+        val_raw_ce=1.1, lr=0.0025, epoch_sec=77.0,
         grad_finite=True, gpu_name="H200",
     )
 

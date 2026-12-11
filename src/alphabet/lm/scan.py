@@ -35,10 +35,10 @@ def _backward(ctx, gradient):
 torch.library.register_autograd("alphabet_lm::scan", _backward, setup_context=_save)
 
 
-_library.define("evolution(Tensor u, Tensor delta, Tensor poles, Tensor feedback, float eta) -> Tensor")
+_library.define("evolution(Tensor u, Tensor delta, Tensor beta, Tensor poles, Tensor phi) -> Tensor")
 _library.define(
-    "evolution_backward(Tensor u, Tensor delta, Tensor poles, Tensor feedback,"
-    " Tensor states, Tensor gradient, float eta) -> (Tensor, Tensor, Tensor, Tensor)"
+    "evolution_backward(Tensor u, Tensor delta, Tensor beta, Tensor poles, Tensor phi,"
+    " Tensor states, Tensor gradient) -> (Tensor, Tensor, Tensor, Tensor, Tensor)"
 )
 _library.define("readout(Tensor states, Tensor channel, Tensor local, Tensor obs, float eps) -> Tensor")
 _library.define(
@@ -48,13 +48,13 @@ _library.define(
 
 
 @torch.library.register_fake("alphabet_lm::evolution")
-def _evolution_fake(u, delta, poles, feedback, eta):
+def _evolution_fake(u, delta, beta, poles, phi):
     return u.new_empty((*u.shape[:3], poles.shape[1], *u.shape[3:]))
 
 
 @torch.library.register_fake("alphabet_lm::evolution_backward")
-def _evolution_backward_fake(u, delta, poles, feedback, states, gradient, eta):
-    return tuple(x.new_empty(x.shape) for x in (u, delta, poles, feedback))
+def _evolution_backward_fake(u, delta, beta, poles, phi, states, gradient):
+    return tuple(x.new_empty(x.shape) for x in (u, delta, beta, poles, phi))
 
 
 @torch.library.register_fake("alphabet_lm::readout")
@@ -68,14 +68,11 @@ def _readout_backward_fake(states, channel, local, obs, gradient, eps):
 
 
 def _save_evolution(ctx, inputs, output):
-    u, delta, poles, feedback, ctx.eta = inputs
-    ctx.save_for_backward(u, delta, poles, feedback, output)
+    ctx.save_for_backward(*inputs, output)
 
 
 def _backward_evolution(ctx, gradient):
-    return (*torch.ops.alphabet_lm.evolution_backward(
-        *ctx.saved_tensors, gradient.contiguous(), ctx.eta,
-    ), None)
+    return torch.ops.alphabet_lm.evolution_backward(*ctx.saved_tensors, gradient.contiguous())
 
 
 def _save_readout(ctx, inputs, output):
@@ -132,6 +129,8 @@ def affine_scan(matrix: Tensor, drive: Tensor) -> Tensor:
         return sequential_scan(matrix, drive)
     if not torch.compiler.is_compiling():
         load_cuda_scan()
+    if drive.shape[0] == 0 or drive.shape[1] == 0:
+        return drive.clone()
     lanes = drive.shape[2:-1].numel()
     matrix = matrix.reshape(*matrix.shape[:2], lanes, 4).contiguous()
     packed = drive.reshape(*drive.shape[:2], lanes, 2).contiguous()
