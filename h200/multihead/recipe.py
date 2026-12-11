@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from architecture import build_model
 
-RUN_ID = "v8-wavefront-bornwrite-suite-20261210"
+RUN_ID = "v82-pass5-fast56-zerophase-fp8-20261211"
 SEED = 501
 TRAIN_IMAGES = 130_000
 VAL_IMAGES = 5_000

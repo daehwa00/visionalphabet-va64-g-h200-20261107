@@ -21,7 +21,7 @@ from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, tran
 from s4_runtime import bipolar_transport_readout
 from transport import Transport
 
-from v8_backbone import VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
+from v8_backbone import PASS5_VARIANTS, VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
 
 SCALED = "V3.2-Polar-ScaledUG"
 LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
@@ -34,7 +34,7 @@ SU2 = "V4.6-Late-Gibbs2x2-Carrier-RelRead-S4SU2Transport"
 U2 = "V4.6-BiPolar-S4U2Transport-ScaledUG"
 TRAIN_VARIANTS = (SL2, SU2, U2)
 BENCH_VARIANTS = (SCALED, GIBBS, *TRAIN_VARIANTS)
-VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS, *WAVEFRONT_VARIANTS)
+VARIANTS = ("base", LATE, REL, CLEAN_REL, ALL, *BENCH_VARIANTS, *WAVEFRONT_VARIANTS, *PASS5_VARIANTS)
 
 
 @lru_cache
@@ -157,7 +157,7 @@ class EarlyLorentzWrite(WriteGate):
         return self.gain(source)
 
 
-def polar_action(drive, frame):
+def polar_action(drive, frame, gain=None):
     (ar, ai), (br, bi), (cr, ci), (dr, di) = frame
     re, im = drive.float().unflatten(-1, (2, 32, -1, 2)).unbind(-4)
     ar, ai, br, bi, cr, ci, dr, di = (
@@ -165,11 +165,15 @@ def polar_action(drive, frame):
     )
     ur, vr = re.unbind(-1)
     ui, vi = im.unbind(-1)
-    real = torch.stack(((ar * ur - ai * ui) + (br * vr - bi * vi),
-                        (cr * ur - ci * ui) + (dr * vr - di * vi)), -1)
-    imag = torch.stack(((ar * ui + ai * ur) + (br * vi + bi * vr),
-                        (cr * ui + ci * ur) + (dr * vi + di * vr)), -1)
-    return torch.stack((real, imag), -4).flatten(-4)
+    real = ((ar * ur - ai * ui) + (br * vr - bi * vi),
+            (cr * ur - ci * ui) + (dr * vr - di * vi))
+    imag = ((ar * ui + ai * ur) + (br * vi + bi * vr),
+            (cr * ui + ci * ur) + (dr * vi + di * vr))
+    if gain is not None:
+        amplitude = gain.unsqueeze(-1)
+        real = tuple(value * amplitude for value in real)
+        imag = tuple(value * amplitude for value in imag)
+    return torch.stack((torch.stack(real,-1),torch.stack(imag,-1)),-4).flatten(-4)
 
 
 class Polar(ContextEncoder):
@@ -191,7 +195,10 @@ class Polar(ContextEncoder):
         return (rotated * gain[..., None, :, None, None]).flatten(-4).to(drive.dtype)
 
     def forward(self, source, drive):
-        return self._write(drive, *self.frame(source))
+        gain,frame = self.frame(source)
+        if drive.is_cuda and getattr(self,"fuse_write_gain",True):
+            return polar_action(drive,frame,gain).to(drive.dtype)
+        return self._write(drive,gain,frame)
 
 
 class ReadPolar(ContextEncoder):
@@ -234,6 +241,8 @@ def adapter_forward(kind):
 
 
 def build_model(variant, classes=100):
+    if variant in PASS5_VARIANTS:
+        return install_wavefront(build_model(SCALED, classes), variant, b_max=1.0, d_max=0.5)
     if variant in WAVEFRONT_VARIANTS:
         return install_wavefront(build_model(SCALED, classes), variant)
     if variant not in VARIANTS:

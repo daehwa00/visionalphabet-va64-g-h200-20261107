@@ -287,6 +287,7 @@ class SwiGLU(nn.Module):
                 and (x.dtype == torch.bfloat16 or (torch.is_autocast_enabled("cuda")
                      and torch.get_autocast_dtype("cuda") == torch.bfloat16))
                 and tiled_swiglu_rmsnorm_enabled(x.device, "swiglu_vec2d")
+                and not getattr(self.value_gate, "uses_native_fp8", False)
                 and pad_projection(x.numel() // x.shape[-1], self.hidden, _l2_bytes(x.device))):
             return x + self.output(padded_projection(normalized, self.value_gate.weight, self.hidden))
         joint = self.value_gate(normalized)

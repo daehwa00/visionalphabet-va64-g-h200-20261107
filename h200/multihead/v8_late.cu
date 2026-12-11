@@ -4,7 +4,7 @@
 
 namespace {
 
-struct Query {
+struct alignas(16) Query {
     C a, b;
 };
 
@@ -91,26 +91,29 @@ __device__ void observe_query(Query query, bool bf16, C (&v)[3], float& norm) {
 }
 
 __device__ C observed_product(C z, C v, bool bf16) {
-    return quantize({round_scalar(z.re * v.re, bf16) - round_scalar(z.im * v.im, bf16),
-                     round_scalar(z.re * v.im, bf16) + round_scalar(z.im * v.re, bf16)}, bf16);
+    if (!bf16)
+        return {z.re * v.re - z.im * v.im, z.re * v.im + z.im * v.re};
+    const auto first = __hmul2(__floats2bfloat162_rn(z.re,z.im),__floats2bfloat162_rn(v.re,v.re));
+    const auto second = __hmul2(__floats2bfloat162_rn(z.im,z.re),__floats2bfloat162_rn(-v.im,v.im));
+    const auto result = __bfloat1622float2(__hadd2(first,second));
+    return {result.x,result.y};
 }
 
 template<int N>
-__device__ C late_local_adjoint(const LateArgs& a, const float* plane, Query source, int pixel,
+__device__ C late_local_adjoint(const LateArgs& a, const C* plane, Query source, int pixel,
                                int row, int col, int q, int entry, int head, int pixels, C& dv) {
     constexpr float isqrt2 = 0.7071067811865475f;
     const int i = (entry + 1) / 3;
     const int j = (entry + 1) % 3;
     const auto up = read_observed(a, observation_index(i, pixel, q, head, pixels, a.heads));
-    C v[3];
-    float norm;
-    observe_query(source, a.bf16, v, norm);
+    const C selected = j == 0 ? C{round_scalar(isqrt2,a.bf16),0}
+                              : quantize((j == 1 ? source.a : source.b)*isqrt2,a.bf16);
     const C scaled = quantize(up * 2.f, a.bf16);
-    C g = scaled * v[j].conj();
+    C g = scaled * selected.conj();
     if (entry == 4)
         g = g + read_observed(a, observation_index(3, pixel, q, head, pixels, a.heads));
     if (j > 0) {
-        const auto state = quantize(read_plane<float>(plane, row, col, N), a.bf16);
+        const auto state = quantize(load_state<N>(plane, row, col), a.bf16);
         dv = quantize(state.conj() * scaled, a.bf16) * isqrt2;
     }
     return quantize(g, a.bf16);
@@ -137,57 +140,83 @@ __device__ bool first_coordinate(int entry) {
     return entry == 0 || entry == 2 || entry == 3 || entry == 4 || entry == 6;
 }
 
-__device__ float half_sum(float value) {
-    for (int offset = 8; offset > 0; offset /= 2)
-        value += __shfl_down_sync(0xffffffff, value, offset, 16);
+template<int Width>
+__device__ float entry_sum(float value) {
+    for (int offset = Width / 2; offset > 0; offset /= 2)
+        value += __shfl_down_sync(0xffffffff, value, offset, Width);
     return value;
 }
 
-__device__ void half_complex(C* grad, C value) {
-    const C sum{half_sum(value.re), half_sum(value.im)};
-    if (threadIdx.x % 16 == 0) atomic_complex(grad, sum);
+template<int Width>
+__device__ void entry_complex(C* grad, C value, bool enabled = true) {
+    const C sum{entry_sum<Width>(value.re), entry_sum<Width>(value.im)};
+    if (enabled && threadIdx.x % Width == 0) atomic_complex(grad, sum);
 }
 
-__device__ void half_scalar(float* grad, float value) {
-    const float sum = half_sum(value);
-    if (threadIdx.x % 16 == 0) atomicAdd(grad, sum);
+template<int Width>
+__device__ void entry_scalar(float* grad, float value, bool enabled = true) {
+    const float sum = entry_sum<Width>(value);
+    if (enabled && threadIdx.x % Width == 0) atomicAdd(grad, sum);
 }
 
-template<int N, int Mode, bool Backward>
+template<int N, int Mode, bool Backward, bool BF16>
 __global__ void late_scan(LateArgs a, int batch) {
-    constexpr int Threads = 512;
-    const int group = threadIdx.x / 16;
-    const int q = group / 8;
-    const int entry = group % 8;
-    const int row = threadIdx.x % 16;
-    const int head = blockIdx.x % a.heads;
-    const int image = blockIdx.x / a.heads;
-    const int lane = head * 8 + entry;
+    constexpr int Width = N <= 8 ? 8 : 16;
+    constexpr int PackedHeads = 32 / Width;
+    constexpr int Threads = 256;
+    const int entry = threadIdx.x / 32;
+    const int local_head = threadIdx.x / Width % PackedHeads;
+    const int row = threadIdx.x % Width;
+    const int q = blockIdx.x % 4;
+    const int tiles = (a.heads + PackedHeads - 1) / PackedHeads;
+    const int first_head = (blockIdx.x / 4 % tiles) * PackedHeads;
+    const int head = first_head + local_head;
+    const int image = blockIdx.x / (4 * tiles);
+    const bool live_head = head < a.heads;
+    const int lane = (live_head ? head : 0) * 8 + entry;
     const int pole = lane * 4 + q;
+    a.bf16 = BF16;
     const auto [ax, ay, w] = a.poles[pole];
     auto [b, d, phi, tau] = a.controls[lane];
     if constexpr (Mode < 2) d = 0;
-    const C phase{cosf(phi), sinf(phi)};
+    const C phase = Mode == 3 ? C{1.f, 0.f} : C{cosf(phi), sinf(phi)};
     const auto xy = ax * ay;
     const int pixels = batch * N * N;
-    extern __shared__ __align__(16) unsigned char bytes[];
-    auto* all = reinterpret_cast<float*>(bytes);
-    auto* plane = all + group * 2 * N * N;
+    constexpr int Planes = Backward ? 10 : 8;
+    __shared__ C all[PackedHeads * Planes * N * N];
+    auto* plane = all + (local_head * Planes + entry) * N * N;
+    __shared__ Query query[Backward ? 1 : N*N*PackedHeads];
+    if constexpr (!Backward) {
+        for (int t = threadIdx.x; t < N*N*PackedHeads; t += Threads) {
+            const int tile_head = t % PackedHeads, site = t / PackedHeads;
+            if (first_head+tile_head < a.heads) {
+                const int at = image_pixel<float>(image,site/N,site%N,q,N,first_head+tile_head,a.heads);
+                query[t] = a.input[at];
+            }
+        }
+        __syncthreads();
+    }
     C previous{}, older{};
     for (int k = 0; k < 2 * N - 1; ++k) {
         const int col = k - row;
-        auto top = from_above<16>(previous);
-        auto corner = from_above<16>(older);
+        auto top = from_above<Width>(previous);
+        auto corner = from_above<Width>(older);
         C state{};
-        if (row < N && col >= 0 && col < N) {
+        if (live_head && row < N && col >= 0 && col < N) {
             const auto left = col > 0 ? previous : C{};
             if (row == 0) top = {};
             if (row == 0 || col == 0) corner = {};
             const auto p = ax * left + ay * top - xy * corner;
-            const int index = image_pixel<float>(image, row, col, q, N, head, a.heads);
-            const auto u = entry_value(a.input[index], entry);
+            Query source;
+            if constexpr (Backward) {
+                const int at = image_pixel<float>(image,row,col,q,N,head,a.heads);
+                source = a.input[at];
+            } else {
+                source = query[(row*N+col)*PackedHeads+local_head];
+            }
+            const auto u = entry_value(source,entry);
             state = p + w * write<Mode>(p,u,phase,b,d,tau);
-            write_plane(plane, row, col, N, state);
+            save_state<N>(plane, row, col, state);
         }
         older = previous;
         previous = state;
@@ -195,55 +224,56 @@ __global__ void late_scan(LateArgs a, int batch) {
     __syncthreads();
 
     if constexpr (!Backward) {
-        for (int t = threadIdx.x; t < N * N * 16; t += Threads) {
-            const int y = t / (N * 16), x = (t / 16) % N;
-            const int quad = (t / 4) % 4, out = t % 4;
-            const int row_q = quad & 2 ? N-1-y : y;
-            const int col_q = quad & 1 ? N-1-x : x;
-            const int pixel = (image * N + y) * N + x;
-            const auto* block = all + quad * 8 * 2 * N * N;
+        for (int t = threadIdx.x; t < N * N * 4 * PackedHeads; t += Threads) {
+            const int tile_head = t % PackedHeads;
+            const int output_head = first_head + tile_head;
+            if (output_head >= a.heads) continue;
+            const int site = t / (4 * PackedHeads), out = t / PackedHeads % 4;
+            const int row_q = site / N, col_q = site % N;
+            const int pixel = image_pixel<float>(image, row_q, col_q, q, N, 0, 1);
+            const auto* states = all + tile_head * Planes * N * N;
             C value{};
             if (out == 3) {
-                value = quantize(read_plane<float>(block+4*2*N*N, row_q,col_q,N), a.bf16);
+                value = quantize(load_state<N>(states + 4 * N * N, row_q, col_q), a.bf16);
             } else {
                 C v[3];
                 float norm;
-                observe_query(a.input[pixel*a.heads + head], a.bf16, v, norm);
+                observe_query(query[site*PackedHeads+tile_head],a.bf16,v,norm);
                 #pragma unroll
                 for (int j = 0; j < 3; ++j) {
                     int lane = out * 3 + j - 1;
                     if (lane >= 0) {
-                        auto state = quantize(read_plane<float>(block+lane*2*N*N, row_q,col_q,N), a.bf16);
+                        auto state = quantize(load_state<N>(states + lane * N * N, row_q, col_q), a.bf16);
                         value = value + observed_product(state, v[j], a.bf16);
                     }
                 }
                 value = quantize(value, a.bf16 && !a.promote) * 2.f - quantize(v[out] * norm, a.bf16);
             }
-            write_observed(a, observation_index(out,pixel,quad,head,pixels,a.heads), value);
+            write_observed(a, observation_index(out,pixel,q,output_head,pixels,a.heads), value);
         }
     } else {
-        auto* extra = all + 32 * 2 * N * N;
+        auto* extra = all + (local_head * Planes + 8) * N * N;
         Parameters<float> gp{};
         Control<float> gc{};
         previous = older = {};
         for (int k = 2 * N - 2; k >= 0; --k) {
             const int col = k - row;
-            const bool valid = row < N && col >= 0 && col < N;
+            const bool valid = live_head && row < N && col >= 0 && col < N;
 
-            const auto bottom = from_below<16>(previous);
-            const auto corner_grad = from_below<16>(older);
+            const auto bottom = from_below<Width>(previous);
+            const auto corner_grad = from_below<Width>(older);
             C grad_p{};
             if (valid) {
-                const int index = image_pixel<float>(image, row, col, q, N, head, a.heads);
-                const auto source = a.input[index];
+                const int pixel = image_pixel<float>(image, row, col, q, N, 0, 1);
+                const auto source = a.input[pixel*a.heads+head];
                 C dv{};
-                C g = late_local_adjoint<N>(a, plane, source, index / a.heads, row,col,q,entry,head,pixels,dv);
+                C g = late_local_adjoint<N>(a, plane, source, pixel, row,col,q,entry,head,pixels,dv);
                 if (col + 1 < N) g = g + ax.conj() * previous;
                 if (row + 1 < N) g = g + ay.conj() * bottom;
                 if (row + 1 < N && col + 1 < N) g = g - xy.conj() * corner_grad;
-                const auto left = read_plane<float>(plane,row,col-1,N);
-                const auto top = read_plane<float>(plane,row-1,col,N);
-                const auto corner = read_plane<float>(plane,row-1,col-1,N);
+                const auto left = col > 0 ? load_state<N>(plane, row, col - 1) : C{};
+                const auto top = row > 0 ? load_state<N>(plane, row - 1, col) : C{};
+                const auto corner = row > 0 && col > 0 ? load_state<N>(plane, row - 1, col - 1) : C{};
                 C du{}, j{};
                 grad_p = recur_vjp<Mode>(ax*left + ay*top - xy*corner, entry_value(source,entry), g,
                                          w,phase,b,d,tau,du,j,gc);
@@ -251,11 +281,9 @@ __global__ void late_scan(LateArgs a, int batch) {
                 const int column = (entry + 1) % 3;
                 if (column == 1) dq.a = dq.a + dv;
                 if (column == 2) dq.b = dq.b + dv;
-                write_plane(plane,row,col,N,first_coordinate(entry) ? dq.a : dq.b);
-                if (entry == 4 || entry == 6) {
-                    auto* secondary = extra + (q*2 + (entry == 6)) * 2*N*N;
-                    write_plane(secondary,row,col,N,dq.b);
-                }
+                save_state<N>(plane, row, col, first_coordinate(entry) ? dq.a : dq.b);
+                if (entry == 4 || entry == 6)
+                    save_state<N>(extra + (entry == 6) * N * N, row, col, dq.b);
                 gp.x = gp.x + (left - ay * corner).conj() * grad_p;
                 gp.y = gp.y + (top - ax * corner).conj() * grad_p;
                 gp.weight = gp.weight + j.conj() * g;
@@ -264,50 +292,47 @@ __global__ void late_scan(LateArgs a, int batch) {
             previous = grad_p;
         }
         __syncthreads();
-        for (int t=threadIdx.x; t<N*N; t+=Threads) {
-            const int y=t/N, x=t%N;
-            const int pixel=image*N*N+t;
-            const int at=pixel*a.heads+head;
+        for (int t = threadIdx.x; t < N * N * PackedHeads; t += Threads) {
+            const int tile_head = t % PackedHeads;
+            const int output_head = first_head + tile_head;
+            if (output_head >= a.heads) continue;
+            const int site = t / PackedHeads, r = site / N, c = site % N;
+            const int pixel = image_pixel<float>(image, r, c, q, N, 0, 1);
+            const auto* states = all + tile_head * Planes * N * N;
             Query dq{};
             #pragma unroll
-            for (int direction=0; direction<4; ++direction) {
-                const int r = direction & 2 ? N-1-y : y;
-                const int c = direction & 1 ? N-1-x : x;
-                #pragma unroll
-                for (int k=0; k<8; ++k) {
-                    const C local=read_plane<float>(all+(direction*8+k)*2*N*N,r,c,N);
-                    if (first_coordinate(k)) dq.a=dq.a+local;
-                    else dq.b=dq.b+local;
-                }
-                dq.b=dq.b+read_plane<float>(extra+direction*4*N*N,r,c,N)
-                           +read_plane<float>(extra+(direction*2+1)*2*N*N,r,c,N);
-                const auto offset=norm_adjoint(a,a.input[at],pixel,direction,head,pixels);
-                dq.a=dq.a+offset.a;
-                dq.b=dq.b+offset.b;
+            for (int k = 0; k < 8; ++k) {
+                const C local = load_state<N>(states + k * N * N, r, c);
+                if (first_coordinate(k)) dq.a = dq.a + local;
+                else dq.b = dq.b + local;
             }
-            a.grad_input[at] = dq;
+            dq.b = dq.b + load_state<N>(states + 8 * N * N, r, c) + load_state<N>(states + 9 * N * N, r, c);
+            const auto offset = norm_adjoint(a, a.input[pixel*a.heads+output_head], pixel, q, output_head, pixels);
+            auto& result = a.grad_input[pixel*a.heads+output_head];
+            atomic_complex(&result.a,dq.a+offset.a);
+            atomic_complex(&result.b,dq.b+offset.b);
         }
-        half_complex(&a.grad_poles[pole].x, gp.x);
-        half_complex(&a.grad_poles[pole].y, gp.y);
-        half_complex(&a.grad_poles[pole].weight, gp.weight);
+        entry_complex<Width>(&a.grad_poles[pole].x, gp.x, live_head);
+        entry_complex<Width>(&a.grad_poles[pole].y, gp.y, live_head);
+        entry_complex<Width>(&a.grad_poles[pole].weight, gp.weight, live_head);
         if constexpr (Mode != 0) {
-            half_scalar(&a.grad_controls[lane].b, gc.b);
-            if constexpr (Mode == 2) half_scalar(&a.grad_controls[lane].d, gc.d);
-            half_scalar(&a.grad_controls[lane].phi, gc.phi);
-            half_scalar(&a.grad_controls[lane].tau, gc.tau);
+            entry_scalar<Width>(&a.grad_controls[lane].b, gc.b, live_head);
+            if constexpr (Mode >= 2) entry_scalar<Width>(&a.grad_controls[lane].d, gc.d, live_head);
+            if constexpr (Mode != 3) entry_scalar<Width>(&a.grad_controls[lane].phi, gc.phi, live_head);
+            entry_scalar<Width>(&a.grad_controls[lane].tau, gc.tau, live_head);
         }
     }
 }
 
 template<int N, int Mode, bool Backward>
 cudaError_t launch_late(LateArgs args, int batch, cudaStream_t stream) {
-    constexpr int Shared = (Backward ? 40 : 32) * 2 * N * N * sizeof(float);
-    auto kernel = late_scan<N, Mode, Backward>;
-    if constexpr (Shared > 48 * 1024) {
-        const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shared);
-        if (status != cudaSuccess) return status;
-    }
-    kernel<<<batch * args.heads,512,Shared,stream>>>(args,batch);
+    constexpr int PackedHeads = N <= 8 ? 4 : 2;
+    const int tiles = (args.heads + PackedHeads - 1) / PackedHeads;
+    const int blocks = batch * tiles * 4;
+    if (args.bf16)
+        late_scan<N, Mode, Backward, true><<<blocks,256,0,stream>>>(args,batch);
+    else
+        late_scan<N, Mode, Backward, false><<<blocks,256,0,stream>>>(args,batch);
     return cudaGetLastError();
 }
 
@@ -317,10 +342,12 @@ cudaError_t late_mode(LateArgs args, int batch, int mode, cudaStream_t stream) {
         if (mode == 0) return launch_late<N,0,true>(args,batch,stream);
         if (mode == 1) return launch_late<N,1,true>(args,batch,stream);
         if (mode == 2) return launch_late<N,2,true>(args,batch,stream);
+        if (mode == 3) return launch_late<N,3,true>(args,batch,stream);
     } else {
         if (mode == 0) return launch_late<N,0,false>(args,batch,stream);
         if (mode == 1) return launch_late<N,1,false>(args,batch,stream);
         if (mode == 2) return launch_late<N,2,false>(args,batch,stream);
+        if (mode == 3) return launch_late<N,3,false>(args,batch,stream);
     }
     return cudaErrorInvalidValue;
 }

@@ -20,22 +20,32 @@ import imagenet100_data_runtime as data
 from pico_golden.train import RunTelemetry, atomic_save, make_step, update_lrs
 from telemetry import AuditStopped, encode, redact
 
-from architecture import WAVEFRONT_VARIANTS
-from v8_gate import run_gate
+from architecture import SCALED, early_blocks
+from v8_backbone import FAST56, PASS5, ZERO_PHASE
+from pass5_gate import run_pass5_gate
 from v8_deep_audit import audit
 import evaluation
 import recipe as r
 from subset import prepare_subset
 from train_data import safe_chunk, setup_loader
 
-SCHEMA = "alphabet.v8.wavefront.raw.v1"
+SCHEMA = "alphabet.v82.pass5.raw.v1"
 GIB = 2**30
 BENCH_BATCH = 2048
 TELEMETRY_MAX_BODY = 32768
 MIN_STAGE1_E1_THROUGHPUT = 1400
 POD_TIMEOUT_SECONDS = 21600
 MIN_NEXT_STAGE_SECONDS = 6900
-TRAIN_ORDER = (WAVEFRONT_VARIANTS[1], WAVEFRONT_VARIANTS[2], WAVEFRONT_VARIANTS[0])
+TRAIN_ORDER = (FAST56, ZERO_PHASE)
+BENCH_ORDER = (
+    ("V3.2-Polar-Baseline", SCALED, False),
+    ("V3.2-Polar-FP8", SCALED, True),
+    (PASS5, PASS5, False),
+    (PASS5 + "-FP8", PASS5, True),
+    (FAST56, FAST56, False),
+    (FAST56 + "-FP8", FAST56, True),
+    (ZERO_PHASE, ZERO_PHASE, False),
+)
 
 
 class StageEvents:
@@ -262,9 +272,11 @@ def train_variant(variant, root, dataset_root, device, events, commit):
     val_batch = safe_chunk(128, 4)
     validation = evaluation.sequential_loader(dataset_root, "val", workers=4, batch_size=val_batch, persistent=True)
     try:
+        controls = early_blocks(model)[1][1].v8_controls
         events.report("stage_started", dict(**context(start, start * r.STEPS), commit=commit, batch_size=r.BATCH,
                       steps_per_epoch=r.STEPS, train_workers=training[0].num_workers,
                       train_loader_chunk=training[0].batch_size, train_images=r.TRAIN_IMAGES, val_images=r.VAL_IMAGES,
+                      b_max=controls.b_max, d_max=controls.d_max,
                       parameters=sum(p.numel() for p in model.parameters()), drop_path_rate=0.0))
         train(model, optimizer, training, validation, start, device, events, root, commit)
         del optimizer
@@ -277,8 +289,12 @@ def train_variant(variant, root, dataset_root, device, events, commit):
         data.close_persistent_loader(validation)
 
 
-def benchmark(variant, device, batch_size):
+def benchmark(variant, device, batch_size, fp8_linear=False):
     model = r.build(variant, device, classes=1000).train()
+    fp8_modules = 0
+    if fp8_linear:
+        import fast_backbone
+        fp8_modules = fast_backbone.enable_native_fp8(model, device)
     optimizer = r.build_optimizer(model)
     images = torch.randn(batch_size, 3, 224, 224, device=device).contiguous(memory_format=torch.channels_last)
     targets = torch.arange(batch_size, device=device) % 1000
@@ -299,7 +315,11 @@ def benchmark(variant, device, batch_size):
         if not (torch.isfinite(loss) & torch.isfinite(norm)).item():
             raise FloatingPointError("Nonfinite benchmark loss or grad norm")
         step_ms = median(start.elapsed_time(end) for start, end in clock)
+        fp8_calls = fast_backbone.FP8_GEMM_CALLS if fp8_linear else 0
+        if fp8_linear and fp8_calls == 0:
+            raise RuntimeError("The captured FP8 row did not dispatch native FP8 GEMM")
         return dict(params_1k=sum(p.numel() for p in model.parameters()), batch_size=batch_size,
+                    fp8_modules=fp8_modules, fp8_capture_calls=fp8_calls,
                     graph_breaks=0, cuda_graph_captured=True, compile_sec=compile_sec, median_ms=step_ms,
                     img_s=batch_size * 1000 / step_ms, peak_alloc_gib=torch.cuda.max_memory_allocated() / GIB,
                     peak_reserved_gib=torch.cuda.max_memory_reserved() / GIB)
@@ -323,11 +343,11 @@ def configure_runtime():
     return torch.device("cuda", torch.cuda.current_device())
 
 
-def benchmark_child(variant, result_path, batch_size):
+def benchmark_child(variant, result_path, batch_size, fp8_linear=False):
     device = configure_runtime()
     torch.cuda.reset_peak_memory_stats()
     try:
-        row = benchmark(variant, device, batch_size)
+        row = benchmark(variant, device, batch_size, fp8_linear)
     except Exception as error:
         cause = error
         while cause is not None:
@@ -339,12 +359,14 @@ def benchmark_child(variant, result_path, batch_size):
     Path(result_path).write_bytes(encode(row) + b"\n")
 
 
-def isolated_benchmark(variant, root, batch_size=BENCH_BATCH):
+def isolated_benchmark(variant, root, fp8_linear, batch_size=BENCH_BATCH):
     result_path = root / "benchmark-active.json"
     result_path.unlink(missing_ok=True)
     # Keep each B=2048 graph pool inside one process, including failed captures.
-    run = subprocess.run([sys.executable, "-u", __file__, "--benchmark", variant, str(result_path), str(batch_size)],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    cmd = [sys.executable, "-u", __file__, "--benchmark", variant, str(result_path), str(batch_size)]
+    if fp8_linear:
+        cmd.append("--fp8-linear")
+    run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if run.stdout:
         print(run.stdout, end="", flush=True)
     if run.returncode:
@@ -381,10 +403,30 @@ def main():
         dataset_root = prepare_subset(root)
         observer.report("dataset_verified", dict(schema=SCHEMA, train_images=r.TRAIN_IMAGES,
                                                   val_images=r.VAL_IMAGES, labels=100))
-        run_gate(dataset_root, observer, SCHEMA, quick=True)
+        run_pass5_gate(dataset_root, observer, SCHEMA)
         observer.report("gate1_complete", dict(schema=SCHEMA, passed=True))
-        observer.report("stage0_skipped", dict(schema=SCHEMA, prior_request=1007, prior_batch_size=2048,
-                                               prior_benchmarks_completed=3))
+        benchmarks = {}
+        skipped_fp8 = []
+        for label, variant, fp8_linear in BENCH_ORDER:
+            observer.check_stop()
+            events = StageEvents(observer, 0, label)
+            precision = "FP8-Linear" if fp8_linear else "BF16"
+            events.report("benchmark_started", dict(batch_size=BENCH_BATCH, classes=1000, precision=precision))
+            try:
+                row = isolated_benchmark(variant, root, fp8_linear)
+            except (RuntimeError, torch.cuda.OutOfMemoryError) as error:
+                if not fp8_linear:
+                    raise
+                events.report("benchmark_fp8_unavailable", dict(precision=precision, batch_size=BENCH_BATCH,
+                              error_type=type(error).__name__, message=redact(str(error))[:1200]))
+                skipped_fp8.append(label)
+                continue
+            row["precision"] = precision
+            events.report("benchmark_complete", row)
+            benchmarks[label] = row
+        (root / "benchmarks.json").write_bytes(encode(benchmarks) + b"\n")
+        observer.report("stage0_complete", dict(schema=SCHEMA, benchmarks_completed=len(benchmarks),
+                        fp8_unavailable=skipped_fp8))
         warmup_start = time.monotonic()
         try:
             run = subprocess.run(
@@ -411,7 +453,7 @@ def main():
                 break
             completed += 1
         observer.report("suite_complete", dict(schema=SCHEMA, commit=commit, failures=failures,
-                        training_stages=completed, benchmarks_completed=0))
+                        training_stages=completed, benchmarks_completed=len(benchmarks)))
         if failures:
             raise RuntimeError(f"One or more stages did not pass: {', '.join(failures)}")
     except AuditStopped:
@@ -422,7 +464,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "--benchmark":
-        benchmark_child(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+    if sys.argv[1:2] == ["--benchmark"]:
+        options = sys.argv[5:]
+        if options not in ([], ["--fp8-linear"]):
+            raise ValueError(f"Unknown benchmark options: {options}")
+        benchmark_child(sys.argv[2], sys.argv[3], int(sys.argv[4]), fp8_linear=bool(options))
     else:
         main()

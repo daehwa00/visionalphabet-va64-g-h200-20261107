@@ -60,7 +60,7 @@ def wavefront(
         raise ValueError("drive, pole, or control shape does not match the scan layout")
     if any(value.device != u.device or value.dtype != u.dtype for value in (poles, control)):
         raise ValueError("drive, poles, and controls must have the same device and dtype")
-    if u.dtype not in (torch.float32, torch.float64) or mode not in (0, 1, 2):
+    if u.dtype not in (torch.float32, torch.float64) or mode not in (0, 1, 2, 3):
         raise ValueError("unsupported scan precision or ablation")
     if compressed and u.dtype != torch.float32:
         raise ValueError("compressed adjoint requires an FP32 forward")

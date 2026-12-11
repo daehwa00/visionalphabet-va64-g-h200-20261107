@@ -236,14 +236,10 @@ class _GroupedResidualPoleMix(torch.autograd.Function):
         source, weight = ctx.saved_tensors
         dy = grad.reshape_as(source)
         block = ctx.tile
-        dw = torch.stack([
-            torch.bmm(
-                source[g].reshape(-1, block, 64).transpose(1, 2),
-                dy[g].reshape(-1, block, 64).bfloat16(),
-                out_dtype=torch.float32,
-            ).sum(0)
-            for g in range(4)
-        ])
+        grouped_source = source.reshape(-1, block, 64).transpose(1, 2)
+        grouped_grad = dy.reshape(-1, block, 64).bfloat16()
+        partials = torch.bmm(grouped_source, grouped_grad, out_dtype=torch.float32)
+        dw = partials.reshape(4, -1, 64, 64).sum(1)
         dx = grouped_pole_residual(dy, weight.transpose(1, 2), True)
         return dx.reshape(ctx.path_shape), dw, None, None
 

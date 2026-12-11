@@ -113,7 +113,7 @@ __global__ void scan(
     const auto [alpha_x, alpha_y, w] = poles[head * 4 + quad];
     auto [b, d, phi, tau] = controls[head];
     if constexpr (Mode < 2) d = T(0);
-    const Complex<T> phase = {cos(phi), sin(phi)};
+    const Complex<T> phase = Mode == 3 ? Complex<T>{T(1), T(0)} : Complex<T>{cos(phi), sin(phi)};
     const auto xy = alpha_x * alpha_y;
     extern __shared__ __align__(16) unsigned char bytes[];
     auto* const ring = reinterpret_cast<Complex<T>*>(bytes) + group * 2 * N;
@@ -189,12 +189,12 @@ __global__ void scan(
                     grad_u = qj * scale
                            + (aligned - unit_u * unit_u.dot(aligned)) * (grad_c * a.inverse_u);
                     gc.b += a.overlap * qj.dot(u);
-                    if constexpr (Mode == 2) gc.d += tau * a.overlap * qj.dot(a.m);
-                    gc.phi += grad_c * a.m.dot({-a.v.im, a.v.re});
+                    if constexpr (Mode >= 2) gc.d += tau * a.overlap * qj.dot(a.m);
+                    if constexpr (Mode != 3) gc.phi += grad_c * a.m.dot({-a.v.im, a.v.re});
                     gc.tau += d * a.overlap * qj.dot(a.m)
                             - tau * a.inverse_m * a.inverse_m * a.m.dot(grad_m);
                     j = u * scale;
-                    if constexpr (Mode == 2) j = j + a.m * (d * tau * a.overlap);
+                    if constexpr (Mode >= 2) j = j + a.m * (d * tau * a.overlap);
                 }
                 gp.x = gp.x + (left - alpha_y * corner).conj() * grad_p;
                 gp.y = gp.y + (top - alpha_x * corner).conj() * grad_p;
@@ -212,8 +212,8 @@ __global__ void scan(
         if constexpr (Mode != 0) {
             auto* const cg = grad_controls + head;
             atomic_warp_scalar(&cg->b, gc.b);
-            if constexpr (Mode == 2) atomic_warp_scalar(&cg->d, gc.d);
-            atomic_warp_scalar(&cg->phi, gc.phi);
+            if constexpr (Mode >= 2) atomic_warp_scalar(&cg->d, gc.d);
+            if constexpr (Mode != 3) atomic_warp_scalar(&cg->phi, gc.phi);
             atomic_warp_scalar(&cg->tau, gc.tau);
         }
     }
@@ -257,6 +257,7 @@ cudaError_t select_mode(const void* u, const void* p, const void* c, void* o, co
         case 0: return configure<T, S, N, 0>(u,p,c,o,g,gu,gp,gc,b,h,crop,stream);
         case 1: return configure<T, S, N, 1>(u,p,c,o,g,gu,gp,gc,b,h,crop,stream);
         case 2: return configure<T, S, N, 2>(u,p,c,o,g,gu,gp,gc,b,h,crop,stream);
+        case 3: return configure<T, S, N, 3>(u,p,c,o,g,gu,gp,gc,b,h,crop,stream);
         default: return cudaErrorInvalidValue;
     }
 }

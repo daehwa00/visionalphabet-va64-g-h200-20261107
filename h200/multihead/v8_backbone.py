@@ -17,27 +17,34 @@ from v8_wavefront import wavefront
 from v8_fused import early_fused, late_fused
 
 VARIANTS = ("V8.0-Static", "V8.1-BornWrite", "V8.2-Feedback")
+PASS5 = "V8.2-Feedback-Pass5"
+FAST56 = "V8.2-FastEarly56-Pass5"
+ZERO_PHASE = "V8.2-ZeroPhase-Pass5"
+PASS5_VARIANTS = (PASS5, FAST56, ZERO_PHASE)
+ZERO_PHASE_MODE = 3
 
 
 class Controls(nn.Module):
-    def __init__(self, heads, mode):
+    def __init__(self, heads, mode, *, b_max=0.5, d_max=0.25):
         super().__init__()
         self.mode = mode
-        self.b_max, self.d_max = 0.5, 0.25
+        self.b_max, self.d_max = b_max, d_max
         if mode:
             self.b_raw = nn.Parameter(torch.zeros(heads))
-            if mode == 2:
+            if mode >= 2:
                 self.d_raw = nn.Parameter(torch.zeros(heads))
-            self.phi = nn.Parameter(torch.zeros(heads))
+            if mode != ZERO_PHASE_MODE:
+                self.phi = nn.Parameter(torch.zeros(heads))
             self.tau_raw = nn.Parameter(torch.full((heads,), log(expm1(0.75))))
 
     def forward(self, drive, poles, lanes):
         if self.mode == 0:
             return drive.new_zeros((poles.shape[0], 4))
         b = self.b_max * self.b_raw.tanh()
-        d = self.d_max * self.d_raw.tanh() if self.mode == 2 else torch.zeros_like(b)
+        d = self.d_max * self.d_raw.tanh() if self.mode >= 2 else torch.zeros_like(b)
         tau = 0.25 + F.softplus(self.tau_raw)
-        return torch.stack((b, d, self.phi, tau), -1).repeat_interleave(lanes, dim=0)
+        phi = torch.zeros_like(b) if self.mode == ZERO_PHASE_MODE else self.phi
+        return torch.stack((b, d, phi, tau), -1).repeat_interleave(lanes, dim=0)
 
 
 def _pair(real, imag):
@@ -80,10 +87,11 @@ def _cpu_wavefront(drive, poles, controls, mode, crop, observe=None):
             excitation = source[:, axis, col.clamp(0, n - 1)]
             if mode:
                 m = p / (tau.square() + p.abs().square()).sqrt()
-                v = torch.polar(torch.ones_like(phi), phi) * excitation / (1 + excitation.abs().square()).sqrt()
+                rotated = excitation if mode == ZERO_PHASE_MODE else torch.polar(torch.ones_like(phi), phi) * excitation
+                v = rotated / (1 + excitation.abs().square()).sqrt()
                 overlap = (m * v.conj()).real
                 write = excitation * (1 + b * overlap)
-                if mode == 2:
+                if mode >= 2:
                     write = write + d * overlap * tau * m
             else:
                 write = excitation
@@ -236,7 +244,7 @@ def _late_forward(block, source):
     else:
         states = reference_readout(drive, *axes, promote=promote)
         active = controller.mode and (torch.is_grad_enabled() or torch.count_nonzero(controller.b_raw)
-                                      or (controller.mode == 2 and torch.count_nonzero(controller.d_raw)))
+                                      or (controller.mode >= 2 and torch.count_nonzero(controller.d_raw)))
         if active:
             states = _match_cpu(states, candidate(controller.mode), candidate(0))
         collapsed = torch.cat(collapse(states), -1)
@@ -244,7 +252,7 @@ def _late_forward(block, source):
     return block.post_fusion.forward_residual_packed(source, memory)
 
 
-def install(model, variant):
+def install(model, variant, *, b_max=0.5, d_max=0.25):
     import alphabet.complex_scan_stage as scan_stage
     import v3_even42
     from architecture import adapted, early_blocks, late_blocks
@@ -252,9 +260,13 @@ def install(model, variant):
     # Dynamo guards the generated forward through the original module name.
     scan_stage._v8_early_scan = v3_even42._v8_early_scan = _early_scan
     scan_stage._v8_descriptor = _transition_descriptor
-    mode = VARIANTS.index(variant)
-    for _, block, transition, heads in early_blocks(model):
-        block.v8_controls = Controls(heads, mode)
+    mode = (ZERO_PHASE_MODE if variant == ZERO_PHASE else
+            2 if variant in PASS5_VARIANTS else VARIANTS.index(variant))
+    for tag, block, transition, heads in early_blocks(model):
+        if variant == FAST56 and tag == "S1":
+            block.v8_controls = Controls(heads, 0, b_max=b_max, d_max=d_max)
+            continue
+        block.v8_controls = Controls(heads, mode, b_max=b_max, d_max=d_max)
         old = "collapse.scan(" if transition else "block.path_collapse.scan("
         module = "self, collapse" if transition else "block, block.path_collapse"
         # Adapt the pinned forward directly, because its generated wrapper has no
@@ -277,7 +289,7 @@ def install(model, variant):
         forward.__globals__["_v8_descriptor"] = _transition_descriptor
         block._forward_packed = MethodType(forward, block)
     for _, block in late_blocks(model):
-        block.v8_controls = Controls(32, mode)
+        block.v8_controls = Controls(32, mode, b_max=b_max, d_max=d_max)
         block._forward_packed = MethodType(_late_forward, block)
     model.suite_variant = variant
     return model

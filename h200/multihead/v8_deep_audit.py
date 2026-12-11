@@ -77,6 +77,9 @@ def audit(model, dataset_root, check_stop):
                     effective[:, 3] = 1.0
                 for name, value in zip(("b_eff", "d_eff", "phi", "tau"), effective.T, strict=True):
                     row[name] = value.tolist()
+                row.update(control_mode=controller.mode, b_max=controller.b_max, d_max=controller.d_max,
+                           b_saturated_heads=int((effective[:, 0].abs() >= 0.95 * controller.b_max).sum()),
+                           d_saturated_heads=int((effective[:, 1].abs() >= 0.95 * controller.d_max).sum()))
             _cpu_wavefront(u, poles, controls, controller.mode, False, observe=row["statistics"].observe)
 
         handles.append(block.write_adapter.register_forward_hook(measure))

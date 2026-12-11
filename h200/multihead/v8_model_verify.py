@@ -7,18 +7,18 @@ import statistics
 import torch
 from torch._dynamo.utils import counters
 
-from architecture import SCALED, WAVEFRONT_VARIANTS, early_blocks, late_blocks
+from architecture import PASS5_VARIANTS, SCALED, WAVEFRONT_VARIANTS, early_blocks, late_blocks
 import recipe
 
 
-def origin(device, bf16=False, require=False):
+def origin(device, bf16=False, require=False, variants=WAVEFRONT_VARIANTS):
     torch.manual_seed(812)
     images = torch.randn(2, 3, 224, 224, device=device).contiguous(memory_format=torch.channels_last)
-    baseline = recipe.build(SCALED, device).train()
+    baseline = recipe.build(SCALED, device, classes=1000).train()
     with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
         expected = baseline(images)[0]
-        for variant in WAVEFRONT_VARIANTS:
-            model = recipe.build(variant, device).train()
+        for variant in variants:
+            model = recipe.build(variant, device, classes=1000).train()
             output = model(images)[0]
             finite = bool(output.isfinite().all())
             exact = torch.equal(output.view(torch.int32), expected.view(torch.int32))
@@ -173,6 +173,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("case", choices=("origin", "gradient", "replay", "corpus"))
     ap.add_argument("--require", action="store_true")
+    ap.add_argument("--pass5", action="store_true")
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--bf16", action="store_true")
     ap.add_argument("--kernel-summary", action="store_true")
@@ -181,7 +182,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     device = torch.device("cpu" if args.cpu else "cuda:0")
     if args.case == "origin":
-        origin(device, args.bf16, args.require)
+        origin(device, args.bf16, args.require, PASS5_VARIANTS if args.pass5 else WAVEFRONT_VARIANTS)
     elif args.case == "corpus":
         corpus(device, args.dataset_root)
     elif args.case == "gradient":

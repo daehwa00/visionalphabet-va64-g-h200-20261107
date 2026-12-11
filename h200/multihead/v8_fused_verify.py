@@ -1,4 +1,5 @@
 """Compare the fused wavefront epilogues with independent FP64 observation VJPs."""
+import argparse
 import json
 import math
 
@@ -33,6 +34,8 @@ def early(n, mode, crop, device):
     lanes = 2
     u = torch.randn(1,n,n,lanes,2, device=device) * .33
     p, c = make_poles(n,lanes,.75,device)
+    if mode == 3:
+        c[:, 2].zero_()
     w = torch.randn(lanes,62,device=device) * .1
     w[:, -4:] += 1
     m = n//2 if crop else n
@@ -40,13 +43,16 @@ def early(n, mode, crop, device):
     inputs = tuple(v.requires_grad_() for v in (u,p,c,w))
     ref_inputs = tuple(v.detach().double().requires_grad_() for v in inputs)
     y = early_fused(*inputs,inv,mode,crop,False)
-    target = early_reference(*ref_inputs,inv.double(),mode,crop)
+    target = early_reference(*ref_inputs,inv.double(),min(mode, 2),crop)
     seed = torch.randn_like(y) / y.numel()
     full = early_fused(*inputs,inv,mode,crop,False,False)
     fp32 = torch.autograd.grad(full,inputs,seed)
     adjoint = torch.autograd.grad(y, inputs, seed)
     compression_delta = max((a - b).abs().max().item() for a,b in zip(fp32,adjoint))
     expected = torch.autograd.grad(target, ref_inputs, seed.double())
+    if mode == 3:
+        expected[2][:, 2].zero_()
+        assert not fp32[2][:, 2].count_nonzero() and not adjoint[2][:, 2].count_nonzero()
     errors = [(v.double() - r).abs().max().item() for v, r in zip((y,*adjoint),(target,*expected))]
     exact = max((a.double()-b).abs().max().item() for a,b in zip(fp32,expected))
     print(json.dumps(dict(kind="early",n=n,crop=crop,mode=mode,forward=errors[0],
@@ -72,24 +78,32 @@ def late(n, mode, device):
     heads = 2
     query = torch.randn(1,n,n,heads,2,2,device=device) * .26
     p,c = make_poles(n,heads*8,.75,device)
+    if mode == 3:
+        c[:, 2].zero_()
     p[...,2,0].fill_(1)
     p[...,2,1].zero_()
     inputs = tuple(v.requires_grad_() for v in (query,p,c))
     ref_inputs = tuple(v.detach().double().requires_grad_() for v in inputs)
     y = late_fused(*inputs,mode,False,False)
-    target = late_reference(*ref_inputs,mode)
+    target = late_reference(*ref_inputs,min(mode, 2))
     seed = torch.randn_like(y) / y.numel()
     adjoint = torch.autograd.grad(y,inputs,seed)
     expected = torch.autograd.grad(target,ref_inputs,seed.double())
+    if mode == 3:
+        expected[2][:, 2].zero_()
+        assert not adjoint[2][:, 2].count_nonzero()
     errors = [(v.double()-r).abs().max().item() for v,r in zip((y,*adjoint),(target,*expected))]
     print(json.dumps(dict(kind="late",n=n,mode=mode,forward=errors[0],adjoint=errors[1:])), flush=True)
     assert max(errors) <= 1e-5
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--zero-phase", action="store_true")
+    options = parser.parse_args()
     torch.manual_seed(501)
     device = torch.device("cuda:0")
-    for mode in range(3):
+    for mode in ((3,) if options.zero_phase else range(3)):
         for n,crop in ((56,False),(56,True),(28,False),(28,True),(14,True)):
             early(n,mode,crop,device)
         for n in (14,7):
