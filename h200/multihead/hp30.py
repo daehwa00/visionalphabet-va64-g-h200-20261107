@@ -57,12 +57,17 @@ def run():
     assert torch.cuda.device_count()==1 and 'H200 NVL' in p.name and p.total_memory>130*2**30
     assert '/pico/' in data.__file__
     torch.manual_seed(501)
-    r.BATCH,r.PEAK_LR,wd,mag,r.MIXUP_ALPHA,r.CUTMIX_ALPHA={
-        'A':(1024,.0025,.035,5,.2,0.),'B':(1024,.0035,.05,7,.4,.5),'C':(2048,.0035,.04,5,.2,0.)}[cfg]
+    spec=json.loads(Path(__file__).with_name('hp_trials.json').read_text())[cfg]
+    out['recipe']=spec
+    r.BATCH=2048
+    r.PEAK_LR,wd,mag,r.MIXUP_ALPHA,r.CUTMIX_ALPHA=[spec[k] for k in ('peak','wd','mag','mix','cut')]
+    last=spec['epochs']
+    assert 20<=last<=30 and 0<spec['warmup']<=20
+    assert (spec['switch']==0 or r.CUTMIX_ALPHA>0) and (spec['prob']==0 or r.MIXUP_ALPHA>0)
     r.TRAIN_IMAGES=ev.TRAIN_IMAGES=1281167
     r.VAL_IMAGES=ev.golden.VAL_IMAGES=50000
     r.STEPS=r.TRAIN_IMAGES//r.BATCH
-    r.WARMUP,r.EPOCHS,r.MIX_PROB,r.SWITCH_PROB=20,600,.5,.5 if cfg=='B' else 0.
+    r.WARMUP,r.EPOCHS,r.MIX_PROB,r.SWITCH_PROB=spec['warmup'],600,spec['prob'],spec['switch']
     model=r.build(TRIG_RESINIT,device,classes=1000).train()
     opt=r.build_optimizer(model)
     for g in opt.param_groups:
@@ -81,14 +86,35 @@ def run():
     train,val=data.loaders(root,batch_size=r.BATCH,workers=workers,training_generator=torch.Generator().manual_seed(501),
         validation_batch_size=128,isolated_validation=True,val_persistent_workers=True,prefetch_factor=2,
         fast_gpu_augment=True,tensor_crop=True,compact_manifest=True,clean_loader_workers=True,
-        randaugment_magnitude=mag,randaugment_num_ops=2,rrc_scale_min=.2,random_erasing_prob=0.,
+        randaugment_magnitude=mag,randaugment_num_ops=2,rrc_scale_min=spec['rrc'],random_erasing_prob=spec['erase'],
         gpu_randaugment=True,chunk_training_batches=True)
     out.update(chunk=train.batch_size,train=len(train.dataset),val=len(val.dataset))
     assert train.persistent_workers and (len(train.dataset),len(val.dataset),len(train.dataset.classes))==(1281167,50000,1000)
     event(stage='loaded',chunk=train.batch_size)
+    import copy
+    clean=copy.copy(train.dataset)
+    clean.loader,clean.transform=val.dataset.loader,val.dataset.transform
+    boundaries=np.searchsorted(clean.labels,np.arange(1001))
+    rng=np.random.default_rng(501)
+    indices=np.concatenate([rng.choice(np.arange(a,b),10,replace=False) for a,b in zip(boundaries[:-1],boundaries[1:])])
+    probe=torch.utils.data.DataLoader(torch.utils.data.Subset(clean,indices.tolist()),batch_size=128,
+        num_workers=4,multiprocessing_context=data.clean_worker_context(),pin_memory=True,persistent_workers=True,
+        generator=torch.Generator().manual_seed(508),worker_init_fn=data.init_loader_worker)
     def score(logits,y):
         hits=logits.topk(5,1).indices.eq(y[:,None])
-        return dict(n=len(y),top1=int(hits[:,0].sum())/500,top5=int(hits.any(1).sum())/500,ce=float(F.cross_entropy(logits,y)))
+        return dict(n=len(y),top1=int(hits[:,0].sum())*100/len(y),top5=int(hits.any(1).sum())*100/len(y),ce=float(F.cross_entropy(logits,y)))
+    @torch.inference_mode()
+    def clean_probe():
+        model.eval()
+        logits,targets=[],[]
+        for x,y in data.device_batches(probe,device,channels_last=True):
+            check_stop()
+            with torch.autocast('cuda',dtype=torch.bfloat16):
+                logits.append(model(x)[0])
+            targets.append(y)
+        z,y=torch.cat(logits),torch.cat(targets)
+        assert z.dtype==torch.float32 and z.isfinite().all() and len(y)==10000
+        return score(z,y)
     @torch.no_grad()
     def final():
         ev.CLEAN_WORKERS=min(workers,16)
@@ -97,6 +123,11 @@ def run():
         ev.check_manifest=check
         rms=ev.freeze_full_dataset_rms(model,root,device,lambda:event(stage='rms'),128)
         out['clean']=rms
+        fold_terminal_rms_for_inference(model)
+        z,y=ev.collect_validation(model,val,device,lambda:event(stage='fold'))
+        out.update(folded=score(z,y))
+    @torch.no_grad()
+    def measure_raw(epoch):
         late=dict(late_blocks(model))
         axes=block_coefficients(late['S4.2'].pole_scan,(1,7,7,256))
         alpha=torch.cat([a[:,:8].flatten(0,1).norm(dim=-1) for a in axes])
@@ -111,13 +142,22 @@ def run():
             squares[1].add_(x.float().square().sum(dtype=torch.float64))
             return y
         layer._update=measure
-        fold_terminal_rms_for_inference(model)
-        z,y=ev.collect_validation(model,val,device,lambda:event(stage='fold'))
-        out.update(folded=score(z,y),swiglu=float((squares[0]/squares[1]).sqrt()))
+        try:
+            z,y=ev.collect_validation(model,val,device,lambda:event(stage='validation',epoch=epoch))
+        finally:
+            del layer._update
+        out.update(swiglu=float((squares[0]/squares[1]).sqrt()))
+        assert math.isfinite(out['swiglu']) and out['swiglu']>0
+        train_score=clean_probe()
+        res=score(z,y)
+        diagnostics=dict(swiglu=out['swiglu'],alpha_gt98=out['alpha_gt98'],train=train_score,
+            top1_gap=train_score['top1']-res['top1'],ce_gap=res['ce']-train_score['ce'])
+        out.setdefault('diagnostics',{})[str(epoch)]=diagnostics
+        return res
     weight,ls=r.graph_scalars(device)
-    ls.fill_(.05)
+    ls.fill_(spec['smooth'])
     graph=None
-    for epoch in range(1,31):
+    for epoch in range(1,last+1):
         poll_stop()
         check_stop()
         seed=501+10000*epoch
@@ -162,7 +202,9 @@ def run():
             wait_pct=sum(a.elapsed_time(b) for a,b in wait)/10/seconds,loss=loss/r.STEPS,
             grad_mean=grad/r.STEPS,grad_max=peak,alloc=torch.cuda.max_memory_allocated()/gib,reserved=torch.cuda.max_memory_reserved()/gib)
         out['epochs'].append(row)
-        if epoch in (1,10,20,25,30):
+        if epoch in (20,last):
+            row.update(measure_raw(epoch))
+        elif epoch==10 or (cfg=='C' and epoch in (1,25)):
             row.update(score(*ev.collect_validation(model,val,device,lambda:event(stage='validation',epoch=epoch))))
         event(stage='epoch',**row)
         print('epoch',epoch,round(seconds,1),row.get('top1'),flush=True)
@@ -171,7 +213,9 @@ def run():
     opt.zero_grad(set_to_none=True)
     data.close_persistent_loader(train)
     torch.cuda.empty_cache()
-    final()
+    data.close_persistent_loader(probe)
+    if cfg=='C':
+        final()
     out['complete']=True
 
 if __name__=='__main__':

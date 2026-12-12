@@ -1,0 +1,3 @@
+{
+  "C":{"peak":0.0035,"wd":0.04,"mag":5,"mix":0.2,"cut":0.0,"prob":0.5,"switch":0.0,"erase":0.0,"smooth":0.05,"rrc":0.2,"warmup":20,"epochs":30}
+}
