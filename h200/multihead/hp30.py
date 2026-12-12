@@ -49,7 +49,7 @@ def run():
     import torch,numpy as np
     import suite,recipe as r,evaluation as ev,imagenet100_data_runtime as data
     from architecture import early_blocks,late_blocks
-    from v8_backbone import TRIG_RESINIT,block_coefficients
+    from v8_backbone import NANO,block_coefficients
     from alphabet.image_layers import fold_terminal_rms_for_inference
     from torch.nn import functional as F
     device=suite.configure_runtime()
@@ -68,12 +68,18 @@ def run():
     r.VAL_IMAGES=ev.golden.VAL_IMAGES=50000
     r.STEPS=r.TRAIN_IMAGES//r.BATCH
     r.WARMUP,r.EPOCHS,r.MIX_PROB,r.SWITCH_PROB=spec['warmup'],600,spec['prob'],spec['switch']
-    model=r.build(TRIG_RESINIT,device,classes=1000).train()
+    import hp_spills
+    from va_nano_counts import count
+    details=count(NANO,1000)
+    assert details['parameters']==2714696
+    out.update(model=NANO,channels=[64,96,128,160],hidden=[128,192,256,320],depth=[2,2,6,2])
+    aot=hp_spills.native()
+    model=r.build(NANO,device,classes=1000).train()
     opt=r.build_optimizer(model)
     for g in opt.param_groups:
         if g['name']=='standard':g['weight_decay']=wd
     params=sum(t.numel() for t in model.parameters())
-    assert params==2635752 and len(list(early_blocks(model)))+len(list(late_blocks(model)))==14,params
+    assert params==2714696 and len(list(early_blocks(model)))+len(list(late_blocks(model)))==12,params
     assert all(t.dtype==torch.float32 for t in model.parameters())
     assert {id(t) for t in model.parameters()}=={id(t) for g in opt.param_groups for t in g['params']}
     assert all(g['fused'] for g in opt.param_groups) and not any('model_ema' in n for n in sys.modules)
@@ -183,9 +189,17 @@ def run():
             batch=r.graph_batch(x,y,decisions,perm,True,weight,ls)
             if graph is None:
                 event(stage='compile')
+                hp_spills.start()
                 suite.counters.clear()
                 graph,compile_s=suite.capture(model,opt,batch)
-                out.update(compile_s=compile_s,captures=graph.capture_count)
+                gate=clock()
+                out['sm90']=hp_spills.finish(aot)
+                audit_s=clock()-gate
+                out.update(compile_s=compile_s,captures=graph.capture_count,audit_s=audit_s)
+                print('sm90 preflight',out['sm90'],flush=True)
+                event(stage='model',params=params,entries=out['sm90']['entries'],spills=0)
+                check_stop()
+                compile_s+=audit_s
             loss,norm=graph(batch)
             totals[0].add_(loss)
             totals[1].add_(norm)

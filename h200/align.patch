@@ -1,0 +1,151 @@
+diff --git a/h200/multihead/architecture.py b/h200/multihead/architecture.py
+index e9256cb..7d055aa 100644
+--- a/h200/multihead/architecture.py
++++ b/h200/multihead/architecture.py
+@@ -22,7 +22,7 @@ from lorentz import LorentzWrite, add_dephase, early_forward, late_forward, tran
+ from s4_runtime import bipolar_transport_readout
+ from transport import Transport
+ 
+-from v8_backbone import VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
++from v8_backbone import NANO, VARIANTS as WAVEFRONT_VARIANTS, install as install_wavefront
+ 
+ SCALED = "V3.2-Polar-ScaledUG"
+ LATE = "V4.5-Late-LorentzPSD2x2-Carrier-Pauli"
+@@ -54,14 +54,14 @@ def adapted(function, original, replacement, *additional):
+ 
+ 
+ @lru_cache
+-def depth_builder(seed):
+-    depth = (2, 2, 8, 3)
++def depth_builder(seed, aligned):
++    depth = (2, 2, 6, 3) if aligned else (2, 2, 8, 3)
+     direction_seed = "direction_rng=torch.Generator().manual_seed(501)"
+     build = adapted(build_v3_even42, "depth=(2,2,5,3)", f"depth={depth}",
+                     (direction_seed, direction_seed.replace("501", str(seed))))
+     namespace = build.__globals__
+     namespace["install_unified_lindblad_"] = adapted(
+-        install_unified_lindblad_, "if len(blocks) != 6 or any(", "if len(blocks) != 9 or any(",
++        install_unified_lindblad_, "if len(blocks) != 6 or any(", f"if len(blocks) != {7 if aligned else 9} or any(",
+     )
+     return build
+ 
+@@ -100,7 +100,7 @@ def coefficients(angles):
+ 
+ def late_blocks(model):
+     backbone = model.backbone
+-    for size, stage, count in (("14", 3, 7), ("7", 4, 2)):
++    for size, stage, count in (("14", 3, 5 if len(backbone.extra_same_resolution_blocks["14"]) == 4 else 7), ("7", 4, 2)):
+         blocks = (backbone.same_resolution_blocks[size], *backbone.extra_same_resolution_blocks[size])
+         if len(blocks) != count:
+             raise RuntimeError(f"Unexpected S{stage} depth")
+@@ -121,14 +121,14 @@ def early_blocks(model):
+ 
+ 
+ 
+-def build_nano(classes, seed):
++def build_nano(classes, seed, aligned=False):
+     torch.manual_seed(seed)
+     guard = "if sum(isinstance(m, SwiGLU) for _, _, m in replacements) != 11:"
+     original = MemoryBackbone.__init__
+-    MemoryBackbone.__init__ = adapted(original, guard, guard.replace("11", "14"))
++    MemoryBackbone.__init__ = adapted(original, guard, guard.replace("11", "12" if aligned else "14"))
+     try:
+-        return depth_builder(seed)(classes, unitary_channel=True, channels=(64, 88, 104, 168),
+-                               early_poles=(32, 64), post_ratio=1.75)
++        return depth_builder(seed, aligned)(classes, unitary_channel=True, channels=(64, 96, 128, 160) if aligned else (64, 88, 104, 168),
++                               early_poles=(32, 64), post_ratio=2.0 if aligned else 1.75)
+     finally:
+         MemoryBackbone.__init__ = original
+ 
+@@ -250,12 +250,12 @@ def adapter_forward(kind):
+     return adapted(function, reader, reader + "\n    " + write, *replacements)
+ 
+ 
+-def build_model(variant, classes=100):
++def build_model(variant, classes=100, *, aligned=False):
+     if variant in WAVEFRONT_VARIANTS:
+-        return install_wavefront(build_model(SCALED, classes), variant)
++        return install_wavefront(build_model(SCALED, classes, aligned=variant == NANO), variant)
+     if variant not in VARIANTS:
+         raise ValueError(variant)
+-    model = build_nano(classes, 501)
++    model = build_nano(classes, 501, aligned)
+     if variant == "base":
+         return model
+     with torch.random.fork_rng(devices=[]):
+diff --git a/h200/multihead/recipe.py b/h200/multihead/recipe.py
+index 5e8ee9e..c562dd3 100644
+--- a/h200/multihead/recipe.py
++++ b/h200/multihead/recipe.py
+@@ -43,13 +43,16 @@ def build_optimizer(model):
+     for names in manifest.values():
+         repeated = [name.removeprefix(reference) for name in names if name.startswith(reference)]
+         names.extend(f"backbone.extra_same_resolution_blocks.14.{index}.{tail}"
+-                     for index in range(3, 6) for tail in repeated)
++                     for index in range(3, 4 if getattr(model, "suite_variant", "") == "VA-V10-Nano12" else 6) for tail in repeated)
++    # The 128-wide stage 2 output passes the 128 memory features through directly.
++    if getattr(model, "suite_variant", "") == "VA-V10-Nano12":
++        manifest["standard"].remove("backbone.stage2.augmented.memory_projection.weight")
+     projection = "backbone.stage3.augmented.memory_projection.weight"
+     if projection in named:
+         manifest["standard"].append(projection)
+     cayley = [name for name in manifest["standard"] if name.endswith(".channel_cayley_raw")]
+-    if len(cayley) != 9:
+-        raise RuntimeError("Canonical Nano must have nine Cayley-coordinate tensors")
++    if len(cayley) != (7 if getattr(model, "suite_variant", "") == "VA-V10-Nano12" else 9):
++        raise RuntimeError("Incorrect count of Cayley-coordinate tensors")
+     manifest["standard"] = [name for name in manifest["standard"] if name not in cayley] + cayley
+     grouped = set().union(*manifest.values())
+     for name, parameter in named.items():
+@@ -75,7 +78,7 @@ def build_optimizer(model):
+     ]
+     optimizer_class = torch.optim.AdamW
+     import os
+-    if getattr(model, "suite_variant", "") in ("VA-V10-Trig-ResInit","VA-V10.3-ResInit-CoherentCarry") and os.environ.get("ALPHABET_V12_OPT_LIBRARY"):
++    if getattr(model, "suite_variant", "") in ("VA-V10-Nano12","VA-V10-Trig-ResInit","VA-V10.3-ResInit-CoherentCarry") and os.environ.get("ALPHABET_V12_OPT_LIBRARY"):
+         from va_v12_optimizer import HoistedAdamW
+         optimizer_class = HoistedAdamW
+     return optimizer_class(groups, betas=(0.9, 0.999), fused=True, capturable=device.type == "cuda")
+diff --git a/h200/multihead/v8_backbone.py b/h200/multihead/v8_backbone.py
+index 62ce1c3..7aef73c 100644
+--- a/h200/multihead/v8_backbone.py
++++ b/h200/multihead/v8_backbone.py
+@@ -22,9 +22,10 @@ from va_v10_quadrature import early_scan as linear_early, late_fused as linear_l
+ 
+ V10_VARIANTS = ("VA-V10-Quadrature",)
+ V12 = "VA-V12-Rank2-ResInit"
++NANO = "VA-V10-Nano12"
+ TRIG_RESINIT = "VA-V10-Trig-ResInit"
+ COHERENT_CARRY = "VA-V10.3-ResInit-CoherentCarry"
+-VARIANTS = ("V8.0-Static", "V8.1-BornWrite", "V8.2-Feedback", *V10_VARIANTS, V12, TRIG_RESINIT, COHERENT_CARRY)
++VARIANTS = ("V8.0-Static", "V8.1-BornWrite", "V8.2-Feedback", *V10_VARIANTS, V12, TRIG_RESINIT, NANO, COHERENT_CARRY)
+ 
+ 
+ class Controls(nn.Module):
+@@ -434,7 +435,7 @@ def install(model, variant):
+     scan_stage._v10_read_write = v3_even42._v10_read_write = _read_write
+     scan_stage._v8_descriptor = _transition_descriptor
+     rank_two = variant == V12
+-    resinit = rank_two or variant in (TRIG_RESINIT,COHERENT_CARRY)
++    resinit = rank_two or variant in (TRIG_RESINIT,NANO,COHERENT_CARRY)
+     linear = resinit or variant in V10_VARIANTS
+     mode = 2 if linear else VARIANTS.index(variant)
+     extents = {"S1": 56, "stage1": 56, "S2": 28, "stage2": 28, "stage3": 14}
+@@ -476,7 +477,7 @@ def install(model, variant):
+             if collapse.use_bdg or collapse.unified_5x5:
+                 raise RuntimeError("Polynomial observation requires the anchored four-state form")
+             collapse.norm_mode = "polynomial"
+-            collapse.pass10_native_output = variant in (TRIG_RESINIT,COHERENT_CARRY)
++            collapse.pass10_native_output = variant in (TRIG_RESINIT,NANO,COHERENT_CARRY)
+         if variant == COHERENT_CARRY:
+             from va_coherent_carry import CoherentCarry
+             if tag not in ("S3.1","S4.1"):
+@@ -484,7 +485,7 @@ def install(model, variant):
+         block._forward_packed = MethodType(_late_forward, block)
+     if variant == COHERENT_CARRY:
+         model.backbone._packed_apply_at = MethodType(_coherent_apply_at,model.backbone)
+-    if variant in (TRIG_RESINIT,COHERENT_CARRY):
++    if variant in (TRIG_RESINIT,NANO,COHERENT_CARRY):
+         from alphabet.memory_backbone import SwiGLU
+         for layer in model.modules():
+             if isinstance(layer,SwiGLU):

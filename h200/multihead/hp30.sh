@@ -53,12 +53,13 @@ source_dir="$PWD"
 cd ../..
 git apply --check --whitespace=error h200/master.patch h200/load.patch
 git apply --whitespace=error h200/master.patch h200/load.patch
+git apply --whitespace=error h200/align.patch
 cd "$source_dir"
 c++ -O3 -march=native -ffp-contract=off -std=c++17 -fPIC -shared ../pico/imagenet_uint8_bicubic.cpp -o ../pico/imagenet_uint8_bicubic.so
 for mod in va_v10_quadrature va_v10_serial va_v12_optimizer; do
   flags=()
   if [[ "$mod" != va_v12_optimizer ]]; then flags+=(--use_fast_math); fi
-  nvcc -O3 "${flags[@]}" -std=c++17 -shared -Xcompiler=-fPIC -gencode arch=compute_90,code=sm_90 "$mod.cu" -o "$scratch/cache/$mod.so"
+  nvcc -Xptxas=-v -O3 "${flags[@]}" -std=c++17 -shared -Xcompiler=-fPIC -gencode arch=compute_90,code=sm_90 "$mod.cu" -o "$scratch/cache/$mod.so" 2>"$scratch/cache/$mod.log" || { tail -c 1200 "$scratch/cache/$mod.log"; exit 1; }
 done
 cd "$scratch"
 touch heartbeat
