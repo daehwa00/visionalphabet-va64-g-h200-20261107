@@ -3,7 +3,7 @@ import torch
 
 from alphabet.bdg_nambu_readout import _normal, _pack, _sum_direction_terms, bogoliubov_coefficients
 from torch import nn
-from .bdg_nambu_readout import BdGNambuReadout
+from .bdg_nambu_readout import BdGNambuReadout, _reference
 from .r7cd_nosoftnorm_cuda import readout, readout_bf16, supports
 
 
@@ -74,6 +74,14 @@ class NoSoftNormReadout(DirectionMagnitudeReadout):
             squeeze = bogoliubov_coefficients(self.bogoliubov_re, self.bogoliubov_im,
                                               self.bogoliubov_beta_max)
             epsilon = self.channel_rms_epsilon
+            if self.norm_mode == "polynomial":
+                from .bdg_nambu_readout_fast import readout as polynomial_readout, supports as supports_polynomial
+                if self.backend == "cuda" and supports_polynomial(states, (*channel, *observable, *squeeze)):
+                    return polynomial_readout(states, _pack(channel, observable, (), squeeze, False),
+                                              epsilon, False, grouped, "polynomial_native" if getattr(self, "pass10_native_output", False) and states.dtype == torch.bfloat16 else self.norm_mode)
+                if grouped:
+                    states = states.movedim(0, -1).reshape(*states.shape[1:-2], 4, 256)
+                return _reference(states, channel, observable, (), squeeze, epsilon, False, self.norm_mode)
             if self.backend == "cuda" and supports(states, (*channel, *observable, *squeeze)):
                 native = (grouped and isinstance(self, UnitaryChannelReadout)
                           and states.dtype == torch.bfloat16

@@ -282,7 +282,9 @@ class SwiGLU(nn.Module):
         return result
 
     def forward(self, x: Tensor) -> Tensor:
-        normalized = self.norm(x)
+        return self._update(x,self.norm(x))
+
+    def _update(self,x,normalized):
         if (x.is_cuda and self.hidden > 0 and (2 * self.hidden) % 8
                 and (x.dtype == torch.bfloat16 or (torch.is_autocast_enabled("cuda")
                      and torch.get_autocast_dtype("cuda") == torch.bfloat16))
@@ -304,6 +306,12 @@ class SwiGLU(nn.Module):
         return x + self.output(value * functional.silu(gate))
 
     def forward_residual_packed(self, left: Tensor, right: Tensor) -> Tensor:
+        if (getattr(self,"use_fused_residual",False) and left.is_cuda
+                and left.dtype == right.dtype == torch.bfloat16
+                and left.shape == right.shape and left.is_contiguous() and right.is_contiguous()):
+            from .va_v103_residual import residual_rms
+            x,y,_ = residual_rms(left,right,self.norm.weight.to(left.dtype),self.norm.epsilon)
+            return self._update(x,y)
         return self(left + right)
 
 

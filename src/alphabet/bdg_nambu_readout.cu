@@ -17,7 +17,7 @@ constexpr int normal = 16;
 constexpr int conjugate = 48;
 constexpr int pairing = 56;
 constexpr float root_two = 1.4142135623730950488f;
-enum class Radius { SoftNorm, Rayleigh, Rms };
+enum class Radius { SoftNorm, Rayleigh, Rms, Polynomial };
 
 struct Complex {
     float re, im;
@@ -132,6 +132,22 @@ __device__ __forceinline__ Complex pair_features(Complex x, Complex y, bool diag
     return scale(conj(mul(x, y)), diagonal ? 1.0f : root_two);
 }
 
+__device__ __forceinline__ Complex paired_quadratic(const Complex (&z)[directions],const float* w){
+ Complex result{};
+ #pragma unroll
+ for(int i=0;i<directions;i++){
+  int diagonal=i*directions+i;float power=dot(z[i],z[i]);
+  result=add(result,scale(weight(w,normal+diagonal,normal+16+diagonal),power));
+  #pragma unroll
+  for(int j=i+1;j<directions;j++){
+   int a=i*directions+j,b=j*directions+i;
+   Complex pair=mul(conj(z[i]),z[j]),u=weight(w,normal+a,normal+16+a),v=weight(w,normal+b,normal+16+b);
+   result=add(result,{(u.re+v.re)*pair.re+(v.im-u.im)*pair.im,(u.im+v.im)*pair.re+(u.re-v.re)*pair.im});
+  }
+ }
+ return result;
+}
+
 template<bool BdG>
 __device__ __forceinline__ void quadratic(const Complex (&z)[directions], const float* w,
                                            Complex& nr, Complex& an) {
@@ -217,9 +233,9 @@ __device__ __forceinline__ UnifiedMeasurement measure_unified(
     return {value, inverse, sqrtf(power), rsqrtf(1.0f + mean(dot(value, value)))};
 }
 
-template<class T, bool BdG, bool Su11, bool Unified, Radius radius>
+template<class T, bool BdG, bool Su11, bool Unified, Radius radius, class Output = float>
 __device__ __forceinline__ void forward(const T* x, const float* weights, int pixels, int grouped,
-                                        float epsilon, float* y, Exchange& input) {
+                                        float epsilon, Output* y, Exchange& input) {
     int p = threadIdx.x % poles, g = threadIdx.x / poles;
     int pixel = blockIdx.x;
     const float* w = weights + threadIdx.x;
@@ -239,7 +255,12 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
         value = scale(measurement.value, measurement.rms * measurement.soft);
     } else {
         Complex nr, an;
-        quadratic<BdG>(z, w, nr, an);
+        if constexpr (radius == Radius::Polynomial) {
+            nr = paired_quadratic(z, w);
+            an = {};
+        } else {
+            quadratic<BdG>(z, w, nr, an);
+        }
         Complex anchor = {}, pairing_anchor = {};
         #pragma unroll
         for (int d = 0; d < directions; ++d) {
@@ -252,14 +273,16 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
         if constexpr (radius == Radius::SoftNorm) {
             Norm n = equilibrate(z, nr, an, epsilon);
             outer = n.rms * n.soft;
+        } else if constexpr (radius == Radius::Polynomial) {
+            outer = 1.0f;
         } else {
             outer = inverse_radius<radius>(z, epsilon);
         }
         value = add(add(anchor, pairing_anchor), add(scale(nr, outer), scale(an, outer)));
     }
     int index = pixel * (2 * modes) + p * channels + g;
-    y[index] = value.re;
-    y[index + modes] = value.im;
+    y[index] = store_scalar<Output>(value.re);
+    y[index + modes] = store_scalar<Output>(value.im);
 }
 
 template<int Coordinates>
@@ -314,8 +337,8 @@ __device__ __forceinline__ void unified_backward(
         dz[d] = add(scale(dphi[d + 1], m.inverse_rms), scale(z[d], d_power));
 }
 
-template<class T, bool BdG, bool Su11, bool Unified, Radius radius>
-__device__ __forceinline__ void backward(const T* x, const float* weights, const float* dy,
+template<class T, bool BdG, bool Su11, bool Unified, Radius radius, class Output = float>
+__device__ __forceinline__ void backward(const T* x, const float* weights, const Output* dy,
                                          int pixels, int grouped, float epsilon, T* dx,
                                          float* partial, Exchange& input, Exchange& grad) {
     constexpr int coordinates = Unified ? unified_coordinates : BdG ? bdg_coordinates :
@@ -323,8 +346,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
     int p = threadIdx.x % poles, g = threadIdx.x / poles;
     const float* w = weights + threadIdx.x;
     float sums[coordinates] = {};
-    int first = blockIdx.x * tile_pixels;
-    int last = min(pixels, first + tile_pixels);
+    int tile = radius == Radius::Polynomial && pixels >= 8192 ? 32 : tile_pixels;
+    int first = blockIdx.x * tile;
+    int last = min(pixels, first + tile);
     for (int pixel = first; pixel < last; ++pixel) {
         Complex z[directions], dz[directions];
         load_field(x, pixel, pixels, g, p, grouped, z, input);
@@ -359,6 +383,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                 d_power = 0.5f * ((n.rms > 0 ? __fdividef(coupling * n.soft, 2.0f * n.rms) : 0.0f)
                                   - n.inv_power * d_normalized_power);
                 dq = scale(dn, n.inv_power);
+            } else if constexpr (radius == Radius::Polynomial) {
+                d_power = 0.0f;
+                dq = upstream;
             } else {
                 float inverse = inverse_radius<radius>(z, epsilon);
                 float coupling = dot(upstream, nr);
@@ -381,6 +408,32 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                     dz[i] = add(dz[i], mul(weight(w, conjugate+i, conjugate+4+i), conj(upstream)));
                 }
             }
+            if constexpr (radius == Radius::Polynomial) {
+                #pragma unroll
+                for (int i=0; i<directions; ++i) {
+                    const int diagonal=i*directions+i;
+                    const float power=dot(z[i],z[i]);
+                    sums[normal+diagonal] += power*dq.re;
+                    sums[normal+16+diagonal] += power*dq.im;
+                    const Complex d=weight(w,normal+diagonal,normal+16+diagonal);
+                    dz[i]=add(dz[i],scale(z[i],2.f*dot(d,dq)));
+                    #pragma unroll
+                    for (int j=i+1; j<directions; ++j) {
+                        const int ij=i*directions+j, ji=j*directions+i;
+                        const Complex pair=mul(z[i],conj(z[j]));
+                        const Complex du=mul(pair,dq), dl=mul(conj(pair),dq);
+                        sums[normal+ij] += du.re;
+                        sums[normal+16+ij] += du.im;
+                        sums[normal+ji] += dl.re;
+                        sums[normal+16+ji] += dl.im;
+                        const Complex upper=weight(w,normal+ij,normal+16+ij);
+                        const Complex lower=weight(w,normal+ji,normal+16+ji);
+                        const Complex grad=add(mul(upper,conj(dq)),conj(mul(lower,conj(dq))));
+                        dz[i]=add(dz[i],mul(grad,z[j]));
+                        dz[j]=add(dz[j],mul(conj(grad),z[i]));
+                    }
+                }
+            } else {
             #pragma unroll
             for (int i = 0; i < directions; ++i) {
                 #pragma unroll
@@ -403,6 +456,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                     dz[i] = add(dz[i], mul(c, z[j]));
                     dz[j] = add(dz[j], mul(conj(c), z[i]));
                 }
+            }
             }
             if constexpr (BdG) {
                 #pragma unroll
@@ -496,6 +550,23 @@ ENTRYPOINTS(__nv_bfloat16, bf16, false, false, false, lean_rayleigh, Rayleigh)
 ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_rayleigh, Rayleigh)
 ENTRYPOINTS(__nv_bfloat16, bf16, false, false, false, lean_rms, Rms)
 ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_rms, Rms)
+
+ENTRYPOINTS(float, fp32, false, true, false, su11_polynomial, Polynomial)
+ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_polynomial, Polynomial)
+
+extern "C" __global__ void bdg_forward_su11_polynomial_native_bf16(
+    const __nv_bfloat16* x, const float* w, int pixels, int grouped, float epsilon, __nv_bfloat16* y) {
+    __shared__ Exchange input;
+    forward<__nv_bfloat16, false, true, false, Radius::Polynomial>(x,w,pixels,grouped,epsilon,y,input);
+}
+
+extern "C" __global__ void bdg_backward_su11_polynomial_native_bf16(
+    const __nv_bfloat16* x, const float* w, const __nv_bfloat16* dy, int pixels, int grouped,
+    float epsilon, __nv_bfloat16* dx, float* partial) {
+    __shared__ Exchange input, grad;
+    backward<__nv_bfloat16, false, true, false, Radius::Polynomial>(
+        x,w,dy,pixels,grouped,epsilon,dx,partial,input,grad);
+}
 
 // Each warp owns 32 consecutive coordinates and a fixed subset of the
 // first-stage tiles. This order is independent of CTA scheduling.

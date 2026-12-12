@@ -61,7 +61,7 @@ def build_optimizer(model):
         if name.endswith(".beta_raw"):
             manifest["pole_geometry"].append(name)
             continue
-        if not any(field in name for field in (".write_adapter.", ".read_adapter.", ".transport.", ".v8_controls.")):
+        if not any(field in name for field in (".write_adapter.", ".read_adapter.", ".transport.", ".v8_controls.", ".coherent_carry.")):
             raise RuntimeError(f"Unclassified Nano parameter: {name}")
         manifest["standard" if parameter.ndim >= 2 and not name.endswith(".bias") else "bias_norm"].append(name)
     if set().union(*manifest.values()) != set(named) or sum(map(len, manifest.values())) != len(named):
@@ -73,7 +73,12 @@ def build_optimizer(model):
              weight_decay=0.05 if name == "standard" else 0.0)
         for name, names in manifest.items()
     ]
-    return torch.optim.AdamW(groups, betas=(0.9, 0.999), fused=True, capturable=device.type == "cuda")
+    optimizer_class = torch.optim.AdamW
+    import os
+    if getattr(model, "suite_variant", "") in ("VA-V10-Trig-ResInit","VA-V10.3-ResInit-CoherentCarry") and os.environ.get("ALPHABET_V12_OPT_LIBRARY"):
+        from va_v12_optimizer import HoistedAdamW
+        optimizer_class = HoistedAdamW
+    return optimizer_class(groups, betas=(0.9, 0.999), fused=True, capturable=device.type == "cuda")
 
 
 def lr_multiplier(name):

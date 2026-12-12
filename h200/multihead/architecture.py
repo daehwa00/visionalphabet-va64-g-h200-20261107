@@ -6,6 +6,7 @@ from textwrap import dedent
 from types import MethodType
 
 import torch
+from alphabet.va_v103_context import normalize_for_convolution
 from torch import nn
 from torch.nn import functional as F
 
@@ -142,7 +143,7 @@ class WriteGate(nn.Module):
         zero_projection(self.projection)
 
     def gain(self, source):
-        source = F.rms_norm(source.float(), (self.width,), eps=1e-6)
+        source = normalize_for_convolution(source,self.width)
         context = self.dwconv(source.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         return 2 * self.projection(context).float().sigmoid()
 
@@ -157,7 +158,7 @@ class EarlyLorentzWrite(WriteGate):
         return self.gain(source)
 
 
-def polar_action(drive, frame):
+def polar_action(drive, frame, gain=None):
     (ar, ai), (br, bi), (cr, ci), (dr, di) = frame
     re, im = drive.float().unflatten(-1, (2, 32, -1, 2)).unbind(-4)
     ar, ai, br, bi, cr, ci, dr, di = (
@@ -165,11 +166,15 @@ def polar_action(drive, frame):
     )
     ur, vr = re.unbind(-1)
     ui, vi = im.unbind(-1)
-    real = torch.stack(((ar * ur - ai * ui) + (br * vr - bi * vi),
-                        (cr * ur - ci * ui) + (dr * vr - di * vi)), -1)
-    imag = torch.stack(((ar * ui + ai * ur) + (br * vi + bi * vr),
-                        (cr * ui + ci * ur) + (dr * vi + di * vr)), -1)
-    return torch.stack((real, imag), -4).flatten(-4)
+    real = ((ar * ur - ai * ui) + (br * vr - bi * vi),
+            (cr * ur - ci * ui) + (dr * vr - di * vi))
+    imag = ((ar * ui + ai * ur) + (br * vi + bi * vr),
+            (cr * ui + ci * ur) + (dr * vi + di * vr))
+    if gain is not None:
+        amplitude = gain.unsqueeze(-1)
+        real = tuple(value * amplitude for value in real)
+        imag = tuple(value * amplitude for value in imag)
+    return torch.stack((torch.stack(real,-1),torch.stack(imag,-1)),-4).flatten(-4)
 
 
 class Polar(ContextEncoder):
@@ -191,7 +196,13 @@ class Polar(ContextEncoder):
         return (rotated * gain[..., None, :, None, None]).flatten(-4).to(drive.dtype)
 
     def forward(self, source, drive):
-        return self._write(drive, *self.frame(source))
+        if drive.is_cuda and drive.dtype == torch.bfloat16 and drive.shape[-1]==128 and drive.is_contiguous():
+            from alphabet.va_v103_polar import polar_write
+            return polar_write(drive,self.encode(source).contiguous())
+        gain,frame = self.frame(source)
+        if drive.is_cuda and getattr(self,"fuse_write_gain",True):
+            return polar_action(drive,frame,gain).to(drive.dtype)
+        return self._write(drive,gain,frame)
 
 
 class ReadPolar(ContextEncoder):

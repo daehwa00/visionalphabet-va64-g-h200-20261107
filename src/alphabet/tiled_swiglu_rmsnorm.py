@@ -115,6 +115,13 @@ def _launch_swiglu(joint: Tensor, grad: Tensor, output: Tensor, *, backward: boo
             block_rows = 16
         else:
             block_rows, num_warps = 4, 2
+    # Narrow streaming tiles for low column utilization.
+    if block_cols >= 512 and hidden * 8 <= 5 * block_cols and rows < 8192 and joint.dtype == torch.bfloat16 and not backward:
+        block_rows, block_cols, num_warps = 32, 64, 4
+    if joint.dtype == torch.bfloat16 and block_cols == 256 and hidden * 4 <= 3 * block_cols and backward:
+        block_rows, block_cols, num_warps = 1, 256, 1
+    elif joint.dtype == torch.bfloat16 and block_cols == 256 and hidden * 8 <= 5 * block_cols and not backward:
+        block_rows, block_cols, num_warps = 32, 128, 8
     wrap_triton(_swiglu_vec2d_kernel)[
         (triton.cdiv(rows, block_rows), triton.cdiv(hidden, block_cols))
     ](
@@ -281,6 +288,7 @@ def _rmsnorm_backward_kernel(
     width: tl.constexpr, x_pitch, dy_pitch,
     block_rows: tl.constexpr, block_cols: tl.constexpr,
     need_dx: tl.constexpr, need_dw: tl.constexpr,
+    residual=None, residual_pitch: tl.constexpr = 0,
 ) -> None:
     pid = tl.program_id(0)
     col = tl.arange(0, block_cols)
@@ -299,6 +307,9 @@ def _rmsnorm_backward_kernel(
             scaled = grad * scale[None, :]
             projection = tl.sum(normalized * scaled, 1)
             delta = (scaled - (normalized / width) * projection[:, None]) * inv[:, None]
+            if residual_pitch:
+                skip = tl.load(residual + row[:, None]*residual_pitch + col[None, :], active, 0).to(tl.float32)
+                delta = delta.to(tl.bfloat16).to(tl.float32) + skip
             tl.store(dx + row[:, None] * width + col[None, :], delta, active)
         if need_dw:
             accum += grad * normalized
@@ -352,7 +363,7 @@ def _off_rms_bwd(x: Tensor, weight: Tensor, inverse: Tensor, grad: Tensor, *,
     return _launch_rms_bwd(x, weight, inverse, grad, need_dx, need_dw)
 
 
-def _launch_rms_bwd(x, weight, inverse, grad, need_dx, need_dw) -> tuple[Tensor, Tensor]:
+def _launch_rms_bwd(x, weight, inverse, grad, need_dx, need_dw, residual=None) -> tuple[Tensor, Tensor]:
     width = x.shape[-1]
     rows = x.numel() // width
     dx = x.new_empty(x.shape if need_dx else (0,))
@@ -367,6 +378,7 @@ def _launch_rms_bwd(x, weight, inverse, grad, need_dx, need_dw) -> tuple[Tensor,
     wrap_triton(_rmsnorm_backward_kernel)[(ctas,)](
         x, weight, inverse, grad, dx, partial, rows, width, _row_pitch(x), _row_pitch(grad),
         block_rows, triton.next_power_of_2(width), need_dx, need_dw,
+        residual=residual, residual_pitch=_row_pitch(residual) if residual is not None else 0,
         enable_fp_fusion=False,
     )
     dw = partial.sum(0).to(weight.dtype) if need_dw else weight.new_empty((0,))

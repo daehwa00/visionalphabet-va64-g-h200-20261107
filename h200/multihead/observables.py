@@ -2,6 +2,7 @@
 import math
 
 import torch
+from alphabet.va_v103_context import normalize_for_convolution
 from torch import nn
 from torch.nn import functional as F
 
@@ -43,7 +44,7 @@ class ContextEncoder(nn.Module):
         zero_projection(self.up)
 
     def encode(self, source):
-        normalized = F.rms_norm(source.float(), (self.width,), eps=1e-6)
+        normalized = normalize_for_convolution(source,self.width)
         context = self.dwconv(normalized.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         return self.up(F.silu(self.down(context))).float()
 

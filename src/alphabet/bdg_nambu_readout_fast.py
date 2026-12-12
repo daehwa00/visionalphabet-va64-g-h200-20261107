@@ -62,7 +62,7 @@ def readout(source: Tensor, weights: Tensor, epsilon: float, use_bdg: bool,
 @readout.register_fake
 def _fake_readout(source, weights, epsilon, use_bdg, grouped, norm_mode="softnorm"):
     spatial_batch = source.shape[1:-2] if grouped else source.shape[:-2]
-    return source.new_empty((*spatial_batch, 2 * _MODES), dtype=torch.float32)
+    return source.new_empty((*spatial_batch, 2 * _MODES), dtype=source.dtype if norm_mode == "polynomial_native" else torch.float32)
 
 
 @custom_op("alphabet::bdg_nambu_readout_backward", mutates_args=(), device_types="cuda")
@@ -70,7 +70,8 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float, use_b
               grouped: bool, norm_mode: str) -> tuple[Tensor, Tensor]:
     dx, dw = _fake_backward(source, weights, dy, epsilon, use_bdg, grouped, norm_mode)
     pixels = dy.numel() // (2 * _MODES)
-    tiles = (pixels + _TILE_PIXELS - 1) // _TILE_PIXELS
+    tile = 32 if norm_mode in ("polynomial", "polynomial_native") and pixels >= 8192 else _TILE_PIXELS
+    tiles = (pixels + tile - 1) // tile
     partials = weights.new_empty((tiles, weights.numel()))
     _launch(_kernel("backward", source, weights, use_bdg, norm_mode), source, tiles, _MODES,
             (source, weights, dy.contiguous(), pixels, grouped, epsilon, dx, partials))

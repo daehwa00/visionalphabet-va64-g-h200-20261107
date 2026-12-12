@@ -205,8 +205,16 @@ def _adamw_settings(group: dict) -> dict:
 
 
 def _supports_graph_adamw(optimizer: torch.optim.Optimizer) -> bool:
+    supported = type(optimizer) is torch.optim.AdamW
+    if not supported:
+        try:
+            from va_v12_optimizer import HoistedAdamW
+        except ImportError:
+            return False
+        # This backend retains AdamW state tensors, parameter identities and capture bindings.
+        supported = type(optimizer) is HoistedAdamW
     return (
-        type(optimizer) is torch.optim.AdamW
+        supported
         and not hasattr(optimizer, "grad_scale")
         and not hasattr(optimizer, "found_inf")
         and not optimizer._optimizer_step_pre_hooks  # noqa: SLF001

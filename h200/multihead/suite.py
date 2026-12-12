@@ -88,7 +88,8 @@ def capture(model, optimizer, batch):
     return graph, seconds
 
 
-def train(model, optimizer, training, validation, start, device, events, root, commit):
+def train(model, optimizer, training, validation, start, device, events, root, commit, *,
+          validate_every_epoch=False):
     loader, crop_seed, augmented = training
     graph = batches = None
     total_step = start * r.STEPS
@@ -117,6 +118,8 @@ def train(model, optimizer, training, validation, start, device, events, root, c
                                             randaugment=augment, mixup=augment, cutmix=augment,
                                             random_erasing_prob=loader.random_erasing_prob))
             elapsed_overhead = 0.0
+            if validate_every_epoch:
+                torch.cuda.reset_peak_memory_stats()
             epoch_begin = time.perf_counter()
             batches = data.device_batches(loader, device, channels_last=True)
             steps = 0
@@ -157,7 +160,10 @@ def train(model, optimizer, training, validation, start, device, events, root, c
             row = dict(train_loss=mean_loss, grad_norm_mean=mean_norm, grad_finite=True, epoch_sec=seconds,
                        throughput_img_s=r.STEPS * r.BATCH / seconds,
                        lr=r.learning_rate(total_step - 1), graph_breaks=sum(counters["graph_break"].values()))
-            if r.validate_at(epoch):
+            if validate_every_epoch:
+                row.update(peak_allocated_gib=torch.cuda.max_memory_allocated() / GIB,
+                           peak_reserved_gib=torch.cuda.max_memory_reserved() / GIB)
+            if validate_every_epoch or r.validate_at(epoch):
                 logits, labels = evaluation.collect_validation(model, validation, device, events.check_stop)
                 row["validation_raw"] = evaluation.scores(logits, labels)
             else:
