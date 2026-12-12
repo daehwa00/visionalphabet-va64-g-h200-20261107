@@ -18,9 +18,10 @@ def resource_rows(log,module):
     return rows
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);parser.add_argument('--nvcc',default='nvcc');parser.add_argument('--architectures',default='86,89,90');args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--output-dir',type=Path,required=True);parser.add_argument('--nvcc',default='nvcc');parser.add_argument('--architectures',default='86,89,90');parser.add_argument('--linked-only',action='store_true');args=parser.parse_args()
     source=Path(__file__).resolve().parent;args.output_dir.mkdir(parents=True,exist_ok=True);rows=[]
-    for module in ('va_v10_quadrature','va_v10_serial','va_bd_serial'):
+    modules = ('va_v10_serial',) if args.linked_only else ('va_v10_quadrature','va_v10_serial','va_bd_serial')
+    for module in modules:
         log=args.output_dir/(module+'.ptxas.log')
         command=[args.nvcc,'-O3','--use_fast_math','-std=c++17','-shared','-Xcompiler=-fPIC','-Xptxas=-v']
         for arch in args.architectures.split(','):command+=['-gencode',f'arch=compute_{arch},code=sm_{arch}']

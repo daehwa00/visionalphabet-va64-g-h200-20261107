@@ -297,7 +297,9 @@ __global__ __launch_bounds__(Pair&&Y?256:128) void serial_backward(SerialArgs a)
   Query local{};int pixel=(int)physical<N>(image,row,col,q,0,1),head=lane/8,entry=lane%8;
   if constexpr(Y&&Late){
    LateArgs la{};la.heads=a.lanes/8;la.bf16=a.bf16;la.promote=a.promote;la.upstream=a.upstream;
-   if constexpr(N==14){
+   // The compact generic adjoint has dynamic strides and four partial
+   // planes live. Use the direct observation helpers to limit live ranges.
+   if constexpr(N==14 && (Fixed || !Tiled)){
    Query query=((const Query*)a.input)[pixel*la.heads+head];
    const int pixels=a.batch*N*N, i=(entry+1)/3, j=(entry+1)%3;
    const C plane=read_observed(la,observation_index(entry&3,pixel,q,head,pixels,la.heads));

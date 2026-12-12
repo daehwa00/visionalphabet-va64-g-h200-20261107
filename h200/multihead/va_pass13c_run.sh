@@ -68,6 +68,17 @@ run_stage() {
 }
 export ALPHABET_V10_LIBRARY="$scratch/build/v103/va_v10_quadrature.so"
 export ALPHABET_V12_OPT_LIBRARY="$scratch/build/opt11/va_v12_optimizer.so"
+if [[ "${1:-}" == "--verify-fallback" ]];then
+    export ALPHABET_V10_SERIAL_LIBRARY="$scratch/build/v103/va_v10_serial.so"
+    export ALPHABET_V10_LIBRARY="$ALPHABET_V10_SERIAL_LIBRARY"
+    run_stage linked 140 python3 -m va_v10_build --linked-only --architectures 90 --output-dir build/v103
+    cp build/v103/compiler_resources.csv results/
+    run_stage optimizer 35 python3 -m va_v12_optimizer_build --architectures 90 --output-dir build/opt11
+    run_stage checks_carry 120 python3 -u -m va_pass13c_checks carry
+    run_stage carry 115 python3 -u -m va_pass13c_sweep carry 128
+    python3 -m va_pass13c_pack "$started" "$(date +%s)"
+    exit
+fi
 run_stage scan 180 python3 -m va_v10_build --architectures 90 --output-dir build/v103
 run_stage optimizer 60 python3 -m va_v12_optimizer_build --architectures 90 --output-dir build/opt11
 select_library() {
