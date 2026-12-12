@@ -45,9 +45,9 @@ if ! command -v nvcc >/dev/null || ! command -v ptxas >/dev/null; then
 fi
 export ALPHABET_ALLOW_FP8=0 ALPHABET_SCAN_SPLIT_BF16=1
 export TORCHINDUCTOR_SHAPE_PADDING=0 LNET_PERSISTENT_WORKERS=1
-export ALPHABET_V10_LIBRARY="$scratch/va_v10_quadrature.so"
-export ALPHABET_V10_SERIAL_LIBRARY="$scratch/va_v10_serial.so"
-export ALPHABET_V12_OPT_LIBRARY="$scratch/va_v12_optimizer.so"
+export ALPHABET_V10_LIBRARY="$scratch/cache/va_v10_quadrature.so"
+export ALPHABET_V10_SERIAL_LIBRARY="$scratch/cache/va_v10_serial.so"
+export ALPHABET_V12_OPT_LIBRARY="$scratch/cache/va_v12_optimizer.so"
 export MPLCONFIGDIR="$scratch/cache/mpl"
 source_dir="$PWD"
 cd ../..
@@ -58,7 +58,7 @@ c++ -O3 -march=native -ffp-contract=off -std=c++17 -fPIC -shared ../pico/imagene
 for mod in va_v10_quadrature va_v10_serial va_v12_optimizer; do
   flags=()
   if [[ "$mod" != va_v12_optimizer ]]; then flags+=(--use_fast_math); fi
-  nvcc -O3 "${flags[@]}" -std=c++17 -shared -Xcompiler=-fPIC -gencode arch=compute_90,code=sm_90 "$mod.cu" -o "$scratch/$mod.so"
+  nvcc -O3 "${flags[@]}" -std=c++17 -shared -Xcompiler=-fPIC -gencode arch=compute_90,code=sm_90 "$mod.cu" -o "$scratch/cache/$mod.so"
 done
 cd "$scratch"
 touch heartbeat
