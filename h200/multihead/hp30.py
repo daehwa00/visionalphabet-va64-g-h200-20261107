@@ -1,0 +1,158 @@
+import sys,os,time,math,json,shutil,base64,zlib
+from pathlib import Path
+from urllib.request import urlopen,Request
+import queue,threading
+cfg=sys.argv[1]
+clock=time.monotonic
+root=Path('/app/data/ImageNet-2012')
+out={'config':cfg,'revision':os.environ['VA_REVISION'],'epochs':[]}
+q=queue.Queue()
+def send():
+    while True:
+        try:
+            with urlopen(Request(os.environ['HP_URL'],data=q.get(),headers={'Content-Type':'application/json'}),timeout=4) as response:
+                response.read(10)
+        except Exception:
+            pass
+
+def event(**kw):
+    Path('heartbeat').touch()
+    q.put(json.dumps(dict(config=cfg,at=int(time.time()),**kw),allow_nan=False).encode())
+
+def receipt():
+    data=json.dumps(out,separators=(',',':'),allow_nan=False).encode()
+    print('HP30='+base64.b64encode(zlib.compress(data,9)).decode(),flush=True)
+
+def run():
+    import torch,numpy as np
+    import suite,recipe as r,evaluation as ev,imagenet100_data_runtime as data
+    from architecture import early_blocks,late_blocks
+    from v8_backbone import TRIG_RESINIT,block_coefficients
+    from alphabet.image_layers import fold_terminal_rms_for_inference
+    from torch.nn import functional as F
+    device=suite.configure_runtime()
+    p=torch.cuda.get_device_properties(0)
+    assert torch.cuda.device_count()==1 and 'H200 NVL' in p.name and p.total_memory>130*2**30
+    assert '/pico/' in data.__file__
+    torch.manual_seed(501)
+    r.BATCH,r.PEAK_LR,wd,mag,r.MIXUP_ALPHA,r.CUTMIX_ALPHA={
+        'A':(1024,.0025,.035,5,.2,0.),'B':(1024,.0035,.05,7,.4,.5),'C':(2048,.0035,.04,5,.2,0.)}[cfg]
+    r.TRAIN_IMAGES=ev.TRAIN_IMAGES=1281167
+    r.VAL_IMAGES=ev.golden.VAL_IMAGES=50000
+    r.STEPS=r.TRAIN_IMAGES//r.BATCH
+    r.WARMUP,r.EPOCHS,r.MIX_PROB,r.SWITCH_PROB=20,600,.5,.5 if cfg=='B' else 0.
+    model=r.build(TRIG_RESINIT,device,classes=1000).train()
+    opt=r.build_optimizer(model)
+    for g in opt.param_groups:
+        if g['name']=='standard':g['weight_decay']=wd
+    params=sum(t.numel() for t in model.parameters())
+    assert params==2635752 and len(list(early_blocks(model)))+len(list(late_blocks(model)))==14,params
+    assert all(t.dtype==torch.float32 for t in model.parameters())
+    assert {id(t) for t in model.parameters()}=={id(t) for g in opt.param_groups for t in g['params']}
+    assert all(g['fused'] for g in opt.param_groups) and not any('model_ema' in n for n in sys.modules)
+    workers=max(1,min(32,len(os.sched_getaffinity(0))-2))
+    gib=2**30
+    out.update(gpu=p.name,vram=p.total_memory/gib,shm_free=shutil.disk_usage('/dev/shm').free/gib,
+      workers=workers,params=params,batch=r.BATCH,peak=r.PEAK_LR,wd=wd,ra=mag,mix=r.MIXUP_ALPHA,cut=r.CUTMIX_ALPHA,
+      optimizer=type(opt).__name__,steps=r.STEPS,torch=torch.__version__)
+    event(stage='model',params=params)
+    train,val=data.loaders(root,batch_size=r.BATCH,workers=workers,training_generator=torch.Generator().manual_seed(501),
+        validation_batch_size=128,isolated_validation=True,val_persistent_workers=True,prefetch_factor=2,
+        fast_gpu_augment=True,tensor_crop=True,compact_manifest=True,clean_loader_workers=True,
+        randaugment_magnitude=mag,randaugment_num_ops=2,rrc_scale_min=.2,random_erasing_prob=0.,
+        gpu_randaugment=True,chunk_training_batches=True)
+    out.update(chunk=train.batch_size,train=len(train.dataset),val=len(val.dataset))
+    assert train.persistent_workers and (len(train.dataset),len(val.dataset),len(train.dataset.classes))==(1281167,50000,1000)
+    event(stage='loaded',chunk=train.batch_size)
+    def score(logits,y):
+        hits=logits.topk(5,1).indices.eq(y[:,None])
+        return dict(n=len(y),top1=int(hits[:,0].sum())/500,top5=int(hits.any(1).sum())/500,ce=float(F.cross_entropy(logits,y)))
+    @torch.no_grad()
+    def final():
+        ev.CLEAN_WORKERS=min(workers,16)
+        def check(ds,split):
+            assert len(ds)==1281167 and ds.classes==train.dataset.classes and split=='train'
+        ev.check_manifest=check
+        rms=ev.freeze_full_dataset_rms(model,root,device,lambda:event(stage='rms'),128)
+        out['clean']=rms
+        late=dict(late_blocks(model))
+        axes=block_coefficients(late['S4.2'].pole_scan,(1,7,7,256))
+        alpha=torch.cat([a[:,:8].flatten(0,1).norm(dim=-1) for a in axes])
+        assert alpha.isfinite().all()
+        out.update(alpha_gt98=float((alpha>.98).float().mean()),alpha_n=alpha.numel())
+        layer=late['S4.1'].post_fusion
+        original=layer._update
+        squares=torch.zeros(2,dtype=torch.float64,device=device)
+        def measure(x,n):
+            y=original(x,n)
+            squares[0].add_((y.float()-x.float()).square().sum(dtype=torch.float64))
+            squares[1].add_(x.float().square().sum(dtype=torch.float64))
+            return y
+        layer._update=measure
+        fold_terminal_rms_for_inference(model)
+        z,y=ev.collect_validation(model,val,device,lambda:event(stage='fold'))
+        out.update(folded=score(z,y),swiglu=float((squares[0]/squares[1]).sqrt()))
+    weight,ls=r.graph_scalars(device)
+    ls.fill_(.05)
+    graph=None
+    for epoch in range(1,31):
+        seed=501+10000*epoch
+        train.sampler.generator.manual_seed(seed)
+        torch.manual_seed(seed+1)
+        decisions=np.random.default_rng(seed+2)
+        perm=torch.Generator(device=device).manual_seed(seed+3)
+        model.train()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        totals=torch.zeros(3,device=device)
+        wait=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(r.STEPS)]
+        compile_s=0.
+        t=clock()
+        batches=iter(data.device_batches(train,device,channels_last=True))
+        for i,(a,b) in enumerate(wait):
+            a.record()
+            x,y=next(batches)
+            b.record()
+            lr=r.learning_rate((epoch-1)*r.STEPS+i)
+            suite.update_lrs(opt,lr)
+            batch=r.graph_batch(x,y,decisions,perm,True,weight,ls)
+            if graph is None:
+                event(stage='compile')
+                suite.counters.clear()
+                graph,compile_s=suite.capture(model,opt,batch)
+                out.update(compile_s=compile_s,captures=graph.capture_count)
+            loss,norm=graph(batch)
+            totals[0].add_(loss)
+            totals[1].add_(norm)
+            totals[2].copy_(torch.maximum(totals[2],norm))
+            if i%125==0:
+                assert torch.isfinite(totals).all(),(epoch,i)
+                event(stage='train',epoch=epoch,step=i+1,loss=float(totals[0])/(i+1),free=shutil.disk_usage('/dev/shm').free/gib)
+        assert next(batches,None) is None
+        torch.cuda.synchronize()
+        seconds=clock()-t-compile_s
+        loss,grad,peak=totals.tolist()
+        assert math.isfinite(loss+grad+peak)
+        row=dict(epoch=epoch,lr=lr,seconds=seconds,ips=r.STEPS*r.BATCH/seconds,
+            wait_pct=sum(a.elapsed_time(b) for a,b in wait)/10/seconds,loss=loss/r.STEPS,
+            grad_mean=grad/r.STEPS,grad_max=peak,alloc=torch.cuda.max_memory_allocated()/gib,reserved=torch.cuda.max_memory_reserved()/gib)
+        out['epochs'].append(row)
+        if epoch in (1,10,20,25,30):
+            row.update(score(*ev.collect_validation(model,val,device,lambda:event(stage='validation',epoch=epoch))))
+        event(stage='epoch',**row)
+        print('epoch',epoch,round(seconds,1),row.get('top1'),flush=True)
+    graph.graph.reset()
+    del graph,batch,x,y
+    opt.zero_grad(set_to_none=True)
+    data.close_persistent_loader(train)
+    torch.cuda.empty_cache()
+    final()
+    out['complete']=True
+
+if __name__=='__main__':
+    threading.Thread(target=send,daemon=True).start()
+    event(stage='start')
+    try:
+        run()
+    finally:
+        receipt()

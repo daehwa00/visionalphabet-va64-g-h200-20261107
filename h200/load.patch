@@ -1,0 +1,78 @@
+diff --git a/h200/pico/imagenet100_fast_augment.py b/h200/pico/imagenet100_fast_augment.py
+index 6836f66..1a36b2f 100644
+--- a/h200/pico/imagenet100_fast_augment.py
++++ b/h200/pico/imagenet100_fast_augment.py
+@@ -8,6 +8,7 @@ from itertools import permutations
+ 
+ import torch
+ from PIL import Image
++from torch.utils.data import default_collate
+ from torchvision.datasets.folder import pil_loader
+ from torchvision.io import ImageReadMode, decode_jpeg, read_file
+ from torchvision.transforms import functional as F
+@@ -60,7 +61,8 @@ class Uint8TrainingTransform:
+ def collate_uint8(batch):
+     inputs, targets = zip(*batch, strict=True)
+     images, flips = zip(*inputs, strict=True)
+-    return torch.stack(images), torch.tensor(
++    # Stack directly in IPC storage in workers, avoiding a second full-batch copy.
++    return default_collate(images), torch.tensor(
+         list(zip(targets, flips, strict=True)), dtype=torch.long
+     )
+ 
+diff --git a/h200/pico/imagenet_uint8_bicubic.cpp b/h200/pico/imagenet_uint8_bicubic.cpp
+index 4b8791f..ebc02ff 100644
+--- a/h200/pico/imagenet_uint8_bicubic.cpp
++++ b/h200/pico/imagenet_uint8_bicubic.cpp
+@@ -53,14 +53,10 @@ Axis coefficients(int input, int output) {
+ uint8_t quantize(int32_t value) {
+     return uint8_t(std::clamp(value >> precision, 0, 255));
+ }
+-}
+ 
+-extern "C" void va_crop_bicubic(const uint8_t* input, uint8_t* output,
+-                                 int64_t step_c, int64_t step_y, int64_t step_x,
+-                                 int height, int width, int size, bool flip) {
+-    const Axis horizontal = coefficients(width, size);
+-    const Axis vertical = coefficients(height, size);
+-    std::vector<uint8_t> intermediate(height * size * 3);
++inline void resize_rows(const uint8_t* input, uint8_t* intermediate,
++                        const Axis& horizontal, int height, int size,
++                        int64_t step_y, int64_t step_c, int64_t step_x) {
+     for (int y = 0; y < height; ++y) {
+         for (int x = 0; x < size; ++x) {
+             const auto* row = input + y * step_y + horizontal.start[x] * step_x;
+@@ -78,6 +74,20 @@ extern "C" void va_crop_bicubic(const uint8_t* input, uint8_t* output,
+             intermediate[dst + 2 * size] = quantize(b);
+         }
+     }
++}
++}
++
++extern "C" void va_crop_bicubic(const uint8_t* input, uint8_t* output,
++                                 int64_t step_c, int64_t step_y, int64_t step_x,
++                                 int height, int width, int size, bool flip) {
++    const Axis horizontal = coefficients(width, size);
++    const Axis vertical = coefficients(height, size);
++    std::vector<uint8_t> intermediate(height * size * 3);
++    // Specialize interleaved JPEG output while retaining arbitrary tensor strides.
++    if (step_c == 1 && step_x == 3)
++        resize_rows(input, intermediate.data(), horizontal, height, size, step_y, 1, 3);
++    else
++        resize_rows(input, intermediate.data(), horizontal, height, size, step_y, step_c, step_x);
+ 
+     std::vector<int32_t> accum(size * 3);
+     for (int y = 0; y < size; ++y) {
+diff --git a/h200/pico/run.sh b/h200/pico/run.sh
+index a11aedc..66320c4 100644
+--- a/h200/pico/run.sh
++++ b/h200/pico/run.sh
+@@ -25,7 +25,7 @@ export H200_TELEMETRY_URL="${H200_TELEMETRY_URL:-}"
+ export H200_KILL_SWITCH_URL="${H200_KILL_SWITCH_URL:-https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/pico-lindblad-anchored4x4-postcohg-300-lr40-wd020-rrc20-cd281-20261205/h200/pico/STOP}"
+ unset ALPHABET_SCAN_SPLIT_FP8 ALPHABET_SCAN_SMALL_SPATIAL_FP8 LNET_CUDAGRAPHS_ACTIVE
+ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+-c++ -O3 -std=c++17 -fPIC -shared imagenet_uint8_bicubic.cpp -o imagenet_uint8_bicubic.so
++c++ -O3 -march=native -ffp-contract=off -std=c++17 -fPIC -shared imagenet_uint8_bicubic.cpp -o imagenet_uint8_bicubic.so
+ workers=$(python -c 'import os; print(max(1,min(24,len(os.sched_getaffinity(0))-2)))')
+ train_args=(
+   --root "$root" --data-root /app/data/ImageNet-2012 --run-seeds 501
