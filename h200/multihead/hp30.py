@@ -8,16 +8,21 @@ root=Path('/app/data/ImageNet-2012')
 out={'config':cfg,'revision':os.environ['VA_REVISION'],'epochs':[]}
 q=queue.Queue()
 stopped=threading.Event()
+stop_url=os.environ.get('H200_KILL_SWITCH_URL','https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/in1k-hp30-20261212/h200/multihead/STOP')
+def poll_stop():
+    try:
+        separator='&' if '?' in stop_url else '?'
+        req=Request(f'{stop_url}{separator}t={time.time_ns()}',headers={'Cache-Control':'no-cache'})
+        with urlopen(req,timeout=5) as response:
+            body=response.read(8193)
+            if response.status==200 and len(body)<=8192 and any(line.strip()==b'STOP' for line in body.splitlines()):
+                stopped.set()
+    except Exception as exc:
+        print('STOP check unavailable',type(exc).__name__,flush=True)
+
 def observe_stop():
-    url='https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/in1k-hp30-20261212/h200/multihead/STOP'
-    while not stopped.is_set():
-        try:
-            with urlopen(url+'?t='+str(int(time.time())),timeout=5) as response:
-                if response.status==200 and response.read(64).strip()==b'STOP':
-                    stopped.set()
-        except OSError:
-            pass
-        stopped.wait(30)
+    while not stopped.wait(30):
+        poll_stop()
 
 def check_stop():
     if stopped.is_set():
@@ -113,6 +118,8 @@ def run():
     ls.fill_(.05)
     graph=None
     for epoch in range(1,31):
+        poll_stop()
+        check_stop()
         seed=501+10000*epoch
         train.sampler.generator.manual_seed(seed)
         torch.manual_seed(seed+1)
@@ -172,6 +179,13 @@ if __name__=='__main__':
     threading.Thread(target=send,daemon=True).start()
     event(stage='start')
     try:
+        poll_stop()
+        check_stop()
         run()
+    except SystemExit:
+        if not stopped.is_set():
+            raise
+        out['stopped']=True
+        print('Stopped at a safe batch boundary',flush=True)
     finally:
         receipt()
