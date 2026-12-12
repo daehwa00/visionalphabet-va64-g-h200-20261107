@@ -135,10 +135,25 @@ index aa7f4f5..5e8ee9e 100644
  
  def lr_multiplier(name):
 diff --git a/h200/multihead/suite.py b/h200/multihead/suite.py
-index 8648252..aa8aae0 100644
+index 8648252..1a30479 100644
 --- a/h200/multihead/suite.py
 +++ b/h200/multihead/suite.py
-@@ -88,7 +88,8 @@ def capture(model, optimizer, batch):
+@@ -79,7 +79,13 @@ def save_boundary(root, model, optimizer, epoch, row, commit):
+ def capture(model, optimizer, batch):
+     params = tuple(model.parameters())
+     start = time.perf_counter()
+-    graph = Even42TrainingCudaGraph(model, optimizer, batch, lambda runtime: make_step(optimizer, params, runtime))
++    # make_step uses BF16 autocast. An opted-in convolutional stem already
++    # converts the input before any arithmetic, including the saved input.
++    stage = getattr(model, "bf16_stem_input", False) and batch[0].dtype == torch.float32
++    graph = Even42TrainingCudaGraph(
++        model, optimizer, batch, lambda runtime: make_step(optimizer, params, runtime),
++        stage_bf16=stage,
++    )
+     torch.cuda.synchronize()
+     seconds = time.perf_counter() - start
+     breaks = sum(counters["graph_break"].values())
+@@ -88,7 +94,8 @@ def capture(model, optimizer, batch):
      return graph, seconds
  
  
@@ -148,7 +163,7 @@ index 8648252..aa8aae0 100644
      loader, crop_seed, augmented = training
      graph = batches = None
      total_step = start * r.STEPS
-@@ -117,6 +118,8 @@ def train(model, optimizer, training, validation, start, device, events, root, c
+@@ -117,6 +124,8 @@ def train(model, optimizer, training, validation, start, device, events, root, c
                                              randaugment=augment, mixup=augment, cutmix=augment,
                                              random_erasing_prob=loader.random_erasing_prob))
              elapsed_overhead = 0.0
@@ -157,7 +172,7 @@ index 8648252..aa8aae0 100644
              epoch_begin = time.perf_counter()
              batches = data.device_batches(loader, device, channels_last=True)
              steps = 0
-@@ -157,7 +160,10 @@ def train(model, optimizer, training, validation, start, device, events, root, c
+@@ -157,7 +166,10 @@ def train(model, optimizer, training, validation, start, device, events, root, c
              row = dict(train_loss=mean_loss, grad_norm_mean=mean_norm, grad_finite=True, epoch_sec=seconds,
                         throughput_img_s=r.STEPS * r.BATCH / seconds,
                         lr=r.learning_rate(total_step - 1), graph_breaks=sum(counters["graph_break"].values()))
@@ -170,7 +185,7 @@ index 8648252..aa8aae0 100644
                  row["validation_raw"] = evaluation.scores(logits, labels)
              else:
 diff --git a/h200/multihead/v8_backbone.py b/h200/multihead/v8_backbone.py
-index 3292a42..689c7f3 100644
+index 3292a42..82f6457 100644
 --- a/h200/multihead/v8_backbone.py
 +++ b/h200/multihead/v8_backbone.py
 @@ -1,6 +1,7 @@
@@ -386,7 +401,7 @@ index 3292a42..689c7f3 100644
      # Convert physical (vertical, horizontal) slots to the archived readout ABI.
      plane = states.unflatten(-2, (2, 2)).permute(4, 6, 5, 0, 1, 2, 3)
      grouped = _grouped_paths(query, plane, drive.dtype, promote)
-@@ -217,15 +324,63 @@ def _late_fields(drive, axes, controller, mode, promote):
+@@ -217,15 +324,65 @@ def _late_fields(drive, axes, controller, mode, promote):
      )
  
  
@@ -424,12 +439,11 @@ index 3292a42..689c7f3 100644
      def candidate(mode):
          return _late_fields(drive, axes, controller, mode, promote)
 -    if drive.is_cuda:
-+    if hasattr(controller, "second_phi"):
-+        x, y = (axis[:, :8].reshape(-1, 2) for axis in axes)
-+        poles = _axis_poles(x, y, _zoh(x), _zoh(y))
-+        collapsed = _late_rank_two(drive, poles, controller, collapse, promote)
-+    elif drive.is_cuda and controller.linear:
-+        if (all(axis.is_contiguous() and axis.dtype==torch.float32 for axis in axes)
++    # Both variants consume the same poles for their first branch.
++    # Share the packing arithmetic so eager and fused ZOH rounding
++    # cannot diverge between the single and paired readouts.
++    if hasattr(controller, "second_phi") or (drive.is_cuda and controller.linear):
++        if (drive.is_cuda and all(axis.is_contiguous() and axis.dtype==torch.float32 for axis in axes)
 +                and axes[0].shape==axes[1].shape and axes[0].ndim==3
 +                and axes[0].shape[-1]==2 and axes[0].shape[1]>=8):
 +            from alphabet.axes_packed import pack_axes
@@ -437,6 +451,9 @@ index 3292a42..689c7f3 100644
 +        else:
 +            x,y = (axis[:,:8].reshape(-1,2) for axis in axes)
 +            poles = _axis_poles(x,y,_zoh(x),_zoh(y))
++    if hasattr(controller, "second_phi"):
++        collapsed = _late_rank_two(drive, poles, controller, collapse, promote)
++    elif drive.is_cuda and controller.linear:
 +        if export or previous is not None:
 +            from va_coherent_carry import scan
 +            empty=drive.new_empty(0,dtype=torch.float32)
@@ -453,7 +470,7 @@ index 3292a42..689c7f3 100644
          query = torch.stack(normalize(drive).chunk(2, -1), -1).unflatten(-2, (32, 2))
          x, y = (axis[:, :8].reshape(-1, 2) for axis in axes)
          ones = torch.stack((torch.ones_like(x[:, 0]), torch.zeros_like(x[:, 0])), -1)
-@@ -233,6 +388,8 @@ def _late_forward(block, source):
+@@ -233,6 +390,8 @@ def _late_forward(block, source):
          observed = late_fused(query, poles, controller(query, poles, 8),
                                controller.mode, drive.dtype == torch.bfloat16, promote)
          collapsed = collapse.collapse_grouped(observed)
@@ -462,7 +479,7 @@ index 3292a42..689c7f3 100644
      else:
          states = reference_readout(drive, *axes, promote=promote)
          active = controller.mode and (torch.is_grad_enabled() or torch.count_nonzero(controller.b_raw)
-@@ -241,7 +398,29 @@ def _late_forward(block, source):
+@@ -241,7 +400,29 @@ def _late_forward(block, source):
              states = _match_cpu(states, candidate(controller.mode), candidate(0))
          collapsed = torch.cat(collapse(states), -1)
      memory = block.memory_projection(collapsed.to(drive.dtype))
@@ -493,7 +510,7 @@ index 3292a42..689c7f3 100644
  
  
  def install(model, variant):
-@@ -251,10 +430,17 @@ def install(model, variant):
+@@ -251,10 +432,17 @@ def install(model, variant):
  
      # Dynamo guards the generated forward through the original module name.
      scan_stage._v8_early_scan = v3_even42._v8_early_scan = _early_scan
@@ -514,7 +531,7 @@ index 3292a42..689c7f3 100644
          old = "collapse.scan(" if transition else "block.path_collapse.scan("
          module = "self, collapse" if transition else "block, block.path_collapse"
          # Adapt the pinned forward directly, because its generated wrapper has no
-@@ -262,7 +448,8 @@ def install(model, variant):
+@@ -262,7 +450,8 @@ def install(model, variant):
          original = scan_stage.ComplexScanStage._forward_packed if transition else v3_even42._early_forward
          read = ("drive = self.pole_input_projection(source)" if transition else "drive = block.reader(source)")
          write = "self" if transition else "block"
@@ -524,7 +541,7 @@ index 3292a42..689c7f3 100644
          if transition:
              edits.extend((
                  ('if getattr(collapse, "fuse_scan", False) and not emit_descriptor:',
-@@ -272,12 +459,35 @@ def install(model, variant):
+@@ -272,12 +461,36 @@ def install(model, variant):
                   "descriptor = _v8_descriptor(self, pole_x, pole_y, drive) if emit_descriptor "
                   "else pole_x[0].new_empty((0,))"),
              ))
@@ -560,6 +577,7 @@ index 3292a42..689c7f3 100644
 +        for layer in model.modules():
 +            if isinstance(layer,SwiGLU):
 +                layer.use_fused_residual = os.environ.get("VA_V103_RESIDUAL","1")=="1"
++    model.bf16_stem_input = True
      model.suite_variant = variant
      return model
 diff --git a/h200/multihead/va_coherent_carry.py b/h200/multihead/va_coherent_carry.py
@@ -725,7 +743,7 @@ index 0000000..905e937
 +replay('VA-V10-Trig-ResInit',int(os.environ.get('VA_PROFILE_REPEATS','1')))
 diff --git a/h200/multihead/va_pass10_component.py b/h200/multihead/va_pass10_component.py
 new file mode 100644
-index 0000000..52483f0
+index 0000000..d1889d4
 --- /dev/null
 +++ b/h200/multihead/va_pass10_component.py
 @@ -0,0 +1,27 @@
@@ -754,7 +772,7 @@ index 0000000..52483f0
 +    print(json.dumps(dict(pixels=pixels,dtype=str(dtype),forward=f,adjoint=g)))
 +    assert f < (1e-4 if native else 1e-6) and g < 1e-6
 +
-+for pixels in (49,196,8193):
++for pixels in (49,196,4095,4096,8193,16383,16384,16385):
 +    for dtype in (torch.float32,torch.bfloat16): test(pixels,dtype)
 diff --git a/h200/multihead/va_pass10_pole_verify.py b/h200/multihead/va_pass10_pole_verify.py
 new file mode 100644
@@ -788,7 +806,7 @@ index 0000000..f67f659
 +    print(json.dumps(result),flush=True)
 diff --git a/h200/multihead/va_pass10_sanitize.py b/h200/multihead/va_pass10_sanitize.py
 new file mode 100644
-index 0000000..b03b5cd
+index 0000000..c8ad230
 --- /dev/null
 +++ b/h200/multihead/va_pass10_sanitize.py
 @@ -0,0 +1,51 @@
@@ -831,7 +849,7 @@ index 0000000..b03b5cd
 +        ep = torch.randn(lanes,62,device="cuda").mul_(.04).requires_grad_()
 +        fused_early(x,poles,c,inv,ep,crop,paired=True).float().mean().backward()
 +        assert all(t.grad.isfinite().all() for t in (x,poles,c,ep))
-+    field = torch.rand(4,8193,4,64,device="cuda",dtype=torch.bfloat16).requires_grad_()
++    field = torch.rand(4,16385,4,64,device="cuda",dtype=torch.bfloat16).requires_grad_()
 +    weights = torch.rand(60,128,device="cuda").mul_(.02).requires_grad_()
 +    readout(field,weights,1e-6,False,True,"polynomial_native").mean().backward()
 +    assert weights.grad.isfinite().all()
@@ -3652,10 +3670,10 @@ index 0000000..10f4328
 +late_fused.register_autograd(_backward_late, setup_context=_save_late)
 diff --git a/h200/multihead/va_v10_serial.cu b/h200/multihead/va_v10_serial.cu
 new file mode 100644
-index 0000000..723b314
+index 0000000..89dcac7
 --- /dev/null
 +++ b/h200/multihead/va_v10_serial.cu
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,855 @@
 +#define VA_V10_SERIAL_ONLY
 +#include "va_v10_quadrature.cu"
 +namespace {
@@ -3836,13 +3854,32 @@ index 0000000..723b314
 + return carry(c,mul(z,state)) + drive(c,mul(w,u));
 +}
 +__device__ C subgroup(C z,int index){return {__shfl_sync(__activemask(),z.x,index,8),__shfl_sync(__activemask(),z.y,index,8)};}
++// Exchange a pair of BF16 storage values with one shuffle. Keep the
++// full-width path for unrounded inputs and all arithmetic in float.
++template<bool BF16> __device__ C plane_shuffle(C value,int source){
++ if constexpr(BF16){
++  auto pair=__floats2bfloat162_rn(value.x,value.y);
++  auto result=__bfloat1622float2(__shfl_sync(__activemask(),pair,source,8));
++  return {result.x,result.y};
++ }else return subgroup(value,source);
++}
 +__device__ Query query_sum(Query g){
 + #pragma unroll
-+ for(int i=4;i;i/=2){g.a=g.a+subgroup(g.a,(threadIdx.x%8)^i);g.b=g.b+subgroup(g.b,(threadIdx.x%8)^i);}return g;
++ for(int i=4;i;i/=2){
++  const unsigned mask=__activemask();
++  g.a.x+=__shfl_xor_sync(mask,g.a.x,i,8);
++  g.a.y+=__shfl_xor_sync(mask,g.a.y,i,8);
++  g.b.x+=__shfl_xor_sync(mask,g.b.x,i,8);
++  g.b.y+=__shfl_xor_sync(mask,g.b.y,i,8);
++ }
++ return g;
 +}
 +__device__ void add_query(Query* p,Query g){add(&p->a,g.a);add(&p->b,g.b);}
 +template<int N,bool Late,bool Y,bool BF16,bool Fixed=false>
 +__global__ __launch_bounds__(128) void serial_forward(SerialArgs a){
++ // Traverse the producer's last tiles first for cache reuse.
++ const unsigned block=(Late && !Y)?blockIdx.x:gridDim.x-1-blockIdx.x;
++
 + if constexpr(Fixed){
 +   a.lanes = Late ? 256 : (N == 56 ? 32 : 64);
 +   a.paired = true;
@@ -3851,14 +3888,16 @@ index 0000000..723b314
 + }
 +
 + int linearBlock,direction;
-+ if constexpr(Y){linearBlock=blockIdx.x/4;int d=blockIdx.x%4;direction=(d%2)*2+d/2;}
-+ else if(a.paired){linearBlock=blockIdx.x/2;direction=blockIdx.x%2;}
-+ else{linearBlock=blockIdx.x/4;int d=blockIdx.x%4;direction=(d%2)*2+d/2;}
++ if constexpr(Y){linearBlock=block/4;int d=block%4;direction=(d%2)*2+d/2;}
++ else if(a.paired){linearBlock=block/2;direction=block%2;}
++ else{linearBlock=block/4;int d=block%4;direction=(d%2)*2+d/2;}
 +
 + if constexpr(Late)a.bf16=BF16;
 + const int t=linearBlock*blockDim.x+threadIdx.x,lane=t%a.lanes,line=t/a.lanes;
 + if(line>=a.batch*N)return;
-+ const int image=line/N,fixed=line%N,q=direction;
++ const int image=line/N,q=direction;
++ // Schedule mirrored columns together so the four paths reuse each physical query.
++ const int fixed=Fixed && Late && Y && (q&1)?N-1-line%N:line%N;
 + if constexpr(Y&&!Late)if(a.crop&&!(fixed&1))return;
 + const auto p=a.poles[lane*4+q]; const auto ctrl=a.controls[lane];
 + const Frame<float> phase{{cosf(ctrl.phi),sinf(ctrl.phi)},cosf(ctrl.d),sinf(ctrl.d)};
@@ -3943,6 +3982,9 @@ index 0000000..723b314
 +}
 +template<int N,bool Late,bool Y,bool BF16,bool Tiled=false,bool Fixed=false,int Export=-1>
 +__device__ __forceinline__ void reverse_axis(SerialArgs a){
++ // Traverse the producer's last tiles first for cache reuse.
++ const unsigned block=Y?blockIdx.x:gridDim.x-1-blockIdx.x;
++
 + if constexpr(Fixed){
 +   a.lanes = Late ? 256 : (N == 56 ? 32 : 64);
 +   a.paired = true;
@@ -3951,9 +3993,9 @@ index 0000000..723b314
 + }
 +
 + int linearBlock,direction;
-+ if constexpr(Y){linearBlock=blockIdx.x/4;int d=blockIdx.x%4;direction=(d%2)*2+d/2;}
-+ else if(a.paired){linearBlock=blockIdx.x/2;direction=blockIdx.x%2;}
-+ else{linearBlock=blockIdx.x/4;int d=blockIdx.x%4;direction=(d%2)*2+d/2;}
++ if constexpr(Y){linearBlock=block/4;int d=block%4;direction=(d%2)*2+d/2;}
++ else if(a.paired){linearBlock=block/2;direction=block%2;}
++ else{linearBlock=block/4;int d=block%4;direction=(d%2)*2+d/2;}
 +
 + if constexpr(Late)a.bf16=BF16;
 + int t=linearBlock*blockDim.x+threadIdx.x,lane=t%a.lanes,line=t/a.lanes;
@@ -3963,18 +4005,18 @@ index 0000000..723b314
 + constexpr bool QueryPair=Fixed && Tiled && Late && N<=14 && N%2==0 && !Y;
 + if constexpr(Horizontal || QueryPair){
 +  direction=(threadIdx.x/16)%2;
-+  lane=(blockIdx.x%(a.lanes/16))*16+threadIdx.x%16;
-+  line=(blockIdx.x/(a.lanes/16))*4+threadIdx.x/32;
++  lane=(block%(a.lanes/16))*16+threadIdx.x%16;
++  line=(block/(a.lanes/16))*4+threadIdx.x/32;
 + }
 + if constexpr(Fold && Y){
-+  direction=blockIdx.x%2+2*((threadIdx.x/16)%2);
-+  lane=((blockIdx.x/2)%(a.lanes/16))*16+threadIdx.x%16;
-+  line=(blockIdx.x/(a.lanes/8))*4+threadIdx.x/32;
++  direction=block%2+2*((threadIdx.x/16)%2);
++  lane=((block/2)%(a.lanes/16))*16+threadIdx.x%16;
++  line=(block/(a.lanes/8))*4+threadIdx.x/32;
 + }
 + if constexpr(Fixed && !Late && Y && Tiled) {
 +  if(a.crop){
 +   // Place both active lines in each half-CTA, retaining two partial rows.
-+   line=(Fold?blockIdx.x/(a.lanes/8):linearBlock/(a.lanes/32))*8+2*(threadIdx.x/32)+1;
++   line=(Fold?block/(a.lanes/8):linearBlock/(a.lanes/32))*8+2*(threadIdx.x/32)+1;
 +  }
 + }
 + if(line>=a.batch*N)return;
@@ -4010,7 +4052,7 @@ index 0000000..723b314
 +  #pragma unroll
 +  for(int row=0;row<N;row++){C u=(Fold&&N%2==0)?drives[(row<N/2?row:N-1-row)*128+(threadIdx.x^(row<N/2?0:16))]:a.x[x_index<N>(a,q,image,row,fixed,lane)];state=next_serial(u,state,p.y,p.wy,ctrl,phase);replay[row]=state;}
 + }
-+ constexpr int ReverseUnroll=Replay?N:(Fixed && !Late ? 4 : 1);
++ constexpr int ReverseUnroll=(Replay || (QueryPair && Export!=2))?N:(Fixed && !Late ? 4 : 1);
 +
 + // Export==3 requests four-step Early history reconstruction.
 + constexpr bool CanSegment=Fixed && !Late && Y && N%4==0 && Export==3;
@@ -4027,8 +4069,8 @@ index 0000000..723b314
 +   const int pixels=a.batch*N*N, i=(entry+1)/3, j=(entry+1)%3;
 +   const C plane=read_observed(la,observation_index(entry&3,pixel,q,head,pixels,la.heads));
 +   C v[3]; float norm; observe_query(query,la.bf16,v,norm);
-+   const C up=quantize(subgroup(plane,i)*2.f,la.bf16);
-+   const C tail=subgroup(plane,3);
++   const C up=quantize(plane_shuffle<BF16>(plane,i)*2.f,la.bf16);
++   const C tail=plane_shuffle<BF16>(plane,3);
 +   seed=mul(up,v[j].conj());
 +   if(entry==4)seed=seed+tail;
 +   seed=quantize(seed,la.bf16);
@@ -4039,7 +4081,7 @@ index 0000000..723b314
 +   const C pair=dv+subgroup(dv,entry^6);
 +   local.a=pair+subgroup(dv,3);
 +   local.b=subgroup(dv,4)+subgroup(pair,1);
-+   const C gy0=plane,gy1=subgroup(plane,1),gy2=subgroup(plane,2);
++   const C gy0=plane,gy1=plane_shuffle<BF16>(plane,1),gy2=plane_shuffle<BF16>(plane,2);
 +   if constexpr(Fold)if(step==N/2-1)__syncwarp();
 +   if(entry==0){
 +    const float dn=round_scalar((-gy0.dot(v[0])-gy1.dot(v[1]))-gy2.dot(v[2]),la.bf16);
@@ -4198,7 +4240,8 @@ index 0000000..723b314
 +}
 +
 +template<int N,bool Late,bool Y,bool BF16,bool Tiled=false,bool Fixed=false,int Export=-1>
-+__global__ __launch_bounds__(128) void serial_backward(const __grid_constant__ SerialArgs args){
++// Limit registers on paired even sweeps where a full replay or folded query is live.
++__global__ __launch_bounds__(128, (Fixed && Late && N%2==0 && Export!=2) ? (Y?5:8) : 4) void serial_backward(const __grid_constant__ SerialArgs args){
 + reverse_axis<N,Late,Y,BF16,Tiled,Fixed,Export>(args);
 +}
 +template<int N,bool Fixed=false> __global__ void serial_drive_reduce(SerialArgs a){
@@ -4315,7 +4358,7 @@ index 0000000..723b314
 +
 +template<int N,bool Crop,bool Compact=false> __global__ __launch_bounds__(128) void serial_collapse_adjoint_all(SerialArgs a){
 + if constexpr(Compact){a.lanes=N==56?32:64;a.crop=Crop;a.bf16=true;}
-+ constexpr int M=Crop?N/2:N;int t=blockIdx.x*blockDim.x+threadIdx.x,lane=t%a.lanes,line=t/a.lanes;
++ constexpr int M=Crop?N/2:N;int t=(gridDim.x-1-blockIdx.x)*blockDim.x+threadIdx.x,lane=t%a.lanes,line=t/a.lanes;
 + if(line>=a.batch*M)return;int image=line/M,x=line%M;
 + EarlyPartial grads[4]{};const auto ep=a.ep[lane]; // Cache invariant coefficients across the axial line.
 + #pragma unroll 1
@@ -4352,7 +4395,10 @@ index 0000000..723b314
 +
 +__global__ void serial_collapse_reduce(SerialArgs a,int m){
 + int lane=blockIdx.x*32+threadIdx.x,field=blockIdx.y;float sum=0;__shared__ float part[8][32];
-+ if(lane<a.lanes)for(int row=threadIdx.y;row<a.batch*m;row+=8)sum+=a.epartial[(field*a.batch*m+row)*a.lanes+lane];
++ if(lane<a.lanes){
++  #pragma unroll 8
++  for(int row=threadIdx.y;row<a.batch*m;row+=8)sum+=a.epartial[(field*a.batch*m+row)*a.lanes+lane];
++ }
 + part[threadIdx.y][threadIdx.x]=sum;__syncthreads();
 + if(threadIdx.y==0&&lane<a.lanes){
 +  #pragma unroll
@@ -5100,14 +5146,19 @@ index 0000000..38e0c21
 +extern "C" int alphabet_v12_adamw_capacity(){return Count;}
 diff --git a/h200/multihead/va_v12_optimizer.py b/h200/multihead/va_v12_optimizer.py
 new file mode 100644
-index 0000000..a994622
+index 0000000..b58d57e
 --- /dev/null
 +++ b/h200/multihead/va_v12_optimizer.py
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,84 @@
 +"""AdamW with unchanged FP32 states and hoisted double-precision bias corrections."""
 +import ctypes,os
 +from functools import lru_cache
 +import torch
++
++# PyTorch renamed this predicate. Concrete optimizer tensors have fixed strides.
++_dense = getattr(torch._prims_common, "is_non_overlapping_and_dense", None)
++if _dense is None:
++ _dense = torch._prims_common.is_non_overlapping_and_dense_or_false
 +
 +@lru_cache(None)
 +def library():
@@ -5140,7 +5191,7 @@ index 0000000..a994622
 +   if group['lr'].dtype!=torch.float32 or group['lr'].numel()!=1:return super().step()
 +   for p in group['params']:
 +    if p.grad is None:continue
-+    if p.device.type!='cuda' or p.device!=group['lr'].device or p.dtype!=torch.float32 or p.grad.dtype!=torch.float32 or p.grad.is_sparse or not p.numel() or not torch._prims_common.is_non_overlapping_and_dense(p):return super().step()
++    if p.device.type!='cuda' or p.device!=group['lr'].device or p.dtype!=torch.float32 or p.grad.dtype!=torch.float32 or p.grad.is_sparse or not p.numel() or not _dense(p):return super().step()
 +    state=self.state[p]
 +    if 'step' in state and (state['step'].device!=p.device or state['step'].dtype!=torch.float32 or any(state[k].stride()!=p.stride() or state[k].dtype!=torch.float32 or state[k].device!=p.device for k in ('exp_avg','exp_avg_sq'))):return super().step()
 +  # Coalesce only groups with identical moment and denominator rules.
@@ -5202,10 +5253,10 @@ index 0000000..812368c
 +spills=sum(bool(x['spill_store_bytes'] or x['spill_load_bytes']) for x in rows);print(json.dumps(dict(entries=len(rows),spilling_entries=spills)),flush=True);assert not spills
 diff --git a/h200/multihead/va_v12_pole_fused.py b/h200/multihead/va_v12_pole_fused.py
 new file mode 100644
-index 0000000..2af5d28
+index 0000000..d7070fc
 --- /dev/null
 +++ b/h200/multihead/va_v12_pole_fused.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +"""Joint pole input and weight adjoints with shared BF16 operand loads."""
 +import torch,triton
 +import triton.language as tl
@@ -5214,7 +5265,8 @@ index 0000000..2af5d28
 +
 +@triton.jit
 +def joint_partial(X,D,W,Y,P,ROWS:tl.constexpr,SPLIT:tl.constexpr,TILES:tl.constexpr,BLOCK:tl.constexpr=32):
-+ part=tl.program_id(0);group=tl.program_id(1);channel=tl.arange(0,64);k=tl.arange(0,BLOCK)
++ # Visit all four paths of a row tile together, from the producer tail.
++ part=TILES-1-tl.program_id(1);group=3-tl.program_id(0);channel=tl.arange(0,64);k=tl.arange(0,BLOCK)
 + if 4*ROWS*64 >= 2**31:
 +  group=group.to(tl.int64)
 +  part=part.to(tl.int64)
@@ -5245,7 +5297,7 @@ index 0000000..2af5d28
 + def launch(split):
 +  tiles=triton.cdiv(rows,split)
 +  partial=torch.empty((4,tiles,64,64),device=x.device,dtype=torch.float32)
-+  joint_partial[(tiles,4)](x,dy,weight,dx,partial,rows,split,tiles,block,num_warps=warps,num_stages=2)
++  joint_partial[(4,tiles)](x,dy,weight,dx,partial,rows,split,tiles,block,num_warps=warps,num_stages=2)
 +  weight_reduce[(64,4)](partial,dw,tiles,min(256,triton.next_power_of_2(tiles)),num_warps=4)
 + launch(choose("pole_joint",(x,dy,weight),plans,launch))
 + return dx,dw
@@ -5909,7 +5961,7 @@ index 0000000..619fb24
 +def backward(ctx,g):return rotate_grad(*ctx.saved_tensors,g)
 +rotate.register_autograd(backward,setup_context=save)
 diff --git a/src/alphabet/bdg_nambu_readout.cu b/src/alphabet/bdg_nambu_readout.cu
-index e514c1b..6394d94 100644
+index e514c1b..d79ad62 100644
 --- a/src/alphabet/bdg_nambu_readout.cu
 +++ b/src/alphabet/bdg_nambu_readout.cu
 @@ -17,7 +17,7 @@ constexpr int normal = 16;
@@ -5964,7 +6016,7 @@ index e514c1b..6394d94 100644
  template<bool BdG>
  __device__ __forceinline__ void quadratic(const Complex (&z)[directions], const float* w,
                                             Complex& nr, Complex& an) {
-@@ -217,9 +231,9 @@ __device__ __forceinline__ UnifiedMeasurement measure_unified(
+@@ -217,11 +231,11 @@ __device__ __forceinline__ UnifiedMeasurement measure_unified(
      return {value, inverse, sqrtf(power), rsqrtf(1.0f + mean(dot(value, value)))};
  }
  
@@ -5974,8 +6026,11 @@ index e514c1b..6394d94 100644
 -                                        float epsilon, float* y, Exchange& input) {
 +                                        float epsilon, Output* y, Exchange& input) {
      int p = threadIdx.x % poles, g = threadIdx.x / poles;
-     int pixel = blockIdx.x;
+-    int pixel = blockIdx.x;
++    int pixel = radius == Radius::Polynomial ? pixels - 1 - blockIdx.x : blockIdx.x;
      const float* w = weights + threadIdx.x;
+     Complex z[directions];
+     load_field(x, pixel, pixels, g, p, grouped, z, input);
 @@ -239,7 +253,12 @@ __device__ __forceinline__ void forward(const T* x, const float* weights, int pi
          value = scale(measurement.value, measurement.rms * measurement.soft);
      } else {
@@ -6020,19 +6075,23 @@ index e514c1b..6394d94 100644
                                           int pixels, int grouped, float epsilon, T* dx,
                                           float* partial, Exchange& input, Exchange& grad) {
      constexpr int coordinates = Unified ? unified_coordinates : BdG ? bdg_coordinates :
-@@ -323,8 +344,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -323,8 +344,13 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
      int p = threadIdx.x % poles, g = threadIdx.x / poles;
      const float* w = weights + threadIdx.x;
      float sums[coordinates] = {};
 -    int first = blockIdx.x * tile_pixels;
 -    int last = min(pixels, first + tile_pixels);
-+    int tile = radius == Radius::Polynomial && pixels >= 8192 ? 32 : tile_pixels;
++    // Amortize the 60-coordinate partial across more pixels as parallelism
++    // grows. Keep the host allocation and this partition in lockstep.
++    int tile = tile_pixels;
++    if constexpr (radius == Radius::Polynomial)
++        tile = pixels >= 16384 ? 64 : pixels >= 4096 ? 32 : tile_pixels;
 +    int first = blockIdx.x * tile;
 +    int last = min(pixels, first + tile);
      for (int pixel = first; pixel < last; ++pixel) {
          Complex z[directions], dz[directions];
          load_field(x, pixel, pixels, g, p, grouped, z, input);
-@@ -359,6 +381,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -359,6 +385,9 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                  d_power = 0.5f * ((n.rms > 0 ? __fdividef(coupling * n.soft, 2.0f * n.rms) : 0.0f)
                                    - n.inv_power * d_normalized_power);
                  dq = scale(dn, n.inv_power);
@@ -6042,7 +6101,7 @@ index e514c1b..6394d94 100644
              } else {
                  float inverse = inverse_radius<radius>(z, epsilon);
                  float coupling = dot(upstream, nr);
-@@ -381,6 +406,32 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -381,6 +410,32 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                      dz[i] = add(dz[i], mul(weight(w, conjugate+i, conjugate+4+i), conj(upstream)));
                  }
              }
@@ -6075,7 +6134,7 @@ index e514c1b..6394d94 100644
              #pragma unroll
              for (int i = 0; i < directions; ++i) {
                  #pragma unroll
-@@ -404,6 +455,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -404,6 +459,7 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
                      dz[j] = add(dz[j], mul(conj(c), z[i]));
                  }
              }
@@ -6083,7 +6142,7 @@ index e514c1b..6394d94 100644
              if constexpr (BdG) {
                  #pragma unroll
                  for (int i = 0; i < directions; ++i)
-@@ -431,22 +483,26 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -431,22 +487,26 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
              grad.store(d, g, p, dz[d]);
          }
  
@@ -6118,7 +6177,7 @@ index e514c1b..6394d94 100644
          }
          int plane = grouped ? poles : modes;
          #pragma unroll
-@@ -456,8 +512,6 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
+@@ -456,8 +516,6 @@ __device__ __forceinline__ void backward(const T* x, const float* weights, const
              dx[offset] = store_scalar<T>(result.re);
              dx[offset + plane] = store_scalar<T>(result.im);
          }
@@ -6127,7 +6186,7 @@ index e514c1b..6394d94 100644
      }
      float* out = partial + blockIdx.x * coordinates * modes + threadIdx.x;
      #pragma unroll
-@@ -497,6 +551,23 @@ ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_rayleigh, Rayleigh)
+@@ -497,6 +555,33 @@ ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_rayleigh, Rayleigh)
  ENTRYPOINTS(__nv_bfloat16, bf16, false, false, false, lean_rms, Rms)
  ENTRYPOINTS(__nv_bfloat16, bf16, false, true, false, su11_rms, Rms)
  
@@ -6141,11 +6200,21 @@ index e514c1b..6394d94 100644
 +}
 +
 +extern "C" __global__ void bdg_backward_su11_polynomial_native_bf16(
-+    const __nv_bfloat16* x, const float* w, const __nv_bfloat16* dy, int pixels, int grouped,
-+    float epsilon, __nv_bfloat16* dx, float* partial) {
++    const __nv_bfloat16* __restrict__ x, const float* __restrict__ w, const __nv_bfloat16* __restrict__ dy, int pixels, int grouped,
++    float epsilon, __nv_bfloat16* __restrict__ dx, float* __restrict__ partial) {
 +    __shared__ Exchange input, grad;
 +    backward<__nv_bfloat16, false, true, false, Radius::Polynomial>(
 +        x,w,dy,pixels,grouped,epsilon,dx,partial,input,grad);
++}
++
++// Fix the field layout at compilation when the four paths are grouped.
++// The generic entry above still handles ungrouped input.
++extern "C" __global__ void bdg_backward_su11_polynomial_grouped_native_bf16(
++    const __nv_bfloat16* __restrict__ x, const float* __restrict__ w, const __nv_bfloat16* __restrict__ dy, int pixels, int grouped,
++    float epsilon, __nv_bfloat16* __restrict__ dx, float* __restrict__ partial) {
++    __shared__ Exchange input, grad;
++    backward<__nv_bfloat16, false, true, false, Radius::Polynomial>(
++        x,w,dy,pixels,1,epsilon,dx,partial,input,grad);
 +}
 +
  // Each warp owns 32 consecutive coordinates and a fixed subset of the
@@ -6210,7 +6279,7 @@ index 75294d8..21019dc 100644
 +    def collapse_grouped(self, paths):
 +        return self.from_pole_mixed(self._mix_paths_grouped(paths), grouped=True)
 diff --git a/src/alphabet/bdg_nambu_readout_fast.py b/src/alphabet/bdg_nambu_readout_fast.py
-index c01201d..63e79e3 100644
+index c01201d..98ada6c 100644
 --- a/src/alphabet/bdg_nambu_readout_fast.py
 +++ b/src/alphabet/bdg_nambu_readout_fast.py
 @@ -62,7 +62,7 @@ def readout(source: Tensor, weights: Tensor, epsilon: float, use_bdg: bool,
@@ -6222,16 +6291,24 @@ index c01201d..63e79e3 100644
  
  
  @custom_op("alphabet::bdg_nambu_readout_backward", mutates_args=(), device_types="cuda")
-@@ -70,7 +70,8 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float, use_b
+@@ -70,9 +70,15 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float, use_b
                grouped: bool, norm_mode: str) -> tuple[Tensor, Tensor]:
      dx, dw = _fake_backward(source, weights, dy, epsilon, use_bdg, grouped, norm_mode)
      pixels = dy.numel() // (2 * _MODES)
 -    tiles = (pixels + _TILE_PIXELS - 1) // _TILE_PIXELS
-+    tile = 32 if norm_mode in ("polynomial", "polynomial_native") and pixels >= 8192 else _TILE_PIXELS
++    tile = _TILE_PIXELS
++    if norm_mode in ("polynomial", "polynomial_native"):
++        tile = 64 if pixels >= 16384 else 32 if pixels >= 4096 else _TILE_PIXELS
 +    tiles = (pixels + tile - 1) // tile
      partials = weights.new_empty((tiles, weights.numel()))
-     _launch(_kernel("backward", source, weights, use_bdg, norm_mode), source, tiles, _MODES,
+-    _launch(_kernel("backward", source, weights, use_bdg, norm_mode), source, tiles, _MODES,
++    name = _kernel("backward", source, weights, use_bdg, norm_mode)
++    if grouped and name == "bdg_backward_su11_polynomial_native_bf16":
++        name = "bdg_backward_su11_polynomial_grouped_native_bf16"
++    _launch(name, source, tiles, _MODES,
              (source, weights, dy.contiguous(), pixels, grouped, epsilon, dx, partials))
+     _launch("bdg_reduce", source, weights.numel() // 32, 256,
+             (partials, tiles, weights.numel(), dw))
 diff --git a/src/alphabet/capture_safe_orthogonal.py b/src/alphabet/capture_safe_orthogonal.py
 index e133ef6..47ba3d8 100644
 --- a/src/alphabet/capture_safe_orthogonal.py
@@ -6253,10 +6330,10 @@ index e133ef6..47ba3d8 100644
  
 diff --git a/src/alphabet/dual_input.py b/src/alphabet/dual_input.py
 new file mode 100644
-index 0000000..743d53e
+index 0000000..94fa007
 --- /dev/null
 +++ b/src/alphabet/dual_input.py
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,95 @@
 +"""Reader and context normalization over a shared BF16 input row."""
 +import torch
 +import triton
@@ -6268,7 +6345,7 @@ index 0000000..743d53e
 +
 +@triton.jit
 +def _dual_norm(x,w,y,z,inv,rows,W:tl.constexpr,C:tl.constexpr,R:tl.constexpr,eps:tl.constexpr):
-+    row=tl.program_id(0)*R+tl.arange(0,R)
++    row=(tl.num_programs(0)-1-tl.program_id(0))*R+tl.arange(0,R)
 +    col=tl.arange(0,C)
 +    idx=row[:,None]*W+col[None,:]
 +    mask=(row[:,None]<rows)&(col[None,:]<W)
@@ -6328,13 +6405,16 @@ index 0000000..743d53e
 +    width=x.shape[-1]
 +    rows=x.numel()//width
 +    cols=triton.next_power_of_2(width)
-+    tile=min(16,1024//cols)
++    # Halve the reduction tile with the warp count so each thread
++    # still owns at most eight elements on wider feature maps.
++    warps=2 if cols>=128 else 4
++    tile=max(1,min(16,256*warps//cols))
 +    ctas=min(_vec_sms(x.device.index)*8,triton.cdiv(rows,tile))
 +    dx=torch.empty_like(x)
 +    partial=x.new_empty((ctas,width),dtype=torch.float32)
 +    wrap_triton(_dual_vjp)[(ctas,)](
 +        x,w,inv,dy.contiguous(),dz.contiguous(),skip.contiguous(),dx,partial,rows,width,
-+        cols,tile,num_warps=4,enable_fp_fusion=False)
++        cols,tile,num_warps=warps,enable_fp_fusion=False)
 +    return dx,partial.sum(0).to(w.dtype)
 +
 +
@@ -6350,9 +6430,27 @@ index 0000000..743d53e
 +        dx,dw=dual_vjp(*ctx.saved_tensors,dy,dz,skip)
 +        return dx,dw,None
 diff --git a/src/alphabet/factorized_reader_kernels.py b/src/alphabet/factorized_reader_kernels.py
-index b9178fe..b5443be 100644
+index b9178fe..90297da 100644
 --- a/src/alphabet/factorized_reader_kernels.py
 +++ b/src/alphabet/factorized_reader_kernels.py
+@@ -287,7 +287,7 @@ __device__ __forceinline__ void sliding_spatial(
+     const int xtiles = (width + Columns * Warps - 1) / (Columns * Warps);
+     const int y0 = blockIdx.y / xtiles * Rows;
+     const int x0 = (blockIdx.y % xtiles * Warps + threadIdx.x / 32) * Columns;
+-    const long long base = static_cast<long long>(blockIdx.z) * height * width;
++    const long long base = static_cast<long long>(gridDim.z - 1 - blockIdx.z) * height * width;
+     __shared__ V filters[2][R][3][3][32];
+     V resident[RegisterFilters ? 2 : 1][R][3][3];
+     if constexpr (!RegisterFilters) {
+@@ -460,7 +460,7 @@ __device__ __forceinline__ void direct_spatial(
+     const int y0 = blockIdx.y / xtiles * 2;
+     const int x0 = (blockIdx.y % xtiles * 4 + threadIdx.x / 32) * READER_COLUMNS;
+     if (mode >= modes) return;
+-    const long long base = static_cast<long long>(blockIdx.z) * height * width;
++    const long long base = static_cast<long long>(gridDim.z - 1 - blockIdx.z) * height * width;
+     for (int y = y0; y < y0 + 2 && y < height; ++y) {
+         for (int x = x0; x < x0 + READER_COLUMNS && x < width; ++x) {
+             const long long pixel = base + y * width + x;
 @@ -855,7 +855,7 @@ struct FilterStrides {
  template <class P, class S, class N, bool Backward>
  __device__ void gram_normalize(
@@ -6410,18 +6508,22 @@ index b9178fe..b5443be 100644
  }
  """
  
-@@ -1527,6 +1535,10 @@ def _regslide_candidate(
+@@ -1527,6 +1535,14 @@ def _regslide_candidate(
  ) -> tuple[_VectorLaunch, _CudaModule] | None:
      mode = _reader_mode()
      vec = _REGSLIDE_VECTORS.get(mode, {}).get(op)
-+    # A full vector warp can keep a single short strip in registers.
-+    if (mode == "off" and op == "forward" and projected.shape[2] <= _reader_columns(projected.shape[2])
++    # One vector warp can span either a short strip or several column
++    # tiles without another halo load. Keep two-tile strips on the floor.
++    width = projected.shape[2]
++    columns = _reader_columns(width)
++    if (mode == "off" and op == "forward"
++            and (width <= columns or 2 * columns < width <= 2 * _WARP_SIZE)
 +            and real.shape[0] % (2 * _WARP_SIZE) == 0 and real.shape[1] == _STATIC_RANK_LIMIT):
 +        vec = 2
      if vec is None or not _reader_auto(projected, real, grad, strict=strict, force_search=True):
          return None
      modes, rank, _, _ = real.shape
-@@ -1578,14 +1590,14 @@ def _reader_floor_dinput(
+@@ -1578,14 +1594,14 @@ def _reader_floor_dinput(
  
  
  def _reader_spatial_plan(
@@ -6438,7 +6540,18 @@ index b9178fe..b5443be 100644
      if candidate is not None:
          return candidate
      if backward and _reader_gradient_mode() == "wide_input_gradient" and _reader_auto(
-@@ -1795,6 +1807,9 @@ def _reader_weight_plan(
+@@ -1712,7 +1728,9 @@ def _reader_weight_variant(
+     geometry, vec, _, _ = baseline
+     height, rank = projected.shape[1], real.shape[1]
+     if (
+-        _reader_mode() != "off" and vec == 1
++        (_reader_mode() != "off" or (not compact and rank == _STATIC_RANK_LIMIT
++                                      and projected.shape[2] <= 2 * spatial.columns))
++        and vec == 1
+         and (geometry[0] < rank or geometry[1] < height)
+         and _reader_tall_rows(height) >= geometry[1]
+     ):
+@@ -1795,6 +1813,9 @@ def _reader_weight_plan(
          props.total_memory, sms, stride, max(resident, 1) * weight_warps * _WARP_SIZE,
      )
      workers = min(available, workers, limit)
@@ -6448,7 +6561,7 @@ index b9178fe..b5443be 100644
      if wide is None and workers >= _WEIGHT_PARALLEL_REDUCTION_WORKERS:
          return _WeightLaunch((ctas, workers, rank_tiles), weight_warps, "dweight_reduce_parallel",
                               _WARP_SIZE, module, operation)
-@@ -1865,6 +1880,7 @@ def _launch_reader_cuda(
+@@ -1865,6 +1886,7 @@ def _launch_reader_cuda(
  
  def _launch_gram_normalize(
      point: Tensor, spatial: Tensor, gradient: Tensor | None, eps: float, out_dtype: torch.dtype,
@@ -6456,7 +6569,7 @@ index b9178fe..b5443be 100644
  ) -> Tensor | tuple[Tensor, Tensor]:
      modes, rank, channels = point.shape
      kernel = spatial.shape[-1]
-@@ -1876,17 +1892,18 @@ def _launch_gram_normalize(
+@@ -1876,17 +1898,18 @@ def _launch_gram_normalize(
          )
          stream = _reader_stream(module, point.device)
          grid = (modes, 1, 1)
@@ -6479,7 +6592,7 @@ index b9178fe..b5443be 100644
          )
          return dp, ds
  
-@@ -2065,17 +2082,24 @@ def _packed_spatial_backward(
+@@ -2065,17 +2088,24 @@ def _packed_spatial_backward(
                  (partial, weight_grad), (modes, rank, plan.grid[1]), stream=stream,
              )
              del partial
@@ -6515,7 +6628,7 @@ index b9178fe..b5443be 100644
          return grad_projected, weight_grad
  
      return _spatial_reference_backward(
-@@ -2134,3 +2158,36 @@ def real_packed_spatial(
+@@ -2134,3 +2164,36 @@ def real_packed_spatial(
              projected.contiguous(), real.contiguous(), imag.contiguous(), strict_complex=False,
          )
      return _spatial_reference(projected, real, imag, strict_complex=False)
@@ -6552,6 +6665,44 @@ index b9178fe..b5443be 100644
 +
 +
 +pack_filters.register_autograd(_pack_backward,setup_context=_pack_save)
+diff --git a/src/alphabet/fused_stem_ops.py b/src/alphabet/fused_stem_ops.py
+index 734ee42..78e3076 100644
+--- a/src/alphabet/fused_stem_ops.py
++++ b/src/alphabet/fused_stem_ops.py
+@@ -961,7 +961,8 @@ def stem_conv_tensor_stages(  # noqa: ANN201, C901, PLR0915
+     k = tl.arange(0, K)
+     c = tl.arange(0, CO)
+     m = tl.arange(0, M)
+-    worker = tl.program_id(0)
++    # Start near the end of the freshly staged image tensor.
++    worker = tl.program_id(0) if BWD else tl.num_programs(0) - 1 - tl.program_id(0)
+     weights = tl.load(KERNEL + k[:, None] * CO + c[None, :], k[:, None] < 9 * CI, 0)
+     gamma = tl.load(G + c)
+     beta = tl.load(B + c)
+diff --git a/src/alphabet/grouped_pole_gemm.py b/src/alphabet/grouped_pole_gemm.py
+index be1bde4..33d8930 100644
+--- a/src/alphabet/grouped_pole_gemm.py
++++ b/src/alphabet/grouped_pole_gemm.py
+@@ -18,8 +18,8 @@ def _pole_residual_kernel(x, weight, out, rows: tl.constexpr, xs0: tl.constexpr,
+                           xs1: tl.constexpr, xs2: tl.constexpr, ws0: tl.constexpr,
+                           ws1: tl.constexpr, ws2: tl.constexpr, os0: tl.constexpr,
+                           os1: tl.constexpr, os2: tl.constexpr, tile: tl.constexpr):
+-    row = tl.program_id(0) * tile + tl.arange(0, tile)
+-    group = tl.program_id(1)
++    row = tl.program_id(1) * tile + tl.arange(0, tile)
++    group = tl.program_id(0)
+     mode = tl.arange(0, 64)
+     if (3 * xs0 + (rows + tile - 1) * xs1 + 63 * xs2 >= 2**31
+             or 3 * os0 + (rows + tile - 1) * os1 + 63 * os2 >= 2**31):
+@@ -45,7 +45,7 @@ def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: boo
+     # The adjoint changes input precision and writes mode-major output. Cache residency
+     # decides whether a larger tile amortizes the extra input traffic.
+     tile = pole_row_tile(groups, rows, width, mode_major, x.dtype == torch.bfloat16, sms, l2_bytes)
+-    wrap_triton(_pole_residual_kernel)[(triton.cdiv(rows, tile), groups)](
++    wrap_triton(_pole_residual_kernel)[(groups, triton.cdiv(rows, tile))](
+         x, weight, result, rows, *x.stride(), *weight.stride(), *result.stride(),
+         tile, num_warps=4,
+     )
 diff --git a/src/alphabet/memory_backbone.py b/src/alphabet/memory_backbone.py
 index 95f42ac..e736f07 100644
 --- a/src/alphabet/memory_backbone.py
@@ -6654,7 +6805,7 @@ index 03992c7..c586650 100644
                            and states.dtype == torch.bfloat16
 diff --git a/src/alphabet/project_swiglu.py b/src/alphabet/project_swiglu.py
 new file mode 100644
-index 0000000..8a02f5a
+index 0000000..48c239b
 --- /dev/null
 +++ b/src/alphabet/project_swiglu.py
 @@ -0,0 +1,155 @@
@@ -6748,7 +6899,7 @@ index 0000000..8a02f5a
 +@triton.jit
 +def _residual_projection(x,w,skip,out,rows,D:tl.constexpr,H:tl.constexpr,
 +                         M:tl.constexpr,N:tl.constexpr,K:tl.constexpr):
-+    row=tl.program_id(0)*M+tl.arange(0,M)
++    row=(tl.num_programs(0)-1-tl.program_id(0))*M+tl.arange(0,M)
 +    col=tl.program_id(1)*N+tl.arange(0,N)
 +    dot=tl.full((M,N),0.,tl.float32)
 +    for start in range(0,H,K):
@@ -6991,9 +7142,18 @@ index 98bfc2d..66e24ed 100644
      )
      dw = partial.sum(0).to(weight.dtype) if need_dw else weight.new_empty((0,))
 diff --git a/src/alphabet/training_compiler.py b/src/alphabet/training_compiler.py
-index 34553f1..5cb9500 100644
+index 34553f1..6ddd46b 100644
 --- a/src/alphabet/training_compiler.py
 +++ b/src/alphabet/training_compiler.py
+@@ -17,7 +17,7 @@ from torch.optim.optimizer import _global_optimizer_post_hooks, _global_optimize
+ from torch.utils._pytree import tree_map_only
+ 
+ from .capture_safe_orthogonal import prepare_capture_safe_orthogonal_
+-from .fixed_graph import FixedGraph, check_slot, compile_fixed, generation
++from .fixed_graph import FixedGraph, check_slot, compile_fixed, generation, signature
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable, Iterator
 @@ -205,8 +205,16 @@ def _adamw_settings(group: dict) -> dict:
  
  
@@ -7012,6 +7172,66 @@ index 34553f1..5cb9500 100644
          and not hasattr(optimizer, "grad_scale")
          and not hasattr(optimizer, "found_inf")
          and not optimizer._optimizer_step_pre_hooks  # noqa: SLF001
+@@ -388,7 +396,7 @@ class FullTrainingCudaGraph(FixedGraph):
+ 
+     def __init__(
+         self, model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
+-        step: Callable[[tuple[torch.Tensor, ...]], Any],
++        step: Callable[[tuple[torch.Tensor, ...]], Any], *, stage_bf16: bool = False,
+     ) -> None:
+         super().__init__(batch[0])
+         parameters = tuple(model.parameters())
+@@ -406,9 +414,18 @@ class FullTrainingCudaGraph(FixedGraph):
+         self.model = model
+         self.optimizer = optimizer
+         self._lock = Lock()
++        # An explicitly opted-in BF16 stem consumes rounded images first.
++        # Fuse that conversion into the existing copy on every replay while
++        # validating the caller's original shape, dtype, device and strides.
++        self._source_signatures = tuple(signature(t) for t in batch)
++        if stage_bf16 and batch[0].dtype != torch.float32:
++            raise ValueError("BF16 staging requires FP32 source images")
+         self.batch = tuple(
+-            torch.empty_strided(t.shape, t.stride(), device=t.device, dtype=t.dtype).copy_(t)
+-            for t in batch
++            torch.empty_strided(
++                t.shape, t.stride(), device=t.device,
++                dtype=torch.bfloat16 if stage_bf16 and i == 0 else t.dtype,
++            ).copy_(t)
++            for i, t in enumerate(batch)
+         )
+         saved_gradients = tuple(p.grad for p in parameters)
+         initialized = set(optimizer.state)
+@@ -480,8 +497,9 @@ class FullTrainingCudaGraph(FixedGraph):
+             ))
+         ):
+             raise RuntimeError("Training model or optimizer binding changed; recapture required")
+-        for active, slot in zip(batch, self.batch, strict=True):
+-            check_slot(active, slot)
++        for active, expected in zip(batch, self._source_signatures, strict=True):
++            if signature(active) != expected:
++                raise ValueError(f"CUDA graph input mismatch: {signature(active)} != {expected}")
+         with self._lock:
+             for active, slot in zip(batch, self.batch, strict=True):
+                 slot.copy_(active)
+@@ -567,7 +585,7 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
+     def __init__(
+         self, model: nn.Module, optimizer: torch.optim.AdamW, batch: tuple[torch.Tensor, ...],
+         make_step: Callable[[nn.Module], Callable[[tuple[torch.Tensor, ...]], Any]], *,
+-        ddp_static_graph: bool = False, max_autotune: bool = False,
++        ddp_static_graph: bool = False, max_autotune: bool = False, stage_bf16: bool = False,
+     ) -> None:
+         from torch._inductor.compile_fx import compile_fx
+ 
+@@ -594,7 +612,7 @@ class Even42TrainingCudaGraph(FullTrainingCudaGraph):
+                 self._captured_step = make_step(compiled)
+             return self._captured_step(active_batch)
+ 
+-        super().__init__(model, optimizer, batch, step)
++        super().__init__(model, optimizer, batch, step, stage_bf16=stage_bf16)
+ 
+     @staticmethod
+     def _check_model(model: nn.Module) -> int:
 diff --git a/src/alphabet/va_tile_selection.py b/src/alphabet/va_tile_selection.py
 new file mode 100644
 index 0000000..d9fc542
@@ -7213,7 +7433,7 @@ index 0000000..ae42a68
 +polar_write.register_autograd(backward,setup_context=save)
 diff --git a/src/alphabet/va_v103_residual.py b/src/alphabet/va_v103_residual.py
 new file mode 100644
-index 0000000..ecca00e
+index 0000000..d8b3f04
 --- /dev/null
 +++ b/src/alphabet/va_v103_residual.py
 @@ -0,0 +1,55 @@
@@ -7228,7 +7448,7 @@ index 0000000..ecca00e
 +
 +@triton.jit
 +def _residual_rms(a,b,w,x,y,inv,rows,width:tl.constexpr,eps:tl.constexpr,R:tl.constexpr,C:tl.constexpr):
-+    row=tl.program_id(0)*R+tl.arange(0,R)
++    row=(tl.num_programs(0)-1-tl.program_id(0))*R+tl.arange(0,R)
 +    col=tl.arange(0,C)
 +    offset=row[:,None]*width+col[None,:]
 +    mask=(row[:,None]<rows)&(col[None,:]<width)
@@ -7274,10 +7494,10 @@ index 0000000..ecca00e
 +residual_rms.register_autograd(backward,setup_context=save)
 diff --git a/src/alphabet/va_v14_gated.py b/src/alphabet/va_v14_gated.py
 new file mode 100644
-index 0000000..d5ed08e
+index 0000000..6915a6c
 --- /dev/null
 +++ b/src/alphabet/va_v14_gated.py
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,116 @@
 +"""Paired dense projections with a BF16 SwiGLU epilogue and exact replay."""
 +import torch
 +import triton
@@ -7290,11 +7510,14 @@ index 0000000..d5ed08e
 +def _gated_product(x, w, dy, wo, out, rows, width:tl.constexpr, hidden:tl.constexpr,
 +                   BACK:tl.constexpr, BM:tl.constexpr, BN:tl.constexpr, BK:tl.constexpr,
 +                   WIDE:tl.constexpr=False):
-+    rid = tl.program_id(0)
++    # Sweep adjacent hidden tiles together, reverse row order for the adjoint.
++    rid = tl.program_id(0) // tl.cdiv(hidden, BN)
++    if BACK:
++        rid = tl.num_programs(0) // tl.cdiv(hidden, BN) - 1 - rid
 +    if WIDE:
 +        rid = rid.to(tl.int64)
 +    row = rid * BM + tl.arange(0,BM)
-+    col = tl.program_id(1)*BN + tl.arange(0,BN)
++    col = (tl.program_id(0) % tl.cdiv(hidden, BN))*BN + tl.arange(0,BN)
 +    a = tl.full((BM,BN),0,tl.float32)
 +    b = tl.full((BM,BN),0,tl.float32)
 +    if BACK:
@@ -7333,17 +7556,19 @@ index 0000000..d5ed08e
 +    width=x.shape[-1]
 +    hidden=w.shape[0]//2
 +    rows=x.numel()//width
-+    # Keep the short projection within one column tile. Larger widths
-+    # use multiple column tiles to bound the three live accumulators.
-+    if hidden<=128:
-+        bm,bn,bk=(32 if backward else 64),128,32
++    # A short forward projection fits in one tile. For multiple
++    # columns limit the K tail and the lifetime of the accumulators.
++    if hidden <= 128 and not backward:
++        bm,bn,bk,warps=64,128,32,4
++    elif hidden <= 128 and width % 64 == 0:
++        bm,bn,bk,warps=64,64,64,4
 +    else:
-+        bm,bn,bk=(64 if backward else 128),64,64
++        bm,bn,bk,warps=64,64,32,4
 +    wide=rows*max(width,2*hidden)>=2**31
 +    out=x.new_empty((*x.shape[:-1],hidden*(2 if backward else 1)))
-+    wrap_triton(_gated_product)[(triton.cdiv(rows,bm),triton.cdiv(hidden,bn))](
++    wrap_triton(_gated_product)[(triton.cdiv(rows,bm)*triton.cdiv(hidden,bn),)](
 +        x,w,dy,wo,out,rows,width,hidden,backward,bm,bn,bk,wide,
-+        num_warps=4,num_stages=2,enable_fp_fusion=False)
++        num_warps=warps,num_stages=2,enable_fp_fusion=False)
 +    return out
 +
 +

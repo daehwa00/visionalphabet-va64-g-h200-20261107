@@ -7,6 +7,22 @@ clock=time.monotonic
 root=Path('/app/data/ImageNet-2012')
 out={'config':cfg,'revision':os.environ['VA_REVISION'],'epochs':[]}
 q=queue.Queue()
+stopped=threading.Event()
+def observe_stop():
+    url='https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/in1k-hp30-20261212/h200/multihead/STOP'
+    while not stopped.is_set():
+        try:
+            with urlopen(url+'?t='+str(int(time.time())),timeout=5) as response:
+                if response.status==200 and response.read(64).strip()==b'STOP':
+                    stopped.set()
+        except OSError:
+            pass
+        stopped.wait(30)
+
+def check_stop():
+    if stopped.is_set():
+        raise SystemExit('Requested stop')
+
 def send():
     while True:
         try:
@@ -16,6 +32,7 @@ def send():
             pass
 
 def event(**kw):
+    check_stop()
     Path('heartbeat').touch()
     q.put(json.dumps(dict(config=cfg,at=int(time.time()),**kw),allow_nan=False).encode())
 
@@ -110,6 +127,7 @@ def run():
         t=clock()
         batches=iter(data.device_batches(train,device,channels_last=True))
         for i,(a,b) in enumerate(wait):
+            check_stop()
             a.record()
             x,y=next(batches)
             b.record()
@@ -150,6 +168,7 @@ def run():
     out['complete']=True
 
 if __name__=='__main__':
+    threading.Thread(target=observe_stop,daemon=True).start()
     threading.Thread(target=send,daemon=True).start()
     event(stage='start')
     try:
