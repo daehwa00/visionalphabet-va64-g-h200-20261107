@@ -97,15 +97,17 @@ def run():
     out.update(chunk=train.batch_size,train=len(train.dataset),val=len(val.dataset))
     assert train.persistent_workers and (len(train.dataset),len(val.dataset),len(train.dataset.classes))==(1281167,50000,1000)
     event(stage='loaded',chunk=train.batch_size)
-    import copy
-    clean=copy.copy(train.dataset)
-    clean.loader,clean.transform=val.dataset.loader,val.dataset.transform
+    clean=ev.CompactImageFolder(root/'train',val.dataset.transform,val.dataset.loader,mapped=True)
+    assert np.array_equal(clean.labels,train.dataset.labels)
     boundaries=np.searchsorted(clean.labels,np.arange(1001))
     rng=np.random.default_rng(501)
     indices=np.concatenate([rng.choice(np.arange(a,b),10,replace=False) for a,b in zip(boundaries[:-1],boundaries[1:])])
     probe=torch.utils.data.DataLoader(torch.utils.data.Subset(clean,indices.tolist()),batch_size=128,
         num_workers=4,multiprocessing_context=data.clean_worker_context(),pin_memory=True,persistent_workers=True,
         generator=torch.Generator().manual_seed(508),worker_init_fn=data.init_loader_worker)
+    test_x,test_y=next(iter(probe))
+    assert test_x.shape==(128,3,224,224) and test_y.shape==(128,)
+    del test_x,test_y
     def score(logits,y):
         hits=logits.topk(5,1).indices.eq(y[:,None])
         return dict(n=len(y),top1=int(hits[:,0].sum())*100/len(y),top5=int(hits.any(1).sum())*100/len(y),ce=float(F.cross_entropy(logits,y)))
@@ -154,8 +156,9 @@ def run():
             del layer._update
         out.update(swiglu=float((squares[0]/squares[1]).sqrt()))
         assert math.isfinite(out['swiglu']) and out['swiglu']>0
-        train_score=clean_probe()
         res=score(z,y)
+        out['epochs'][-1].update(res)
+        train_score=clean_probe()
         diagnostics=dict(swiglu=out['swiglu'],alpha_gt98=out['alpha_gt98'],train=train_score,
             top1_gap=train_score['top1']-res['top1'],ce_gap=res['ce']-train_score['ce'])
         out.setdefault('diagnostics',{})[str(epoch)]=diagnostics
