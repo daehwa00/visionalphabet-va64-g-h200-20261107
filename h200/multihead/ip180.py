@@ -39,7 +39,7 @@ def send():
 def event(**kw):
     check_stop()
     Path('heartbeat').touch()
-    q.put(json.dumps(dict(config=cfg,at=int(time.time()),**kw),allow_nan=False).encode())
+    if os.environ.get('HP_URL'):q.put(json.dumps(dict(config=cfg,at=int(time.time()),**kw),allow_nan=False).encode())
 
 def receipt():
     data=json.dumps(out,separators=(',',':'),allow_nan=False).encode()
@@ -240,7 +240,7 @@ def run():
 
 if __name__=='__main__':
     threading.Thread(target=observe_stop,daemon=True).start()
-    threading.Thread(target=send,daemon=True).start()
+    if os.environ.get('HP_URL'):threading.Thread(target=send,daemon=True).start()
     event(stage='start')
     try:
         poll_stop()
