@@ -8,7 +8,7 @@ root=Path('/app/data/ImageNet-2012')
 out={'config':cfg,'revision':os.environ['VA_REVISION'],'epochs':[]}
 q=queue.Queue()
 stopped=threading.Event()
-stop_url=os.environ.get('H200_KILL_SWITCH_URL','https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/in1k-hp30-20261212/h200/multihead/STOP')
+stop_url=os.environ.get('H200_KILL_SWITCH_URL','https://raw.githubusercontent.com/daehwa00/visionalphabet-va64-g-h200-20261107/h200/liteH13/h200/multihead/STOP')
 def poll_stop():
     try:
         separator='&' if '?' in stop_url else '?'
@@ -72,14 +72,42 @@ def run():
     from va_nano_counts import count
     details=count(NANO,1000)
     assert details['parameters']==2714696
-    out.update(model=NANO,channels=[64,96,128,160],hidden=[128,192,256,320],depth=[2,2,6,2])
+    out.update(model=NANO,channels=[64,96,128,160],hidden=[128,192,256,320],depth=[1,2,6,3],input_depth=[2,2,6,2])
     aot=hp_spills.native()
     model=r.build(NANO,device,classes=1000).train()
+    assert [sum(b['D']==d for b in details['blocks'].values() if 'D' in b) for d in (64,96,128,160)]==out['depth']
+    assert sum(t.numel() for t in model.parameters())==2714696
+    removed={}
+    for name,m in model.named_modules():
+        if hasattr(m,'channel_cayley_raw'):
+            m.register_buffer('lite_delta',m.channel_cayley_raw.new_zeros((32,4,4)),persistent=False)
+        if hasattr(m,'bogoliubov_re'):
+            m.register_buffer('lite_one',torch.ones_like(m.bogoliubov_re),persistent=False)
+            m.register_buffer('lite_zero',torch.zeros_like(m.bogoliubov_re),persistent=False)
+        for k in ('channel_cayley_raw','bogoliubov_re','bogoliubov_im'):
+            if k in m._parameters:
+                removed[name+'.'+k]=getattr(m,k).numel()
+                delattr(m,k)
+    out['removed']=removed
+    assert len(removed)==31 and sum(v for k,v in removed.items() if k.endswith('channel_cayley_raw'))==3584
     opt=r.build_optimizer(model)
+    calls=0
+    def audit(opt,args,kwargs):
+        nonlocal calls
+        calls+=1
+        if calls==2:
+            named=dict(model.named_parameters())
+            missing=[k for k,p in named.items() if p.grad is None]
+            assert not missing,missing
+            norms=torch.stack(torch._foreach_norm([p.grad for p in named.values()],float('inf')))
+            bad=[k for k,v in zip(named,norms.tolist()) if not math.isfinite(v) or v<=0]
+            out['grad_check']=dict(backward=2,tensors=len(named),bad=bad)
+            assert not bad,bad
+    hook=opt.register_step_pre_hook(audit)
     for g in opt.param_groups:
         if g['name']=='standard':g['weight_decay']=wd
     params=sum(t.numel() for t in model.parameters())
-    assert params==2714696 and len(list(early_blocks(model)))+len(list(late_blocks(model)))==12,params
+    assert params==2714696-sum(removed.values()) and len(list(early_blocks(model)))+len(list(late_blocks(model)))==12,params
     assert all(t.dtype==torch.float32 for t in model.parameters())
     assert {id(t) for t in model.parameters()}=={id(t) for g in opt.param_groups for t in g['params']}
     assert all(g['fused'] for g in opt.param_groups) and not any('model_ema' in n for n in sys.modules)
@@ -110,7 +138,12 @@ def run():
     del test_x,test_y
     def score(logits,y):
         hits=logits.topk(5,1).indices.eq(y[:,None])
-        return dict(n=len(y),top1=int(hits[:,0].sum())*100/len(y),top5=int(hits.any(1).sum())*100/len(y),ce=float(F.cross_entropy(logits,y)))
+        p=logits.float().softmax(1)
+        conf,pred=p.max(1)
+        idx=(conf*15).ceil().long().sub(1).clamp(0,14)
+        err=torch.zeros(15,device=p.device,dtype=torch.float64)
+        err.scatter_add_(0,idx,(conf-pred.eq(y).float()).double())
+        return dict(ece15=float(err.abs().sum()/len(y)),mean_true_probability=float(p.gather(1,y[:,None]).double().mean()),n=len(y),top1=int(hits[:,0].sum())*100/len(y),top5=int(hits.any(1).sum())*100/len(y),ce=float(F.cross_entropy(logits,y)))
     @torch.inference_mode()
     def clean_probe():
         model.eval()
@@ -195,6 +228,9 @@ def run():
                 hp_spills.start()
                 suite.counters.clear()
                 graph,compile_s=suite.capture(model,opt,batch)
+                hook.remove()
+                assert calls>=2 and out['grad_check']['bad']==[]
+                out['graph_breaks']=0
                 gate=clock()
                 out['sm90']=hp_spills.finish(aot)
                 audit_s=clock()-gate
@@ -207,7 +243,7 @@ def run():
             totals[0].add_(loss)
             totals[1].add_(norm)
             totals[2].copy_(torch.maximum(totals[2],norm))
-            if i%125==0:
+            if i%75==0:
                 assert torch.isfinite(totals).all(),(epoch,i)
                 event(stage='train',epoch=epoch,step=i+1,loss=float(totals[0])/(i+1),free=shutil.disk_usage('/dev/shm').free/gib)
         assert next(batches,None) is None
@@ -219,13 +255,13 @@ def run():
             wait_pct=sum(a.elapsed_time(b) for a,b in wait)/10/seconds,loss=loss/r.STEPS,
             grad_mean=grad/r.STEPS,grad_max=peak,alloc=torch.cuda.max_memory_allocated()/gib,reserved=torch.cuda.max_memory_reserved()/gib)
         out['epochs'].append(row)
-        if epoch in (20,last):
+        if epoch in (10,20,last):
             row.update(measure_raw(epoch))
         elif epoch==10 or (cfg=='C' and epoch in (1,25)):
             row.update(score(*ev.collect_validation(model,val,device,lambda:event(stage='validation',epoch=epoch))))
         event(stage='epoch',**row)
         print('epoch',epoch,round(seconds,1),row.get('top1'),flush=True)
-    if cfg=='H':
+    if cfg=='C':
         import hp_profile
         event(stage='model',profile=1)
         with torch.random.fork_rng(devices=[device.index]):
@@ -236,8 +272,7 @@ def run():
     data.close_persistent_loader(train)
     torch.cuda.empty_cache()
     data.close_persistent_loader(probe)
-    if cfg=='C':
-        final()
+    final()
     out['complete']=True
 
 if __name__=='__main__':

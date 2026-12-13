@@ -20,7 +20,7 @@ def verify(rows):
 def start():
     import va_v103_collect as collector
     def keep(self):
-        if self.module is None and not self.name.startswith(('triton_','decompose_','cuda_')):
+        if self.module is None:
             p=Path('build/triton-ptx')
             p.mkdir(parents=True,exist_ok=True)
             (p/(self.hash+'.ptx')).write_text(self.asm['ptx'])
@@ -45,7 +45,7 @@ def finish(aot):
     nv=[]
     for p in root.glob('*.ptx'):
         names={name for key,name in launches if key==p.stem}
-        if names:nv.extend(assemble(p,names))
+        nv.extend(assemble(p))
     tt=[]
     for p in Path('build/triton-ptx').glob('*.ptx'):
         tt.extend(assemble(p))

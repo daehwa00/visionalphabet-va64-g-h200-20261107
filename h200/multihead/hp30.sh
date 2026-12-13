@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+df -h /app/scratch /app/data /dev/shm
 export VA_REVISION="$(git rev-parse HEAD)"
 scratch="$(mktemp -d /app/scratch/hp30.XXXXXXXX)"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -54,6 +55,7 @@ cd ../..
 git apply --check --whitespace=error h200/master.patch h200/load.patch
 git apply --whitespace=error h200/master.patch h200/load.patch
 git apply --whitespace=error h200/align.patch
+git apply --whitespace=error h200/lite.patch
 cd "$source_dir"
 c++ -O3 -march=native -ffp-contract=off -std=c++17 -fPIC -shared ../pico/imagenet_uint8_bicubic.cpp -o ../pico/imagenet_uint8_bicubic.so
 for mod in va_v10_quadrature va_v10_serial va_v12_optimizer; do
