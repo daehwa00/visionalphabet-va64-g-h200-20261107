@@ -225,6 +225,11 @@ def run():
             row.update(score(*ev.collect_validation(model,val,device,lambda:event(stage='validation',epoch=epoch))))
         event(stage='epoch',**row)
         print('epoch',epoch,round(seconds,1),row.get('top1'),flush=True)
+    if cfg=='H':
+        import hp_profile
+        event(stage='model',profile=1)
+        with torch.random.fork_rng(devices=[device.index]):
+            out['profile']=hp_profile.measure(model,opt,graph,train,device,r,data,check_stop)
     graph.graph.reset()
     del graph,batch,x,y
     opt.zero_grad(set_to_none=True)
