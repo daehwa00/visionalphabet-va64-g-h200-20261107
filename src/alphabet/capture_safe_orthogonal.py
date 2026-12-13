@@ -29,6 +29,14 @@ _PADE13: Final = (
 def _ortho_mm(left: Tensor, right: Tensor) -> Tensor:
     # Keep the polynomial opaque to Inductor's GEMM template epilogue fusion.
     with torch.amp.autocast(device_type=left.device.type, enabled=False):
+        # The stem and its block adjoint use small, dense FP64 squares.
+        # Keep both the polynomial and its accumulation in double precision.
+        n = left.shape[0]
+        if (left.is_cuda and left.dtype == right.dtype == torch.float64
+                and left.shape == right.shape == (n, n) and 0 < n <= 256 and n % 16 == 0
+                and left.is_contiguous() and right.is_contiguous() and left.device == right.device):
+            from .small_square import square_product
+            return square_product(left, right)
         return torch.mm(left, right)
 
 

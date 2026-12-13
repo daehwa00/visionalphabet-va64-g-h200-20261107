@@ -7,8 +7,8 @@ from torch import nn
 
 import alphabet_model_builder as builder
 from alphabet.memory_backbone import MemoryReadProjection
-from alphabet.nambu_readout import EarlyBogoliubovNambuReadout, LateBogoliubovNambuReadout
-from alphabet.nosoftnorm import NoSoftNormReadout, UnitaryChannelReadout
+from alphabet.nambu_readout import EarlyBogoliubovNambuReadout
+from alphabet.nosoftnorm import LiteReadout
 from alphabet.product_scan_pipeline import product_scan_anchored_packed
 from alphabet.same_resolution_depth import ComplexLinear, SameResolutionPoleScanBlock, semi_orthogonal_complex_linear_
 from alphabet.softball_lindblad_unified import install_unified_lindblad_
@@ -49,25 +49,12 @@ def _early_forward(block, source):
 
 
 def build_v3_even42(
-    classes=1000, *, unitary_channel=None, channels=(64, 72, 80, 128), early_poles=(32, 64),
-    post_ratio=1.75,
-    full_nambu=False, experimental_fusion=False, pole_output="bf16",
+    classes=1000, *, channels=(64, 72, 80, 128), early_poles=(32, 64),
+    post_ratio=1.75, depth=(2,2,5,3), direction_seed=501,
 ):
-    """Build the unitary-channel Even42 model with independent Early anchors.
-
-    Pico uses a post-hidden ratio of 1.75. Nano uses 4.625 with the same
-    channel and pole dimensions. Set unitary_channel=False for the legacy
-    unconstrained channel parameterization.
-    """
-    if unitary_channel is None:
-        unitary_channel = not full_nambu
-    if unitary_channel and full_nambu:
-        raise ValueError("Choose either the full Nambu late readout or the unitary channel readout")
-    if pole_output not in ("bf16", "fp32"):
-        raise ValueError("pole_output must be bf16 or fp32")
     model = builder.build_dw_terminal_rmsnorm(
         builder.model_config(output_dim=classes), channels=channels, poles=(*early_poles, 64, 64),
-        depth=(2,2,5,3), post_hidden_ratio=post_ratio, factorized_reader=True,
+        depth=depth, post_hidden_ratio=post_ratio, factorized_reader=True,
         non_redundant_four_directions=True,
     )
     b = model.backbone
@@ -75,7 +62,7 @@ def build_v3_even42(
         if isinstance(stage, builder.ComplexScanStage):
             stage.enable_pole_unclamp_()
     for size in ("14","7"):
-        for block in (b.same_resolution_blocks[size],*b.extra_same_resolution_blocks[size]):
+        for block in (b.same_resolution_blocks[size],*(b.extra_same_resolution_blocks[size] if size in b.extra_same_resolution_blocks else ())):
             block.__class__ = _LindbladBlock
             block.pole_modes = 128
             projection = ComplexLinear(128, block.modes)
@@ -89,34 +76,22 @@ def build_v3_even42(
     modes = b.terminal.modes
     model.delta_re = nn.Parameter(torch.zeros(modes,modes))
     model.delta_im = nn.Parameter(torch.zeros_like(model.delta_re))
-    readout = LateBogoliubovNambuReadout if full_nambu else NoSoftNormReadout
-    if unitary_channel:
-        readout = UnitaryChannelReadout
     install_unified_lindblad_(model,block_type=_LindbladBlock, order="pre_adjoint",
-        adjoint_precision="bf16",observable_type=partial(readout,direction_rng=torch.Generator().manual_seed(501)))
+        adjoint_precision="bf16",observable_type=partial(LiteReadout,direction_rng=torch.Generator().manual_seed(direction_seed)))
     install_terminal_coherent_g_fast_(model)
-    if full_nambu:
-        for layer in list(model.modules()):
-            if isinstance(layer,LateBogoliubovNambuReadout):
-                layer.extend()
     generator = torch.Generator().manual_seed(501)
-    for block,stage in ((b.same_resolution_blocks["56"],False),(b.stage1,True),
-                        (b.same_resolution_blocks["28"],False),(b.stage2,True),(b.stage3,True)):
+    for block,stage in ((b.same_resolution_blocks["56"],False),*((x,False) for x in (b.extra_same_resolution_blocks["56"] if "56" in b.extra_same_resolution_blocks else ())), (b.stage1,True),
+                        (b.same_resolution_blocks["28"],False),*((x,False) for x in (b.extra_same_resolution_blocks["28"] if "28" in b.extra_same_resolution_blocks else ())), (b.stage2,True),(b.stage3,True)):
         if stage:
             block.quadrant_path_mode_combiner = EarlyBogoliubovNambuReadout(block.modes,generator)
             block._fuse_coarse_path = False
         else:
             block.path_collapse = EarlyBogoliubovNambuReadout(block.pole_modes,generator)
             block._forward_packed = MethodType(_early_forward,block)
-    if experimental_fusion or unitary_channel:
-        for layer in model.modules():
-            if isinstance(layer, EarlyBogoliubovNambuReadout):
-                layer.fuse_scan = True
-            if isinstance(layer, NoSoftNormReadout):
-                layer.experimental_pole_output = pole_output
-    if unitary_channel:
-        from alphabet.training_compiler import Even42StemMap
-
-        params = model.backbone.analysis.parametrizations.weight
-        params[0] = Even42StemMap(params[0].base)
+    for layer in model.modules():
+        if isinstance(layer, EarlyBogoliubovNambuReadout):
+            layer.fuse_scan = True
+    from alphabet.training_compiler import Even42StemMap
+    params = model.backbone.analysis.parametrizations.weight
+    params[0] = Even42StemMap(params[0].base)
     return model

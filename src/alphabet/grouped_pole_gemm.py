@@ -18,8 +18,8 @@ def _pole_residual_kernel(x, weight, out, rows: tl.constexpr, xs0: tl.constexpr,
                           xs1: tl.constexpr, xs2: tl.constexpr, ws0: tl.constexpr,
                           ws1: tl.constexpr, ws2: tl.constexpr, os0: tl.constexpr,
                           os1: tl.constexpr, os2: tl.constexpr, tile: tl.constexpr):
-    row = tl.program_id(0) * tile + tl.arange(0, tile)
-    group = tl.program_id(1)
+    row = tl.program_id(1) * tile + tl.arange(0, tile)
+    group = tl.program_id(0)
     mode = tl.arange(0, 64)
     if (3 * xs0 + (rows + tile - 1) * xs1 + 63 * xs2 >= 2**31
             or 3 * os0 + (rows + tile - 1) * os1 + 63 * os2 >= 2**31):
@@ -45,7 +45,7 @@ def grouped_pole_residual(x: torch.Tensor, weight: torch.Tensor, mode_major: boo
     # The adjoint changes input precision and writes mode-major output. Cache residency
     # decides whether a larger tile amortizes the extra input traffic.
     tile = pole_row_tile(groups, rows, width, mode_major, x.dtype == torch.bfloat16, sms, l2_bytes)
-    wrap_triton(_pole_residual_kernel)[(triton.cdiv(rows, tile), groups)](
+    wrap_triton(_pole_residual_kernel)[(groups, triton.cdiv(rows, tile))](
         x, weight, result, rows, *x.stride(), *weight.stride(), *result.stride(),
         tile, num_warps=4,
     )

@@ -287,7 +287,7 @@ __device__ __forceinline__ void sliding_spatial(
     const int xtiles = (width + Columns * Warps - 1) / (Columns * Warps);
     const int y0 = blockIdx.y / xtiles * Rows;
     const int x0 = (blockIdx.y % xtiles * Warps + threadIdx.x / 32) * Columns;
-    const long long base = static_cast<long long>(blockIdx.z) * height * width;
+    const long long base = static_cast<long long>(gridDim.z - 1 - blockIdx.z) * height * width;
     __shared__ V filters[2][R][3][3][32];
     V resident[RegisterFilters ? 2 : 1][R][3][3];
     if constexpr (!RegisterFilters) {
@@ -460,7 +460,7 @@ __device__ __forceinline__ void direct_spatial(
     const int y0 = blockIdx.y / xtiles * 2;
     const int x0 = (blockIdx.y % xtiles * 4 + threadIdx.x / 32) * READER_COLUMNS;
     if (mode >= modes) return;
-    const long long base = static_cast<long long>(blockIdx.z) * height * width;
+    const long long base = static_cast<long long>(gridDim.z - 1 - blockIdx.z) * height * width;
     for (int y = y0; y < y0 + 2 && y < height; ++y) {
         for (int x = x0; x < x0 + READER_COLUMNS && x < width; ++x) {
             const long long pixel = base + y * width + x;
@@ -855,7 +855,7 @@ struct FilterStrides {
 template <class P, class S, class N, bool Backward>
 __device__ void gram_normalize(
     const P* point, const S* spatial, const N* gradient,
-    N* output, P* dpoint, S* dspatial,
+    N* output, P* dpoint, S* dspatial, N* packed, const N* upstream,
     int modes, float eps, PointStrides ps, FilterStrides ss, FilterStrides gs
 ) {
     constexpr int rank = READER_RANK, channels = READER_HEIGHT;
@@ -904,6 +904,12 @@ __device__ void gram_normalize(
     }
     __syncthreads();
     if constexpr (!Backward) {
+        // Pack the rank-major point matrix in the same CTA as its Gram energy.
+        if (packed) for (int i=tid; i<rank*channels; i+=blockDim.x) {
+            int r=i/channels, c=i%channels;
+            packed[(static_cast<long long>(r)*modes+mode)*channels+c] =
+                from_float<N>(as_float(point[r*ps.rank+c*ps.channel]));
+        }
         for (int i = tid; i < 2 * fields; i += blockDim.x) {
             const int component = i / fields;
             const int field = i % fields;
@@ -949,25 +955,27 @@ __device__ void gram_normalize(
             #pragma unroll
             for (int s = 0; s < rank; ++s)
                 sum += pg[r * rank + s] * as_float(point[s * ps.rank + c * ps.channel]);
-            dpoint[i] = from_float<P>(2 * sum);
+            float value = 2 * sum;
+            if (upstream) value += as_float(upstream[(static_cast<long long>(r)*modes+mode)*channels+c]);
+            dpoint[i] = from_float<P>(value);
         }
     }
 }
 
 extern "C" __global__ void reader_gram_normalize(
-    const Input* point, const Weight* spatial, Grad* output,
-    int modes, float eps, PointStrides ps, FilterStrides ss
+    const Input* point, const Weight* spatial, Grad* output, Grad* packed,
+    int modes, int pack, float eps, PointStrides ps, FilterStrides ss
 ) {
     gram_normalize<Input, Weight, Grad, false>(
-        point, spatial, nullptr, output, nullptr, nullptr, modes, eps, ps, ss, {});
+        point, spatial, nullptr, output, nullptr, nullptr, pack ? packed : nullptr, nullptr, modes, eps, ps, ss, {});
 }
 
 extern "C" __global__ void reader_gram_normalize_backward(
-    const Input* point, const Weight* spatial, const Grad* gradient, Input* dp, Weight* ds,
-    int modes, float eps, PointStrides ps, FilterStrides ss, FilterStrides gs
+    const Input* point, const Weight* spatial, const Grad* gradient, Input* dp, Weight* ds, const Grad* upstream,
+    int modes, int pack, float eps, PointStrides ps, FilterStrides ss, FilterStrides gs
 ) {
     gram_normalize<Input, Weight, Grad, true>(
-        point, spatial, gradient, nullptr, dp, ds, modes, eps, ps, ss, gs);
+        point, spatial, gradient, nullptr, dp, ds, nullptr, pack ? upstream : nullptr, modes, eps, ps, ss, gs);
 }
 """
 
@@ -1415,7 +1423,7 @@ def _reader_vector_width(
         return 1
     props = torch.cuda.get_device_properties(projected.device)
     scratch = 2 * rank * kernel**2 * _WARP_SIZE * vec * 4
-    return vec if props.major >= 8 and scratch <= props.shared_memory_per_block else 1
+    return vec if scratch <= props.shared_memory_per_block else 1
 
 
 def _reader_module_for(
@@ -1457,7 +1465,6 @@ def _reader_auto(
         and (grad is None or grad.dtype == projected.dtype)
         and (force_search or batch * height * width >= _SPECIALIZE_MIN_PIXELS
              or _reader_vec_explicit())
-        and torch.cuda.get_device_properties(projected.device).major >= 8
     )
 
 
@@ -1527,6 +1534,14 @@ def _regslide_candidate(
 ) -> tuple[_VectorLaunch, _CudaModule] | None:
     mode = _reader_mode()
     vec = _REGSLIDE_VECTORS.get(mode, {}).get(op)
+    # One vector warp can span either a short strip or several column
+    # tiles without another halo load. Keep two-tile strips on the floor.
+    width = projected.shape[2]
+    columns = _reader_columns(width)
+    if (mode == "off" and op == "forward"
+            and (width <= columns or 2 * columns < width <= 2 * _WARP_SIZE)
+            and real.shape[0] % (2 * _WARP_SIZE) == 0 and real.shape[1] == _STATIC_RANK_LIMIT):
+        vec = 2
     if vec is None or not _reader_auto(projected, real, grad, strict=strict, force_search=True):
         return None
     modes, rank, _, _ = real.shape
@@ -1578,14 +1593,14 @@ def _reader_floor_dinput(
 
 
 def _reader_spatial_plan(
-    projected: Tensor, real: Tensor, grad: Tensor | None, *, strict: bool,
+    projected: Tensor, real: Tensor, grad: Tensor | None, *, strict: bool, allow_slide: bool = True,
 ) -> tuple[_VectorLaunch, _CudaModule]:
     batch, height, width, _ = projected.shape
     modes, rank, kernel, _ = real.shape
     props = torch.cuda.get_device_properties(projected.device)
     backward = grad is not None
     op = "dinput" if backward else "forward"
-    candidate = _regslide_candidate(projected, real, grad, strict=strict, op=op)
+    candidate = _regslide_candidate(projected, real, grad, strict=strict, op=op) if allow_slide else None
     if candidate is not None:
         return candidate
     if backward and _reader_gradient_mode() == "wide_input_gradient" and _reader_auto(
@@ -1636,11 +1651,13 @@ def _reader_spatial_plan(
 
 
 def _weight_partial_limit(
-    total: int, sms: int, stride: int, resident_threads: int,
+    total: int, sms: int, stride: int, resident_threads: int, *, strip: bool = False,
 ) -> int:
     # Limit the reduction's working set to the resident thread capacity,
     # and device memory so warmup and capture use the same launch grid.
-    resident_bytes = sms * resident_threads * 256
+    # One-warp strips have no cross-warp reduction. Budget an extra
+    # eight FP32 partials per resident thread to reduce long final strips.
+    resident_bytes = sms * resident_threads * (288 if strip else 256)
     budget = min(total // 32, resident_bytes)
     return max(1, min(_MAX_CUDA_GRID_DIM, budget // (4 * stride)))
 
@@ -1712,7 +1729,9 @@ def _reader_weight_variant(
     geometry, vec, _, _ = baseline
     height, rank = projected.shape[1], real.shape[1]
     if (
-        _reader_mode() != "off" and vec == 1
+        (_reader_mode() != "off" or (not compact and rank == _STATIC_RANK_LIMIT
+                                      and projected.shape[2] <= 2 * spatial.columns))
+        and vec == 1
         and (geometry[0] < rank or geometry[1] < height)
         and _reader_tall_rows(height) >= geometry[1]
     ):
@@ -1792,9 +1811,12 @@ def _reader_weight_plan(
                                     weight_geometry=geometry)
         resident = _reader_resident(module, "dweight", weight_warps)
     limit = _weight_partial_limit(
-        props.total_memory, sms, stride, max(resident, 1) * weight_warps * _WARP_SIZE,
+        props.total_memory, sms, stride, max(resident, 1) * weight_warps * _WARP_SIZE, strip=wide is not None,
     )
     workers = min(available, workers, limit)
+    # Bound partial traffic once enough independent tiles fill two waves.
+    if module is not None and geometry is not None and not strict:
+        workers = min(workers, _ceildiv(2 * sms * max(1, resident), ctas))
     if wide is None and workers >= _WEIGHT_PARALLEL_REDUCTION_WORKERS:
         return _WeightLaunch((ctas, workers, rank_tiles), weight_warps, "dweight_reduce_parallel",
                              _WARP_SIZE, module, operation)
@@ -1865,6 +1887,7 @@ def _launch_reader_cuda(
 
 def _launch_gram_normalize(
     point: Tensor, spatial: Tensor, gradient: Tensor | None, eps: float, out_dtype: torch.dtype,
+    pack: bool = False, upstream: Tensor | None = None,
 ) -> Tensor | tuple[Tensor, Tensor]:
     modes, rank, channels = point.shape
     kernel = spatial.shape[-1]
@@ -1876,17 +1899,18 @@ def _launch_gram_normalize(
         )
         stream = _reader_stream(module, point.device)
         grid = (modes, 1, 1)
-        sizes = (modes, float(eps), point.stride(), spatial.stride())
+        sizes = (modes, int(pack), float(eps), point.stride(), spatial.stride())
         if gradient is None:
             output = spatial.new_empty((2, modes, rank, kernel, kernel), dtype=out_dtype)
+            packed = point.new_empty((rank*modes, channels), dtype=out_dtype) if pack else output
             _launch_reader_cuda(
-                module, "gram_normalize", grid, (point, spatial, output), sizes, stream=stream,
+                module, "gram_normalize", grid, (point, spatial, output, packed), sizes, stream=stream,
             )
-            return output
+            return (packed, output) if pack else output
         dp, ds = point.new_empty(point.shape), spatial.new_empty(spatial.shape)
         _launch_reader_cuda(
             module, "gram_normalize_backward", grid,
-            (point, spatial, gradient, dp, ds), (*sizes, gradient.stride()), stream=stream,
+            (point, spatial, gradient, dp, ds, upstream if pack else gradient), (*sizes, gradient.stride()), stream=stream,
         )
         return dp, ds
 
@@ -2065,17 +2089,24 @@ def _packed_spatial_backward(
                 (partial, weight_grad), (modes, rank, plan.grid[1]), stream=stream,
             )
             del partial
-            (vec, columns, spatial_rows, warps), module = _reader_spatial_plan(
-                projected, real, grad, strict=strict_complex,
-            )
-            stream = _reader_stream(module, projected.device)
-            grid = _reader_spatial_grid(
-                batch, height, width, modes, spatial_rows, warps, vec, columns,
-            )
-            _launch_reader_cuda(
-                module, "dinput", grid, (grad, real, imag, grad_projected),
-                (height, width, modes, rank), stream=stream, threads=warps * _WARP_SIZE,
-            )
+            from .va_tile_selection import choose
+            plans = {"floor": _reader_spatial_plan(
+                projected, real, grad, strict=strict_complex, allow_slide=False,
+            )}
+            slide = _regslide_candidate(projected, real, grad, strict=strict_complex, op="dinput")
+            if slide is not None:
+                plans["slide"] = slide
+
+            def launch(name):
+                (vec, columns, rows, warps), module = plans[name]
+                grid = _reader_spatial_grid(batch, height, width, modes, rows, warps, vec, columns)
+                _launch_reader_cuda(
+                    module, "dinput", grid, (grad, real, imag, grad_projected),
+                    (height, width, modes, rank), stream=_reader_stream(module, projected.device),
+                    threads=warps * _WARP_SIZE,
+                )
+
+            launch(choose("reader_dx", (projected, real, imag, grad), list(plans), launch))
         return grad_projected, weight_grad
 
     return _spatial_reference_backward(
@@ -2134,3 +2165,36 @@ def real_packed_spatial(
             projected.contiguous(), real.contiguous(), imag.contiguous(), strict_complex=False,
         )
     return _spatial_reference(projected, real, imag, strict_complex=False)
+
+@torch.library.custom_op("alphabet_reader::pack_filters", mutates_args=(), device_types="cuda")
+def pack_filters(point: Tensor, spatial: Tensor, eps: float) -> tuple[Tensor,Tensor]:
+    return _launch_gram_normalize(point,spatial,None,eps,torch.bfloat16,True)
+
+
+@pack_filters.register_fake
+def _pack_fake(point, spatial, eps):
+    m,r,c=point.shape
+    return point.new_empty((r*m,c),dtype=torch.bfloat16), spatial.new_empty(
+        (2,m,r,*spatial.shape[-2:]),dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("alphabet_reader::pack_adjoint",mutates_args=(),device_types="cuda")
+def pack_adjoint(point:Tensor, spatial:Tensor, eps:float, dp:Tensor, ds:Tensor)->tuple[Tensor,Tensor]:
+    return _launch_gram_normalize(point,spatial,ds,eps,torch.bfloat16,True,dp.contiguous())
+
+
+@pack_adjoint.register_fake
+def _adj_fake(point,spatial,eps,dp,ds):
+    return point.new_empty(point.shape),spatial.new_empty(spatial.shape)
+
+
+def _pack_save(ctx,inputs,output):
+    point,spatial,ctx.eps=inputs
+    ctx.save_for_backward(point,spatial)
+
+
+def _pack_backward(ctx,dp,ds):
+    return (*pack_adjoint(*ctx.saved_tensors,ctx.eps,dp,ds),None)
+
+
+pack_filters.register_autograd(_pack_backward,setup_context=_pack_save)

@@ -961,7 +961,8 @@ def stem_conv_tensor_stages(  # noqa: ANN201, C901, PLR0915
     k = tl.arange(0, K)
     c = tl.arange(0, CO)
     m = tl.arange(0, M)
-    worker = tl.program_id(0)
+    # Start near the end of the freshly staged image tensor.
+    worker = tl.program_id(0) if BWD else tl.num_programs(0) - 1 - tl.program_id(0)
     weights = tl.load(KERNEL + k[:, None] * CO + c[None, :], k[:, None] < 9 * CI, 0)
     gamma = tl.load(G + c)
     beta = tl.load(B + c)

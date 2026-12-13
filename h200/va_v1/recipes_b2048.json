@@ -1,0 +1,142 @@
+{
+  "VA-Pico": {
+    "widths": [
+      64,
+      64,
+      96,
+      128
+    ],
+    "output_depths": [
+      1,
+      2,
+      6,
+      3
+    ],
+    "epochs": 300,
+    "batch_size": 2048,
+    "peak_lr": 0.0025,
+    "min_lr": 1e-06,
+    "warmup_epochs": 8,
+    "weight_decay": 0.04,
+    "randaugment": [
+      2,
+      5
+    ],
+    "mixup_alpha": 0.2,
+    "cutmix_alpha": 0.0,
+    "mix_prob": 0.5,
+    "switch_prob": 0.0,
+    "drop_path": 0.0,
+    "label_smoothing": 0.05,
+    "rrc_min": 0.2,
+    "cooldown_epochs": 15,
+    "polar_bottleneck": 32,
+    "schedule": "cosine",
+    "grad_clip": 1.0
+  },
+  "VA-Nano": {
+    "widths": [
+      64,
+      96,
+      128,
+      160
+    ],
+    "output_depths": [
+      1,
+      2,
+      6,
+      3
+    ],
+    "epochs": 300,
+    "batch_size": 2048,
+    "peak_lr": 0.0025,
+    "min_lr": 1e-06,
+    "warmup_epochs": 8,
+    "weight_decay": 0.04,
+    "randaugment": [
+      2,
+      5
+    ],
+    "mixup_alpha": 0.2,
+    "cutmix_alpha": 0.0,
+    "mix_prob": 0.5,
+    "switch_prob": 0.0,
+    "drop_path": 0.0,
+    "label_smoothing": 0.05,
+    "rrc_min": 0.2,
+    "cooldown_epochs": 15,
+    "polar_bottleneck": 32,
+    "schedule": "cosine",
+    "grad_clip": 1.0
+  },
+  "VA-Tiny": {
+    "widths": [
+      96,
+      128,
+      192,
+      256
+    ],
+    "output_depths": [
+      1,
+      2,
+      7,
+      3
+    ],
+    "epochs": 300,
+    "batch_size": 2048,
+    "peak_lr": 0.0022,
+    "min_lr": 1e-06,
+    "warmup_epochs": 10,
+    "weight_decay": 0.05,
+    "randaugment": [
+      2,
+      6
+    ],
+    "mixup_alpha": 0.3,
+    "cutmix_alpha": 0.5,
+    "mix_prob": 0.5,
+    "switch_prob": 0.5,
+    "drop_path": 0.05,
+    "label_smoothing": 0.05,
+    "rrc_min": 0.1,
+    "cooldown_epochs": 15,
+    "polar_bottleneck": 64,
+    "schedule": "cosine",
+    "grad_clip": 1.0
+  },
+  "VA-Small": {
+    "widths": [
+      128,
+      192,
+      288,
+      384
+    ],
+    "output_depths": [
+      1,
+      2,
+      8,
+      3
+    ],
+    "epochs": 300,
+    "batch_size": 2048,
+    "peak_lr": 0.002,
+    "min_lr": 1e-06,
+    "warmup_epochs": 12,
+    "weight_decay": 0.05,
+    "randaugment": [
+      2,
+      7
+    ],
+    "mixup_alpha": 0.4,
+    "cutmix_alpha": 0.8,
+    "mix_prob": 0.5,
+    "switch_prob": 0.5,
+    "drop_path": 0.12,
+    "label_smoothing": 0.08,
+    "rrc_min": 0.08,
+    "cooldown_epochs": 15,
+    "polar_bottleneck": 64,
+    "schedule": "cosine",
+    "grad_clip": 1.0
+  }
+}

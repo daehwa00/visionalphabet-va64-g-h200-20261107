@@ -37,18 +37,6 @@ _READER_EXEC_MODE_ENV = "ALPHABET_READER_MODE"
 
 _MAX_FUSED_GRAM_RANK = 8
 
-# Approximate peak tensor-core and scalar FP32 FLOP/byte by SM architecture.
-_READER_RIDGE_POINTS = {
-    (7, 0): (140.0, 17.0),
-    (7, 5): (200.0, 13.0),
-    (8, 0): (156.0, 10.0),
-    (8, 6): (185.0, 45.0),
-    (8, 9): (325.0, 81.0),
-    (9, 0): (206.0, 14.0),
-    (10, 0): (280.0, 10.0),
-}
-
-
 def reader_roofline_costs(
     batch: int,
     height: int,
@@ -69,17 +57,15 @@ def reader_roofline_costs(
     dense_flops = 6 * channels * outputs * taps
     point_flops = 6 * channels * latent
     spatial_flops = 12 * latent * taps
-    tensor_cores = (dtype == torch.bfloat16 and major >= 8) or (
-        dtype == torch.float16 and major >= 7
-    )
+    tensor_cores = dtype in (torch.bfloat16, torch.float16)
     if not tensor_cores:
         factorized_flops = point_flops + spatial_flops
         if kernel == 1 or dense_flops <= factorized_flops:
             return float(dense_flops), math.inf
         return math.inf, float(factorized_flops)
 
-    fallback = (156.0, 14.0) if major >= 9 else (140.0, 17.0)
-    tensor_ridge, scalar_ridge = _READER_RIDGE_POINTS.get((major, minor), fallback)
+    # Device-neutral prior; grid utilization is estimated from actual SM count.
+    tensor_ridge, scalar_ridge = 156.0, 17.0
     tiles = ((batch * height * width + 63) // 64) * ((outputs + 63) // 64)
     utilization = min(1.0, max(1, tiles) / max(1, multiprocessors))
     alignment = 1.0 if channels % 8 == outputs % 8 == 0 else 0.5
@@ -282,7 +268,17 @@ class SwiGLU(nn.Module):
         return result
 
     def forward(self, x: Tensor) -> Tensor:
-        normalized = self.norm(x)
+        return self._update(x,self.norm(x))
+
+    def _update(self,x,normalized):
+        if (getattr(self,"use_fused_residual",False) and x.is_cuda
+                and x.dtype == normalized.dtype == torch.bfloat16 and normalized.is_contiguous() and x.is_contiguous()
+                and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda")==torch.bfloat16
+                and self.value_gate.weight.is_contiguous() and self.output.weight.is_contiguous()
+                and 0<x.shape[-1]<=128 and x.shape[-1]%8==0 and 0<self.hidden<=256
+                and 0<x.numel()//x.shape[-1]*max(x.shape[-1],2*self.hidden+8)<2**31):
+            from .va_v14_gated import project
+            return project(normalized,self.value_gate.weight.bfloat16(),self.output.weight.bfloat16(),x)
         if (x.is_cuda and self.hidden > 0 and (2 * self.hidden) % 8
                 and (x.dtype == torch.bfloat16 or (torch.is_autocast_enabled("cuda")
                      and torch.get_autocast_dtype("cuda") == torch.bfloat16))
@@ -304,6 +300,12 @@ class SwiGLU(nn.Module):
         return x + self.output(value * functional.silu(gate))
 
     def forward_residual_packed(self, left: Tensor, right: Tensor) -> Tensor:
+        if (getattr(self,"use_fused_residual",False) and left.is_cuda
+                and left.dtype == right.dtype == torch.bfloat16
+                and left.shape == right.shape and left.is_contiguous() and right.is_contiguous()):
+            from .va_v103_residual import residual_rms
+            x,y,_ = residual_rms(left,right,self.norm.weight.to(left.dtype),self.norm.epsilon)
+            return self._update(x,y)
         return self(left + right)
 
 
@@ -472,6 +474,9 @@ class FactorizedMemoryReader(nn.Module):
             raise ValueError("real Reader requires NHWC features of the configured width")
         if self.input_norm is not None:
             source = self.input_norm(source)
+        return self.from_normalized(source)
+
+    def from_normalized(self,source):
         mode = self._reader_execution_mode(source)
         if mode in {"dense_nhwc", "dense_nhwc_bmm", "dense_nhwc_inductor"}:
             output = self._dense_nhwc(
@@ -490,9 +495,22 @@ class FactorizedMemoryReader(nn.Module):
                 and _fused_factorized_reader_enabled()
             )
             point = self.point_weight.transpose(0, 1) if fused else self.point_weight
-            projected = functional.linear(source, point.flatten(0, 1))
+            paired = (fused and source.is_cuda and source.dtype==torch.bfloat16
+                      and self.point_weight.dtype==self.spatial_weight.dtype==torch.float32
+                      and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda")==torch.bfloat16
+                      and 0<self.rank<=_MAX_FUSED_GRAM_RANK and self.kernel_size<=7
+                      and self.point_weight.numel()<2**31 and self.spatial_weight.numel()<2**31)
+            if paired:
+                from .factorized_reader_kernels import pack_filters
+                matrix,spatial=pack_filters(self.point_weight,self.spatial_weight.reshape(
+                    self.output_modes,2,self.rank,self.kernel_size,self.kernel_size),self.variance_epsilon)
+            else:
+                matrix=point.flatten(0, 1)
+            projected = functional.linear(source, matrix)
             if fused:
-                if self.rank <= _MAX_FUSED_GRAM_RANK:
+                if paired:
+                    pass
+                elif self.rank <= _MAX_FUSED_GRAM_RANK:
                     from .factorized_reader_kernels import (  # noqa: PLC0415
                         real_gram_normalize_spatial,
                     )
@@ -610,8 +628,8 @@ class MemoryBackbone(nn.Module):
                 replacement = _real_replacement(child)
                 if replacement is not None:
                     replacements.append((parent, name, replacement))
-        if sum(isinstance(m, SwiGLU) for _, _, m in replacements) != 11:
-            raise ValueError("VA128 conversion requires eleven original gated WL feature blocks")
+        if not any(isinstance(m, SwiGLU) for _, _, m in replacements):
+            raise ValueError("VA128 conversion requires original gated WL feature blocks")
         for parent, name, replacement in replacements:
             setattr(parent, name, replacement)
         for name in ("stage1", "stage2", "stage3"):

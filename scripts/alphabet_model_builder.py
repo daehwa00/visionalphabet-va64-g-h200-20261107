@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-import os
-import time
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -20,11 +17,6 @@ from alphabet_packed_backbone import (
 from torch import Tensor, nn
 from torch.nn.utils.parametrizations import orthogonal
 
-from alphabet.anchored_fullrank_observable import (
-    ObservableBackend,
-    ObservableOrder,
-    install_anchored_fullrank_observable_,
-)
 from alphabet.classifier_heads import AffineCorrelationClassifier
 from alphabet.complex_scan import ComplexScanBackbone, ComplexScanConfig, ComplexScanStage
 from alphabet.depthwise_memory_reader import replace_readers_
@@ -36,17 +28,15 @@ from alphabet.image_layers import (
     ResidualPreComplexMixer,
     StandardizedAffineModalHead,
 )
-from alphabet.memory_backbone import ChannelRMSNorm, FactorizedMemoryReader, MemoryBackbone
+from alphabet.memory_backbone import MemoryBackbone
 from alphabet.memory_training import enable_memory_training_
-from alphabet.phase_gated_cffn import PhaseGatedComplexFFN
 from alphabet.phase_gated_transition import PathOnlyCollapse
 from alphabet.pole_initialization import install_pole_initialization
 from alphabet.same_resolution_depth import SameResolutionPoleScanBlock
 from alphabet.terminal_imaginary_correlation import complex_correlation_descriptor
-from alphabet.terminal_coherent_g_fast import install_terminal_coherent_g_fast_
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    pass
 
 
 STAGE_NAMES = ("stage1", "stage2", "stage3", "terminal")
@@ -403,158 +393,3 @@ def build_dw_terminal_rmsnorm(
     ):
         raise RuntimeError(f"parameter count mismatch: expected {expected_parameters}")
     return result
-
-
-def build_pico_v11(
-    config: ComplexScanConfig | None = None, *,
-    anchored_order: ObservableOrder | None = None,
-    observable_backend: ObservableBackend = "cuda",
-    terminal_coherent_g: bool = False,
-) -> VisionAlphabetIN100:
-    """Build the Pico-v11 schedule and optionally install the E100 readouts."""
-    model = build_dw_terminal_rmsnorm(
-        config, channels=(64, 72, 80, 128), poles=(32, 64, 64, 64),
-        depth=(2, 2, 6, 2), post_hidden_ratio=1.75,
-        factorized_reader=True, non_redundant_four_directions=True,
-    )
-    for stage in model.modules():
-        if isinstance(stage, ComplexScanStage):
-            stage.enable_pole_unclamp_()
-    if anchored_order is not None:
-        install_anchored_fullrank_observable_(
-            model, order=anchored_order, backend=observable_backend,
-        )
-    if terminal_coherent_g or anchored_order is not None:
-        modes = model.backbone.terminal.modes
-        model.delta_re = nn.Parameter(torch.zeros(modes, modes))
-        model.delta_im = nn.Parameter(torch.zeros_like(model.delta_re))
-        install_terminal_coherent_g_fast_(model)
-    return model
-
-
-def add_multiscale_readout(model: VisionAlphabetIN100) -> MultiScaleVisionAlphabetIN100:
-    backbone = model.backbone
-    terminal = backbone.terminal
-    terminal_projection = terminal.pole_input_projection
-    with torch.random.fork_rng(devices=[]):
-        terminal_s3 = copy.deepcopy(terminal)
-        terminal_s3.input_modes = 64
-        reader = _make_reader(64, terminal_s3.modes, normalize_input=False)
-        reader.execution_mode = terminal_projection.execution_mode
-        reader.match_input_rms = False
-        projection = FactorizedMemoryReader(reader)
-        norm = terminal_projection.input_norm
-        projection.input_norm = ChannelRMSNorm(128, norm.epsilon)
-        projection._real_training_autotune = terminal_projection._real_training_autotune
-        projection._real_training_vector_gradient = (
-            terminal_projection._real_training_vector_gradient
-        )
-        terminal_s3.pole_input_projection = projection.to(terminal_projection.point_weight)
-        terminal_s3.train(terminal.training)
-        output_dim = model.classifier.affine.linear.out_features
-        classifier = TerminalAffineClassifier(1536, 1536, output_dim)
-        classifier.to(model.classifier.affine.linear.weight).train(model.classifier.training)
-    with torch.no_grad():
-        # Both imaginary planes start with zero classifier weights, as in A2.
-        classifier.affine.linear.weight[:, 768:].zero_()
-        classifier.affine.linear.weight[:, 256:768].copy_(model.classifier.affine.linear.weight[:, :512])
-        classifier.affine.linear.bias.copy_(model.classifier.affine.linear.bias)
-    backbone.terminal_s3 = terminal_s3
-    backbone.classifier = classifier
-    backbone.descriptor_dim = 1536
-    # Both banks have 128 poles. Copying the initialized terminal preserves its exact atlas.
-    model.__class__ = MultiScaleVisionAlphabetIN100
-    return cast("MultiScaleVisionAlphabetIN100", model)
-
-
-def build_optimizer(
-    model: nn.Module,
-    recipe: dict[str, Any],
-    *,
-    variant: str = "VA-Ablation-10-dw-terminal-rmsnorm",
-    seed: int = 501,
-    atomic_json: Callable[[Path, object], None] | None = None,
-) -> torch.optim.Optimizer:
-    """Build the pole-aware AdamW optimizer matching VA-Ablation-10-dw-terminal-rmsnorm."""
-    phase_gated_projection_ids = {
-        id(parameter)
-        for module in model.modules()
-        if isinstance(module, PhaseGatedComplexFFN)
-        for projection in (module.input_projection, module.output_projection)
-        for parameter in projection.parameters()
-    }
-    decay: list[nn.Parameter] = []
-    no_decay: list[nn.Parameter] = []
-    modal_no_decay: list[nn.Parameter] = []
-    geometry: list[nn.Parameter] = []
-    obs_direction: list[nn.Parameter] = []
-    unified = any(getattr(module, "_unified_anchored_v2", False) for module in model.modules())
-    for name, parameter in model.named_parameters():
-        parameter_name = name.rsplit(".", maxsplit=1)[-1]
-        if unified and parameter_name == "obs_dir":
-            obs_direction.append(parameter)
-        elif id(parameter) in phase_gated_projection_ids:
-            no_decay.append(parameter)
-        elif ("damping_logits" in parameter_name or parameter_name.startswith("phase_")
-              or (unified and name.endswith((".pole_scan.theta_h", ".pole_scan.theta_v",
-                                             ".pole_scan.eta_raw_h", ".pole_scan.eta_raw_v",
-                                             ".pole_scan.dephase_raw_h", ".pole_scan.dephase_raw_v")))):
-            geometry.append(parameter)
-        elif (
-            "analysis" in name
-            or "widely_bridge" in name
-            or "augmented.direction_mixer" in name
-            or "augmented.output_projection" in name
-        ):
-            modal_no_decay.append(parameter)
-        elif parameter.ndim < 2 or "norm" in name or "initial_" in name or name.endswith(".bias"):
-            no_decay.append(parameter)
-        else:
-            decay.append(parameter)
-    learning_rate = float(recipe["learning_rate"])
-    groups = [
-        {"params": decay, "lr": learning_rate, "weight_decay": recipe["weight_decay"]},
-        {"params": no_decay, "lr": learning_rate, "weight_decay": 0.0},
-        {
-            "params": modal_no_decay,
-            "lr": learning_rate * recipe["modal_learning_rate_multiplier"],
-            "weight_decay": 0.0,
-        },
-        {
-            "params": geometry,
-            "lr": learning_rate * recipe["pole_geometry_learning_rate_multiplier"],
-            "weight_decay": 0.0,
-        },
-    ]
-    if obs_direction:
-        for group, name in zip(groups, ("standard", "bias_norm", "modal_analysis", "pole_geometry"), strict=True):
-            group["name"] = name
-        groups.append({"params": obs_direction, "name": "obs_direction", "lr": learning_rate, "weight_decay": 0.0})
-    optimizer = torch.optim.AdamW(groups, fused=bool(recipe.get("fused_optimizer", False)))
-    destination = os.environ.get("ALPHABET_IMAGENET100_PROGRESS_PATH")
-    if destination and atomic_json is not None:
-        steps = 0
-
-        def record(opt: torch.optim.Optimizer, _args: Any, _kwargs: Any) -> None:
-            nonlocal steps
-            steps += 1
-            if steps != 1 and steps % 100:
-                return
-            grads = [p.grad for p in model.parameters() if p.grad is not None]
-            finite = bool(grads) and bool(torch.stack([g.isfinite().all() for g in grads]).all())
-            atomic_json(
-                Path(destination),
-                {
-                    "variant": variant,
-                    "seed": seed,
-                    "session_optimizer_steps": steps,
-                    "finite_gradients": finite,
-                    "current_learning_rates": [g["lr"] for g in opt.param_groups],
-                    "unix_time": time.time(),
-                },
-            )
-            if not finite:
-                raise RuntimeError("nonfinite gradients")
-
-        optimizer.register_step_post_hook(record)
-    return optimizer

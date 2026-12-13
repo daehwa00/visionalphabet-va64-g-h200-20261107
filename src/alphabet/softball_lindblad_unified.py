@@ -72,6 +72,14 @@ def axis_coefficients(
     m11, m22, m12 = (
         ((-2 * a).exp(), (-2 * b).exp(), z) if jump_raw is None else (_diagonal_transfer(a, b, k))
     )
+    if (jump_raw is None and not decouple_carrier and sigma.is_cuda and sigma.ndim==1
+            and 0<sigma.numel()<2**26 and theta.shape==(sigma.numel(),2) and theta.is_contiguous()
+            and all(v.dtype==torch.float32 and v.device==sigma.device for v in
+                    (base_real,base_imag,theta,x,y,w,m11,m22))
+            and all(v.shape==sigma.shape and v.stride(0)*v.numel()<2**31 for v in (base_real,base_imag))
+            and all(v.shape==sigma.shape and v.is_contiguous() for v in (x,y,w,m11,m22))):
+        from .axis_transfer import rotate
+        return rotate(base_real,base_imag,theta,x,y,w,m11,m22)
     gain = torch.stack((x, y, x, m11, w, y, w, m22, m12), -1)
     c, s = phase.cos(), phase.sin()
     re, im = base_real[..., None], base_imag[..., None]
@@ -400,10 +408,10 @@ def install_unified_lindblad_(
     fused_norm=True,
     observable_type=UnifiedObservable,
 ):
-    """Replace the observable in the six archived Soft-Ball MatrixBlocks."""
+    """Replace the observable in the live Soft-Ball MatrixBlocks."""
     blocks = [block for block in model.modules() if isinstance(block, block_type)]
-    if len(blocks) != 6 or any(b.pole_modes != 128 or b.pole_scan.modes != 32 for b in blocks):
-        raise ValueError("Expected six 32-pole Soft-Ball 3×3 blocks")
+    if not blocks or any(b.pole_modes != 128 or b.pole_scan.modes != 32 for b in blocks):
+        raise ValueError("Expected 32-pole Soft-Ball 3×3 blocks")
     for block in blocks:
         scan = block.pole_scan
         param = next(block.path_collapse.parameters())

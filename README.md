@@ -1,27 +1,18 @@
-# VisionAlphabet
+# VA v1
 
-This production branch contains the vision backbone and CUDA kernels in
-`src/alphabet/`, training and evaluation entry points in `scripts/`, the synthetic
-benchmark in `h200/`, and CPU and CUDA regression tests in `tests/`.
+This standalone CUDA training tree targets PyTorch 2.9.1, torchvision and Triton 3.5.1 on Linux. Run from the repository root in the existing CUDA environment. Set CUDA_VISIBLE_DEVICES and the shared cache directories before starting. The native libraries need to be built once on the remote host.
 
-## Automatic GPU settings
+```bash
+source h200/va_v1/env.sh
+df -h .
+python -m va_v10_build --output-dir build/v103 --architectures 86,89,90,90a
+mkdir -p run
+python -u -m va_v1.train --help
+python -u -m va_v1.train --model VA-Nano --dataset in100 --synthetic --preflight --steps 20 --batch-size 32 --micro-batch-size 8 --output-dir run/check --hook-module va_v1.hook_test
+```
 
-Run `PYTHONPATH=src:scripts python -m h200.bench_h200 --arm auto --out result.json`
-or call `alphabet.gpu_policy.apply_gpu_policy(device)` before constructing a model.
-The ablation training launcher accepts `ALPHABET_AUTO_GPU_POLICY=1`. Explicit environment
-values take precedence. A CPU device or unavailable CUDA leaves the environment unchanged.
+For real data supply matching ImageFolder train and val directories via --data-root. The global batch must be divisible by microbatch times world size. Use a separate output directory for each topology. Resume only from trusted files. The latest and best checkpoints are trainable RAW states. The final clean fold is for evaluation in memory. Health metrics sample 4,096 clean training images and probe S4.2 on the first four rank-local examples.
 
-| Compute capability | Reader | Horizontal scan | Hopper split flags |
-| --- | --- | --- | --- |
-| 9.0 (H100/H200) | Dense NHWC | hopper_specialized | BF16 split |
-| Later than 9.0 (Blackwell) | Dense NHWC | optimized_backward | Omitted |
-| 8.9 (RTX 4090, L40S), 8.0 (A100) | Dense NHWC | optimized_backward | Omitted |
-| Other pre-8.9 (including RTX 3080 Ti, 8.6) | Factorized | optimized_backward | Omitted |
+The launcher can import an optional Python module via VA_HOOK_MODULE or --hook-module. Only rank zero invokes should_stop(), on_checkpoint_saved(path, kind, epoch) and on_epoch_end(metrics). The hook must not modify model state or RNG. Stop checks return a Boolean and a reason string.
 
-On Hopper, `--arm auto` defaults to BF16 split (~137 ms on H200, cosine
-0.99997–1.00000 against FP32). Set `ALPHABET_ALLOW_FP8=1` or select
-`--arm hopper_fp8_resident` for FP8 split with resident weights (~123.3–123.7 ms).
-The SM90a split operators additionally require an SM90 device. Fixed benchmark arms
-are `reference`, `bf16_compiled`, `hopper_bf16_split`, `hopper_fp8_split`, and
-`hopper_fp8_resident`. Append `_rev` to select the reverse-order arm.
-Run the CPU suite with `CUDA_VISIBLE_DEVICES="" pytest -q tests/`.
+The graph replays into persistent gradient buffers. DDP captures under no_sync and the optimizer boundary averages the accumulated gradients and running moments together. Decay is per optimizer update. Live normalization still uses local microbatch moments. Full-batch parameter parity is not guaranteed.

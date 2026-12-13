@@ -1,4 +1,4 @@
-"""Autograd and fake-tensor registration for the CUDA BdG-Nambu readout."""
+"""Autograd and fake-tensor registration for the VA-Lite readout."""
 from __future__ import annotations
 
 import ctypes
@@ -14,14 +14,13 @@ from .cuda_nvrtc import _CudaModule, _ensure_context
 _TYPES = {torch.float32: "fp32", torch.bfloat16: "bf16"}
 _MODES = 128
 _TILE_PIXELS = 16
-_LEAN_VARIANTS = {58: "unified5x5", 60: "su11"}
 
 
 @cache
 def _module(device: int) -> _CudaModule:
     from .fused_stem_ops import _compile_source
 
-    source = Path(__file__).with_name("bdg_nambu_readout.cu").read_text()
+    source = Path(__file__).with_name("va_lite.cu").read_text()
     compiled = _compile_source(torch.cuda.get_device_capability(device), source)
     return _CudaModule(compiled, device)
 
@@ -43,10 +42,9 @@ def _launch(name, reference, blocks, threads, operands):
 
 
 def _kernel(direction, source, weights, use_bdg, norm_mode):
-    variant = "full" if use_bdg else _LEAN_VARIANTS.get(weights.size(0), "lean")
-    if norm_mode != "softnorm":
-        variant = f"{variant}_{norm_mode}"
-    return f"bdg_{direction}_{variant}_{_TYPES[source.dtype]}"
+    if use_bdg or weights.shape != (40,128) or not norm_mode.startswith("polynomial"):
+        raise ValueError("VA requires a native 40-row polynomial readout")
+    return f"bdg_{direction}_lite_{norm_mode}_{_TYPES[source.dtype]}"
 
 
 @custom_op("alphabet::bdg_nambu_readout", mutates_args=(), device_types="cuda")
@@ -62,7 +60,7 @@ def readout(source: Tensor, weights: Tensor, epsilon: float, use_bdg: bool,
 @readout.register_fake
 def _fake_readout(source, weights, epsilon, use_bdg, grouped, norm_mode="softnorm"):
     spatial_batch = source.shape[1:-2] if grouped else source.shape[:-2]
-    return source.new_empty((*spatial_batch, 2 * _MODES), dtype=torch.float32)
+    return source.new_empty((*spatial_batch, 2 * _MODES), dtype=source.dtype if norm_mode == "polynomial_native" else torch.float32)
 
 
 @custom_op("alphabet::bdg_nambu_readout_backward", mutates_args=(), device_types="cuda")
@@ -70,11 +68,17 @@ def _backward(source: Tensor, weights: Tensor, dy: Tensor, epsilon: float, use_b
               grouped: bool, norm_mode: str) -> tuple[Tensor, Tensor]:
     dx, dw = _fake_backward(source, weights, dy, epsilon, use_bdg, grouped, norm_mode)
     pixels = dy.numel() // (2 * _MODES)
-    tiles = (pixels + _TILE_PIXELS - 1) // _TILE_PIXELS
+    tile = _TILE_PIXELS
+    if norm_mode in ("polynomial", "polynomial_native"):
+        tile = 64 if pixels >= 16384 else 32 if pixels >= 4096 else _TILE_PIXELS
+    tiles = (pixels + tile - 1) // tile
     partials = weights.new_empty((tiles, weights.numel()))
-    _launch(_kernel("backward", source, weights, use_bdg, norm_mode), source, tiles, _MODES,
+    name = _kernel("backward", source, weights, use_bdg, norm_mode)
+    if grouped and name == "bdg_backward_lite_polynomial_native_bf16":
+        name = "bdg_backward_lite_polynomial_grouped_native_bf16"
+    _launch(name, source, tiles, _MODES,
             (source, weights, dy.contiguous(), pixels, grouped, epsilon, dx, partials))
-    _launch("bdg_reduce", source, weights.numel() // 32, 256,
+    _launch("bdg_lite_reduce", source, weights.numel() // 32, 256,
             (partials, tiles, weights.numel(), dw))
     return dx, dw
 

@@ -15,7 +15,6 @@ from .complex_layers import (
     semi_orthogonal_complex_linear_,
 )
 from .complex_scan_stage import ComplexScanStage
-from .early_anchored_readout import ScalarAnchoredCoherentReadout
 from .factorized_complex_scan_reader import FactorizedComplexConv2dReader
 from .gated_post_fusion import GatedComplexPostFusion
 from .phase_gated_transition import PathOnlyCollapse
@@ -129,7 +128,7 @@ class SameResolutionPoleScanBlock(nn.Module):
     def collapsed_memory(self, real: Tensor, imag: Tensor) -> ComplexField:
         """Produce collapsed memory through the collapse's declared scan contract."""
         source, pole_x, pole_y = self._scan_contract(real, imag)
-        if isinstance(self.path_collapse, (AnchoredFullRankObservableCollapse, ScalarAnchoredCoherentReadout)):
+        if isinstance(self.path_collapse, AnchoredFullRankObservableCollapse):
             return self._project_memory(*self._anchored_scan(pole_x, pole_y, torch.cat(source, -1)))
         if self.feature_nr4_correlation:
             memory = self._collapse_nr4(pole_x, pole_y, torch.cat(source, dim=-1))
@@ -208,7 +207,7 @@ class SameResolutionPoleScanBlock(nn.Module):
     def _forward_packed(self, source: Tensor) -> Tensor:
         drive = self.reader(source)
         pole_x, pole_y = self.pole_scan.pole_coefficients((*drive.shape[:-1], self.pole_modes))
-        if isinstance(self.path_collapse, (AnchoredFullRankObservableCollapse, ScalarAnchoredCoherentReadout)):
+        if isinstance(self.path_collapse, AnchoredFullRankObservableCollapse):
             real, imag = self._anchored_scan(pole_x, pole_y, drive)
             projected = (
                 (real, imag) if self.memory_projection is None else self.memory_projection(real, imag)
