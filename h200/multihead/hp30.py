@@ -92,10 +92,11 @@ def run():
     assert len(removed)==31 and sum(v for k,v in removed.items() if k.endswith('channel_cayley_raw'))==3584
     opt=r.build_optimizer(model)
     calls=0
-    def audit(opt,args,kwargs):
+    def audit():
         nonlocal calls
         calls+=1
         if calls==2:
+            assert not torch.cuda.is_current_stream_capturing()
             named=dict(model.named_parameters())
             missing=[k for k,p in named.items() if p.grad is None]
             assert not missing,missing
@@ -103,11 +104,20 @@ def run():
             bad=[k for k,v in zip(named,norms.tolist()) if not math.isfinite(v) or v<=0]
             out['grad_check']=dict(backward=2,tensors=len(named),bad=bad)
             assert not bad,bad
-    hook=opt.register_step_pre_hook(audit)
+    original_step=suite.make_step
+    def checked_step(optimizer,params,runtime):
+        step=original_step(optimizer,params,runtime)
+        def checked(batch):
+            result=step(batch)
+            if calls<2:
+                audit()
+            return result
+        return checked
+    suite.make_step=checked_step
     for g in opt.param_groups:
         if g['name']=='standard':g['weight_decay']=wd
     params=sum(t.numel() for t in model.parameters())
-    assert params==2714696-sum(removed.values()) and len(list(early_blocks(model)))+len(list(late_blocks(model)))==12,params
+    assert params==2701896==2714696-sum(removed.values()) and len(list(early_blocks(model)))+len(list(late_blocks(model)))==12,params
     assert all(t.dtype==torch.float32 for t in model.parameters())
     assert {id(t) for t in model.parameters()}=={id(t) for g in opt.param_groups for t in g['params']}
     assert all(g['fused'] for g in opt.param_groups) and not any('model_ema' in n for n in sys.modules)
@@ -228,7 +238,7 @@ def run():
                 hp_spills.start()
                 suite.counters.clear()
                 graph,compile_s=suite.capture(model,opt,batch)
-                hook.remove()
+                suite.make_step=original_step
                 assert calls>=2 and out['grad_check']['bad']==[]
                 out['graph_breaks']=0
                 gate=clock()
@@ -236,7 +246,7 @@ def run():
                 audit_s=clock()-gate
                 out.update(compile_s=compile_s,captures=graph.capture_count,audit_s=audit_s)
                 print('sm90 preflight',out['sm90'],flush=True)
-                event(stage='model',params=params,entries=out['sm90']['entries'],spills=0)
+                event(stage='model',params=params,grads=out['grad_check']['tensors'],captures=graph.capture_count,breaks=0,entries=out['sm90']['entries'],spills=0)
                 check_stop()
                 compile_s+=audit_s
             loss,norm=graph(batch)
